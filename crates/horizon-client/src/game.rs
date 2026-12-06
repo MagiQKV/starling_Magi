@@ -4624,6 +4624,9 @@ impl Game<'_> {
             }
         }
         if self.remote.is_some() {
+            // A finished DeepSeek answer lands in the chat on the window's thread.
+            self.deepseek_tick();
+            self.build_tick();
             return self.with_residency_tick(Self::tick_remote);
         }
         // Only a server ticks its own world from here: its players are guests, swapped in for

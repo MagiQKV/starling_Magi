@@ -1376,6 +1376,14 @@ impl Game<'_> {
             return;
         }
         self.ui.chat.add_recent(&message);
+        // `!ai`/`/ai` are answered here and never sent to the server (`interface/deepseek.rs`).
+        if self.deepseek_chat_line(&message) {
+            return;
+        }
+        // `/build` asks DeepSeek for the commands that build something (`interface/deepseek_build.rs`).
+        if self.build_chat_line(&message) {
+            return;
+        }
         if let Some(args) =
             horizon_profiler_args(&message, self.remote.as_ref().map(|r| &r.chat_tree))
         {
