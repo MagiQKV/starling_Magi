@@ -1,12 +1,15 @@
 //! `/build <描述>`: DeepSeek writes Minecraft commands and the client runs them.
 //!
-//! The model never acts through the mod API: it answers with a JSON array of `/fill` and
-//! `/setblock` lines, which are checked here and sent as the player's own commands, so the server
-//! decides what is legal. Single player needs cheats on; on a server, you need to be op.
+//! The model never acts through the mod API: it answers with a JSON array whose items are
+//! `/fill` and `/setblock` lines, or command blocks (`{"pos":[x,y,z],"kind":"impulse|repeating|chain","command":"..."}`)
+//! written through the command block packet, which the chat's length limit does not bound.
+//! Commands are sent as the player's own, so the server decides what is legal. Single player needs
+//! cheats on; on a server, you need to be op.
 
 use super::deepseek::{Config, clip, read_config, request};
 use super::Game;
 use horizon_client::text::{GRAY, RED, WHITE, YELLOW};
+use horizon_protocol::packets::play::{Serverbound as S, SetCommandBlock};
 use std::{
     collections::VecDeque,
     sync::{
@@ -17,14 +20,33 @@ use std::{
 
 /// The commands a plan may use: the batch builders, nothing that touches player data.
 const ALLOWED: [&str; 2] = ["fill ", "setblock "];
-/// How many lines one plan may hold.
+/// How many items one plan may hold.
 const MAX_COMMANDS: usize = 30;
-/// Ticks between two lines, so a batch is not one burst.
+/// Ticks between two items, so a batch is not one burst.
 const TICK_GAP: u64 = 2;
 
-/// The model's answer: the commands, or why there are none.
+/// What one item of a plan does: a chat command, or a command block filled through its packet.
+enum Step {
+    Command(String),
+    Block(BlockWrite),
+}
+
+/// A command block to place and fill: where it goes, which block, and its command text.
+struct BlockWrite {
+    pos: [i32; 3],
+    /// `minecraft:command_block`, `repeating_command_block` or `chain_command_block`.
+    block: &'static str,
+    /// The `Mode` ordinal the packet carries: Sequence 0, Auto 1, Redstone 2.
+    mode: i32,
+    /// Whether a repeating block runs itself (`auto`).
+    auto: bool,
+    /// The command, without a leading slash; the chat's 256-character limit does not reach it.
+    command: String,
+}
+
+/// The model's answer: the steps, or why there are none.
 struct Plan {
-    commands: Vec<String>,
+    steps: Vec<Step>,
     note: String,
 }
 
@@ -32,13 +54,13 @@ struct Plan {
 struct Build {
     sender: Sender<Plan>,
     receiver: Receiver<Plan>,
-    /// The lines still to send.
-    queue: VecDeque<String>,
+    /// The steps still to send.
+    queue: VecDeque<Step>,
     /// A plan is being written.
     pending: bool,
-    /// The tick from which the next line may go.
+    /// The tick from which the next step may go.
     wait_until: u64,
-    /// How many lines the current plan held.
+    /// How many steps the current plan held.
     total: usize,
 }
 
@@ -78,12 +100,14 @@ fn prompt(description: &str, at: [f64; 3], facing: &str) -> String {
     format!(
         "你在玩《我的世界》。玩家站在 x={:.1}, y={:.1}, z={:.1}，面朝{facing}。\n\
          需求：{description}\n\
-         只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。数组元素是命令字符串，\
-         只能使用 /fill 和 /setblock。\n\
+         只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。数组元素可以是两种：\n\
+         1. 命令字符串，只能用 /fill 和 /setblock；\n\
+         2. 命令方块对象，形如 {{\"pos\":[x,y,z],\"kind\":\"impulse|repeating|chain\",\
+         \"command\":\"要写入的命令，不带斜杠\"}}，用来把长命令写进命令方块，长度不受聊天限制。\n\
          规则：坐标取整数，都在玩家周围 24 格内；每条 fill 的跨度不超过 16 格；\
-         方块 id 用合法的 minecraft: 前缀，例如 minecraft:oak_planks。最多 {MAX_COMMANDS} 条。\n\
+         方块 id 用合法的 minecraft: 前缀，例如 minecraft:oak_planks。最多 {MAX_COMMANDS} 个元素。\n\
          示例：[\"/fill 100 64 -20 104 64 -24 minecraft:oak_planks\", \
-         \"/setblock 102 65 -22 minecraft:oak_door\"]",
+         {{\"pos\":[102,64,-22],\"kind\":\"impulse\",\"command\":\"give @p minecraft:stick\"}}]",
         at[0], at[1], at[2]
     )
 }
@@ -100,22 +124,68 @@ fn allowed_line(raw: &str) -> Option<String> {
     Some(command.to_string())
 }
 
-/// The commands in a reply, between the outermost brackets.
-fn parse(reply: &str) -> Vec<String> {
+/// One command block object of the answer.
+fn parse_block(value: &serde_json::Value) -> Option<BlockWrite> {
+    let pos = value.get("pos")?.as_array()?;
+    if pos.len() != 3 {
+        return None;
+    }
+    let pos = [
+        pos[0].as_i64()? as i32,
+        pos[1].as_i64()? as i32,
+        pos[2].as_i64()? as i32,
+    ];
+    // The command text: `/` is optional, and the command block's own limit is 32500 characters.
+    let command = value
+        .get("command")?
+        .as_str()?
+        .trim()
+        .trim_start_matches('/')
+        .trim()
+        .to_string();
+    if command.is_empty() || command.len() > 32_500 {
+        return None;
+    }
+    let (block, mode, auto) = match value.get("kind").and_then(|k| k.as_str()) {
+        Some("repeating") => ("minecraft:repeating_command_block", 1, true),
+        Some("chain") => ("minecraft:chain_command_block", 0, false),
+        _ => ("minecraft:command_block", 2, false),
+    };
+    Some(BlockWrite {
+        pos,
+        block,
+        mode,
+        auto,
+        command,
+    })
+}
+
+/// The steps in a reply, between the outermost brackets.
+fn parse(reply: &str) -> Vec<Step> {
     let (Some(start), Some(end)) = (reply.find('['), reply.rfind(']')) else {
         return Vec::new();
     };
     if end <= start {
         return Vec::new();
     }
-    let Ok(items) = serde_json::from_str::<Vec<String>>(&reply[start..=end]) else {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&reply[start..=end]) else {
         return Vec::new();
     };
-    items
-        .iter()
-        .filter_map(|item| allowed_line(item))
-        .take(MAX_COMMANDS)
-        .collect()
+    let mut steps = Vec::new();
+    for item in &items {
+        let step = match item {
+            serde_json::Value::String(raw) => allowed_line(raw).map(Step::Command),
+            serde_json::Value::Object(_) => parse_block(item).map(Step::Block),
+            _ => None,
+        };
+        if let Some(step) = step {
+            steps.push(step);
+        }
+        if steps.len() >= MAX_COMMANDS {
+            break;
+        }
+    }
+    steps
 }
 
 /// Asks the model on its own thread, so a slow plan never holds a tick.
@@ -126,14 +196,14 @@ fn spawn(config: Config, text: String, sender: Sender<Plan>) {
         .spawn(move || {
             let plan = match request(&config, &[("user".to_string(), text)]) {
                 Ok(reply) => {
-                    let commands = parse(&reply);
+                    let steps = parse(&reply);
                     Plan {
-                        commands,
+                        steps,
                         note: reply,
                     }
                 }
                 Err(problem) => Plan {
-                    commands: Vec::new(),
+                    steps: Vec::new(),
                     note: problem,
                 },
             };
@@ -141,7 +211,7 @@ fn spawn(config: Config, text: String, sender: Sender<Plan>) {
         });
     if spawned.is_err() {
         let _ = sender.send(Plan {
-            commands: Vec::new(),
+            steps: Vec::new(),
             note: "无法创建网络线程".to_string(),
         });
     }
@@ -213,8 +283,8 @@ impl Game<'_> {
         spawn(config, prompt(description, at, facing), sender);
     }
 
-    /// Takes a finished plan, then sends one line every `TICK_GAP` ticks. Called from
-    /// `Game::tick` beside `deepseek_tick`, so it runs on the window's thread.
+    /// Takes a finished plan, then sends one item every `TICK_GAP` ticks. Called from `Game::tick`
+    /// beside `deepseek_tick`, so it runs on the window's thread.
     pub(super) fn build_tick(&mut self) {
         let now = self.ticks;
         let mut arrived = None;
@@ -226,20 +296,20 @@ impl Game<'_> {
             }
         }
         if let Some(plan) = arrived {
-            let Plan { commands, note } = plan;
-            if commands.is_empty() {
+            let Plan { steps, note } = plan;
+            if steps.is_empty() {
                 let text = format!("没能生成命令：{}", clip(&note, 200));
                 self.deepseek_say(Self::deepseek_line("[建造] ", &text, RED));
                 return;
             }
-            let total = commands.len();
+            let total = steps.len();
             {
                 let mut build = build().lock().unwrap();
-                build.queue = commands.into_iter().collect();
+                build.queue = steps.into_iter().collect();
                 build.total = total;
                 build.wait_until = now + 1;
             }
-            let text = format!("规划了 {total} 条命令，开始施工");
+            let text = format!("规划了 {total} 条，开始施工");
             self.deepseek_say(Self::deepseek_line("[建造] ", &text, GRAY));
             return;
         }
@@ -253,13 +323,38 @@ impl Game<'_> {
                 left = build.queue.len();
             }
         }
-        let Some(command) = next else {
+        let Some(step) = next else {
             return;
         };
-        self.send_chat_from_screen(&format!("/{command}"));
+        match step {
+            Step::Command(command) => {
+                self.send_chat_from_screen(&format!("/{command}"));
+            }
+            Step::Block(write) => {
+                let at = write.pos;
+                // The block first (a short command), then its command through the packet a command
+                // block's edit screen sends: the chat's length limit does not apply.
+                self.send_chat_from_screen(&format!(
+                    "/setblock {} {} {} {}",
+                    at[0], at[1], at[2], write.block
+                ));
+                let length = write.command.chars().count();
+                self.send(S::SetCommandBlock(SetCommandBlock {
+                    pos: at,
+                    command: write.command,
+                    mode: write.mode,
+                    flags: i8::from(write.auto) << 2,
+                }));
+                let text = format!(
+                    "命令方块 ({} {} {}) 已写入 {length} 字",
+                    at[0], at[1], at[2]
+                );
+                self.deepseek_say(Self::deepseek_line("[建造] ", &text, GRAY));
+            }
+        }
         if left == 0 {
             let total = build().lock().unwrap().total;
-            let text = format!("施工完成（{total} 条命令）");
+            let text = format!("施工完成（{total} 项）");
             self.deepseek_say(Self::deepseek_line("[建造] ", &text, WHITE));
         }
     }
