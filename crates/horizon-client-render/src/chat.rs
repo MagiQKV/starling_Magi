@@ -1513,6 +1513,16 @@ pub fn normalize_chat_message(message: &str) -> String {
     let trimmed = message.trim_matches(|c: char| c <= ' ');
     truncate_utf16(&normalize_space(trimmed), 256)
 }
+
+/// The chat box's text ready to send. A chat message is cut to the 256 UTF-16 units the chat
+/// packet holds; a command to the 32767 a command packet holds, so a long `/setblock ...` with
+/// its NBT can be pasted into the box, as Horizon's command block screen allows.
+pub fn normalize_chat_input(message: &str) -> String {
+    let trimmed = message.trim_matches(|c: char| c <= ' ');
+    let text = normalize_space(trimmed);
+    let limit = if text.starts_with('/') { 32767 } else { 256 };
+    truncate_utf16(&text, limit)
+}
 /// `StringUtils.normalizeSpace`: one space for every run of
 /// `Character.isWhitespace`, and none at either end.
 fn normalize_space(s: &str) -> String {
@@ -1561,7 +1571,9 @@ impl ChatScreen {
         abilities: ChatAbilities,
     ) -> Self {
         let mut input = TextField::new(4, height - 12, width - 4, 12);
-        input.max_length = 256;
+        // A command may be long (a /setblock with a command block's NBT); Horizon's command
+        // block screen allows 32500, and the command packet 32767.
+        input.max_length = 32500;
         input.bordered = false;
         input.focused = true;
         input.set_value(m, initial);

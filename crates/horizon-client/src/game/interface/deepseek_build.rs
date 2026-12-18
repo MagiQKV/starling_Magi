@@ -115,7 +115,7 @@ fn prompt(description: &str, at: [f64; 3], facing: &str) -> String {
 /// One line of the answer, when it is a command this client may run.
 fn allowed_line(raw: &str) -> Option<String> {
     let command = raw.trim().trim_start_matches('/').trim();
-    if command.len() > 200 {
+    if command.len() > 32_000 {
         return None;
     }
     if !ALLOWED.iter().any(|prefix| command.starts_with(*prefix)) {
