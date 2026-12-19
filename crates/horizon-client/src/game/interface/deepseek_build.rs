@@ -228,7 +228,7 @@ fn spawn(config: Config, text: String, sender: Sender<Plan>) {
     let spawned = std::thread::Builder::new()
         .name("DeepSeek build".into())
         .spawn(move || {
-            let plan = match request(&config, &[("user".to_string(), text)]) {
+            let plan = match request(&config, &[("user".to_string(), text)], 2048) {
                 Ok(reply) => {
                     let steps = parse(&reply);
                     Plan {

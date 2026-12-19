@@ -153,7 +153,7 @@ pub(super) fn clip(text: &str, limit: usize) -> String {
 }
 
 /// The request body: the system prompt, then the conversation.
-fn body(config: &Config, messages: &[(String, String)]) -> Vec<u8> {
+fn body(config: &Config, messages: &[(String, String)], max_tokens: u32) -> Vec<u8> {
     let mut chat = vec![serde_json::json!({ "role": "system", "content": SYSTEM })];
     for (role, content) in messages {
         chat.push(serde_json::json!({ "role": role, "content": content }));
@@ -162,14 +162,18 @@ fn body(config: &Config, messages: &[(String, String)]) -> Vec<u8> {
         "model": config.model,
         "messages": chat,
         "stream": false,
-        "max_tokens": 300,
+        "max_tokens": max_tokens,
         "temperature": 0.7,
     });
     serde_json::to_vec(&body).unwrap_or_default()
 }
 
 /// One blocking `chat/completions` call, on the worker thread.
-pub(super) fn request(config: &Config, messages: &[(String, String)]) -> Result<String, String> {
+pub(super) fn request(
+    config: &Config,
+    messages: &[(String, String)],
+    max_tokens: u32,
+) -> Result<String, String> {
     let url = format!(
         "{}/chat/completions",
         config.base_url.trim_end_matches('/')
@@ -181,7 +185,7 @@ pub(super) fn request(config: &Config, messages: &[(String, String)]) -> Result<
         .post(&url)
         .set("Content-Type", "application/json")
         .set("Authorization", &format!("Bearer {}", config.api_key))
-        .send_bytes(&body(config, messages));
+        .send_bytes(&body(config, messages, max_tokens));
     let text = match response {
         Ok(response) => response
             .into_string()
@@ -194,6 +198,9 @@ pub(super) fn request(config: &Config, messages: &[(String, String)]) -> Result<
     };
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("回复解析失败: {e}"))?;
+    if value["choices"][0]["finish_reason"].as_str() == Some("length") {
+        return Err("回答被截断（达到输出上限）".to_string());
+    }
     value["choices"][0]["message"]["content"]
         .as_str()
         .map(str::trim)
@@ -208,7 +215,7 @@ fn spawn_request(config: Config, messages: Vec<(String, String)>, sender: Sender
     let spawned = std::thread::Builder::new()
         .name("DeepSeek".into())
         .spawn(move || {
-            let reply = match request(&config, &messages) {
+            let reply = match request(&config, &messages, 300) {
                 Ok(answer) => Reply {
                     text: answer.clone(),
                     answer: Some(answer),
