@@ -111,9 +111,15 @@ jobs:
         env:
           KEYSTORE: ${{ secrets.STARLING_DEBUG_KEYSTORE_BASE64 }}
         run: |
-          test -n "$KEYSTORE" || exit 0
-          mkdir -p target/android
-          echo "$KEYSTORE" | base64 -d > target/android/debug.keystore
+          if [ -n "$KEYSTORE" ]; then
+            mkdir -p target/android
+            echo "$KEYSTORE" | base64 -d > target/android/debug.keystore
+          elif [ -f packaging/android/debug.keystore ]; then
+            # The fork's own key (packaging/android/debug.keystore), so builds sign the same and
+            # install over the previous one: no uninstall, no resources downloaded again.
+            mkdir -p target/android
+            cp packaging/android/debug.keystore target/android/debug.keystore
+          fi
       # Compile v2: the arm64 APK's game is a set of Rust libraries (the mod API's crates and the mod host among
       # them), so a native mod plays from a small library of its own beside them, which mod-builds' store builds
       # for this commit and profile (its store-base.yml runs this same build). The other ABIs have no store.
