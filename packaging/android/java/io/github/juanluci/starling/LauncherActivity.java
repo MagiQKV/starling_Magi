@@ -286,7 +286,13 @@ public final class LauncherActivity extends Activity {
      * on a thread of its own; then `done` on the UI thread (if any).
      */
     static void receive(final Activity activity, final Uri file, final Runnable done) {
-        final File inbox = new File(activity.getFilesDir(), "import-inbox");
+        receiveInto(activity, file, "import-inbox", done);
+    }
+
+    /** As receive, into `folder` of the app's own files (the DeepSeek chat's `deepseek-attach`). */
+    static void receiveInto(
+            final Activity activity, final Uri file, final String folder, final Runnable done) {
+        final File inbox = new File(activity.getFilesDir(), folder);
         final String name = displayName(activity, file);
         new Thread(new Runnable() {
             @Override

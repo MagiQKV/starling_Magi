@@ -155,6 +155,11 @@ fn pick_file() -> bool {
         .unwrap_or(false)
 }
 
+fn pick_file_for_deepseek() -> bool {
+    with_activity(|env, activity| env.call_method(activity, "pickDeepSeekFile", "()Z", &[])?.z())
+        .unwrap_or(false)
+}
+
 fn clipboard_get() -> Option<String> {
     with_activity(|env, activity| {
         let text = env
@@ -1601,6 +1606,7 @@ pub fn main(
     crate::platform::set(crate::platform::Hooks {
         open_folder,
         pick_file,
+        pick_file_for_deepseek,
         clipboard_get,
         clipboard_set,
         open_link,

@@ -6,7 +6,7 @@
 //! Commands are sent as the player's own, so the server decides what is legal. Single player needs
 //! cheats on; on a server, you need to be op.
 
-use super::deepseek::{Config, clip, read_config, request};
+use super::deepseek::{Attachment, Config, clip, read_config, request, take_attachment};
 use super::Game;
 use horizon_client::text::{GRAY, RED, WHITE, YELLOW};
 use horizon_protocol::packets::play::{Serverbound as S, SetCommandBlock};
@@ -223,12 +223,22 @@ fn parse(reply: &str) -> Vec<Step> {
 }
 
 /// Asks the model on its own thread, so a slow plan never holds a tick.
-fn spawn(config: Config, text: String, sender: Sender<Plan>) {
+fn spawn(
+    config: Config,
+    text: String,
+    attachment: Option<Attachment>,
+    sender: Sender<Plan>,
+) {
     let worker = sender.clone();
     let spawned = std::thread::Builder::new()
         .name("DeepSeek build".into())
         .spawn(move || {
-            let plan = match request(&config, &[("user".to_string(), text)], 2048) {
+            let plan = match request(
+                &config,
+                &[("user".to_string(), text)],
+                384_000,
+                attachment.as_ref(),
+            ) {
                 Ok(reply) => {
                     let steps = parse(&reply);
                     Plan {
@@ -314,7 +324,8 @@ impl Game<'_> {
         };
         let echo = format!("正在规划：{}", clip(description, 60));
         self.deepseek_say(Self::deepseek_line("[建造] ", &echo, GRAY));
-        spawn(config, prompt(description, at, facing), sender);
+        let attachment = take_attachment();
+        spawn(config, prompt(description, at, facing), attachment, sender);
     }
 
     /// Takes a finished plan, then sends one item every `TICK_GAP` ticks. Called from `Game::tick`
