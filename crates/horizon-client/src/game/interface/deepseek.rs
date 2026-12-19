@@ -138,6 +138,33 @@ fn write_api_key(key: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// `/model <name>`: keeps the file's other lines and writes the model, read again on every
+/// request, so a change needs no restart.
+pub(super) fn write_model(model: &str) -> std::io::Result<()> {
+    let path = settings_path();
+    let mut text = String::new();
+    if let Ok(old) = std::fs::read_to_string(&path) {
+        for line in old.lines() {
+            if line
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "model")
+            {
+                continue;
+            }
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    if text.trim().is_empty() {
+        text.push_str("# DeepSeek: /ai key <密钥> 设置，/ai <问题> 提问\n");
+        text.push_str("base_url=https://api.deepseek.com\n");
+    }
+    text.push_str("model=");
+    text.push_str(model);
+    text.push('\n');
+    std::fs::write(path, text)
+}
+
 /// Cuts `text` to `limit` characters, saying so.
 pub(super) fn clip(text: &str, limit: usize) -> String {
     let text = text.trim();
@@ -259,6 +286,15 @@ impl Game<'_> {
     /// The chat box's line: `!ai`/`/ai` are ours; anything else is the game's. Returns whether it
     /// was ours, so the caller leaves the message unsent.
     pub(super) fn deepseek_chat_line(&mut self, message: &str) -> bool {
+        // `/model <name>`: shows or sets the model every request uses.
+        if let Some(rest) = message
+            .strip_prefix("/model")
+            .or_else(|| message.strip_prefix("!model"))
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+        {
+            self.deepseek_model(rest.trim());
+            return true;
+        }
         let rest = match message {
             "!ai" | "/ai" => "",
             _ => match PREFIXES
@@ -302,6 +338,31 @@ impl Game<'_> {
             settings_path().display()
         );
         self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, YELLOW));
+    }
+
+    /// `/model <name>`: the model every request reads from `deepseek.txt`.
+    fn deepseek_model(&mut self, name: &str) {
+        if name.is_empty() {
+            let current = read_config().model;
+            let text = format!("当前模型：{current} · 用法：/model deepseek-reasoner");
+            self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, YELLOW));
+            return;
+        }
+        if name.len() > 64
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            let text = "模型名只能用字母、数字和 - _ .";
+            self.deepseek_say(Self::deepseek_line("[DeepSeek] ", text, RED));
+            return;
+        }
+        let text = match write_model(name) {
+            Ok(()) => format!("模型已设为 {name}"),
+            Err(e) => format!("保存失败: {e}"),
+        };
+        let color = if text.starts_with("模型已设") { GRAY } else { RED };
+        self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, color));
     }
 
     /// `/ai key <key>`: writes the key beside `options.txt`.
