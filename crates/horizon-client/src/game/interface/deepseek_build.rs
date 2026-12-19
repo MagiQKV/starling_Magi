@@ -160,6 +160,39 @@ fn parse_block(value: &serde_json::Value) -> Option<BlockWrite> {
     })
 }
 
+/// A reply with the control characters inside its JSON strings turned into spaces. A model
+/// sometimes breaks a command across lines, and JSON does not allow a raw newline in a string:
+/// `"/fill 1 2 3 4 2 6\nminecraft:stone"` fails to parse whole, so the reply would be lost.
+fn json_safe(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(ch);
+            } else if ch == '\\' {
+                escaped = true;
+                out.push(ch);
+            } else if ch == '"' {
+                in_string = false;
+                out.push(ch);
+            } else if matches!(ch, '\n' | '\r' | '\t') {
+                out.push(' ');
+            } else {
+                out.push(ch);
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// The steps in a reply, between the outermost brackets.
 fn parse(reply: &str) -> Vec<Step> {
     let (Some(start), Some(end)) = (reply.find('['), reply.rfind(']')) else {
@@ -168,7 +201,8 @@ fn parse(reply: &str) -> Vec<Step> {
     if end <= start {
         return Vec::new();
     }
-    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&reply[start..=end]) else {
+    let cleaned = json_safe(&reply[start..=end]);
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&cleaned) else {
         return Vec::new();
     };
     let mut steps = Vec::new();
