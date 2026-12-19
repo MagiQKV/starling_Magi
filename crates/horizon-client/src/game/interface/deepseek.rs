@@ -89,7 +89,7 @@ fn settings_path() -> PathBuf {
 pub(super) fn read_config() -> Config {
     let mut config = Config {
         api_key: std::env::var("DEEPSEEK_API_KEY").unwrap_or_default(),
-        model: "deepseek-chat".to_string(),
+        model: "deepseek-flash".to_string(),
         base_url: "https://api.deepseek.com".to_string(),
     };
     let Ok(text) = std::fs::read_to_string(settings_path()) else {
@@ -344,7 +344,7 @@ impl Game<'_> {
     fn deepseek_model(&mut self, name: &str) {
         if name.is_empty() {
             let current = read_config().model;
-            let text = format!("当前模型：{current} · 用法：/model deepseek-reasoner");
+            let text = format!("当前模型：{current} · 用法：/model deepseek-flash");
             self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, YELLOW));
             return;
         }
