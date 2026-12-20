@@ -284,7 +284,7 @@ impl Game<'_> {
         }
     }
     /// `ClientLevelData.isFlat`: on the server thread, the world-wide flag.
-    fn level_flat(&self) -> bool {
+    pub(crate) fn level_flat(&self) -> bool {
         match self.remote.as_ref() {
             Some(r) => r.flat,
             None => self.world_flat,

@@ -81,6 +81,8 @@ struct Build {
     wait_until: u64,
     /// How many steps the current plan held.
     total: usize,
+    /// Steps dropped because their height is outside this world.
+    skipped: usize,
 }
 
 static BUILD: OnceLock<Mutex<Build>> = OnceLock::new();
@@ -96,8 +98,16 @@ fn build() -> &'static Mutex<Build> {
             pending: false,
             wait_until: 0,
             total: 0,
+            skipped: 0,
         })
     })
+}
+
+/// Whether this build turned the game's `sendCommandFeedback` off (so it must be put back).
+static FEEDBACK_OFF: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn feedback_off() -> &'static Mutex<bool> {
+    FEEDBACK_OFF.get_or_init(|| Mutex::new(false))
 }
 
 /// Until when a build's own command success feedback is kept out of the chat.
@@ -124,6 +134,8 @@ pub(super) fn silent_feedback(plain: &str) -> bool {
         "已更改位于",
         "Successfully filled",
         "Changed the block at",
+        "已将游戏规则",
+        "Gamerule ",
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))
@@ -144,9 +156,10 @@ fn facing_word(yaw: f32) -> &'static str {
 }
 
 /// The instruction the model answers.
-fn prompt(description: &str, at: [f64; 3], facing: &str) -> String {
+fn prompt(description: &str, at: [f64; 3], facing: &str, bounds: (i32, i32), flat: bool) -> String {
     format!(
         "你在玩《我的世界》。玩家站在 x={:.1}, y={:.1}, z={:.1}，面朝{facing}。\n\
+         这个世界的高度是 y={min} 到 y={max}（共 {span} 格），所有坐标必须落在这个范围里，否则命令会报“超出此世界”。{situation}\n\
          需求：{description}\n\
          只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。数组元素可以是三种：\n\
          1. 命令字符串，只能用 /fill 和 /setblock；\n\
@@ -155,13 +168,25 @@ fn prompt(description: &str, at: [f64; 3], facing: &str) -> String {
          3. 精确形状对象（球、圆柱、金字塔由客户端精确生成，fill 画不出球）：\
          {{\"shape\":\"sphere|cylinder|pyramid\",\"pos\":[x,y,z],\"radius\":5,\
          \"block\":\"minecraft:stone\",\"hollow\":false}}，cylinder 和 pyramid 的 pos 是底面中心，\
-         圆柱和金字塔用 height（高度）；radius 最大 48，height 最大 96；hollow 表示只要外壳。\n\
-         规则：坐标取整数，都在玩家周围 24 格内；每条 fill 的跨度不超过 16 格；\
+         圆柱和金字塔用 height（高度）；radius 最大 64，height 最大 128；hollow 表示只要外壳。\n\
+         规则：坐标取整数；水平方向不限（但请建在玩家附近，区块未加载时会失败）；高度从你的 y={base} 一直往上到世界最高 y={max}（不能低于你脚下的 y）；每条 fill 的跨度不超过 16 格；\
          方块 id 用合法的 minecraft: 前缀，例如 minecraft:oak_planks。最多 {MAX_COMMANDS} 个元素。\n\
+         物品数据用 26.3 的物品组件写法，例如 \
+         give @p minecraft:shulker_box[container=[{{slot:0,item:{{id:\"minecraft:gold_nugget\",count:64}}}}]]；\
+         不要用 BlockEntityTag / Items 这种旧格式（会报错）。\n\
          示例：[\"/fill 100 64 -20 104 64 -24 minecraft:oak_planks\", \
          {{\"pos\":[102,64,-22],\"kind\":\"impulse\",\"command\":\"give @p minecraft:stick\"}},\
          {{\"shape\":\"sphere\",\"pos\":[100,66,-20],\"radius\":5,\"block\":\"minecraft:glass\"}}]",
-        at[0], at[1], at[2]
+        at[0], at[1], at[2],
+        min = bounds.0,
+        max = bounds.1,
+        span = bounds.1 - bounds.0 + 1,
+        base = at[1].floor() as i32,
+        situation = if flat {
+            "这是超平坦世界：地面平坦，地下没有自然洞穴和矿脉。"
+        } else {
+            "这是正常世界：地面有起伏，建筑可能被地形挡住。"
+        }
     )
 }
 
@@ -280,12 +305,12 @@ fn parse_shape(value: &serde_json::Value) -> Option<ShapeWrite> {
         .get("radius")
         .and_then(|r| r.as_i64())
         .unwrap_or(5)
-        .clamp(1, 48) as i32;
+        .clamp(1, 64) as i32;
     let height = value
         .get("height")
         .and_then(|h| h.as_i64())
         .unwrap_or(radius as i64)
-        .clamp(1, 96) as i32;
+        .clamp(1, 128) as i32;
     let raw = value
         .get("block")
         .and_then(|b| b.as_str())
@@ -497,12 +522,61 @@ pub(super) fn enqueue_commands(now: u64, commands: Vec<String>) -> bool {
         return false;
     }
     build.total = commands.len();
+    build.skipped = 0;
     build.queue = commands.into_iter().map(Step::Command).collect();
     build.wait_until = now + 1;
     true
 }
 
 impl Game<'_> {
+    /// The current dimension's y range (`min_y` to `min_y + height - 1`).
+    fn world_y_range(&self) -> (i32, i32) {
+        let height = self.dimension_type().height;
+        (height.min_y, height.min_y + height.height - 1)
+    }
+
+    /// Whether a `/fill` or `/setblock` command's y coordinates are inside this world.
+    fn command_in_world(&self, command: &str) -> bool {
+        let (min_y, max_y) = self.world_y_range();
+        let tokens: Vec<&str> = command.split_whitespace().collect();
+        let ys: &[usize] = match tokens.first().copied() {
+            Some("fill") => &[2, 5],
+            Some("setblock") => &[2],
+            _ => return true,
+        };
+        ys.iter().all(|&i| {
+            tokens
+                .get(i)
+                .and_then(|t| t.parse::<i32>().ok())
+                .is_some_and(|y| y >= min_y && y <= max_y)
+        })
+    }
+
+    /// Turns the game's command feedback off for this build (when it is on): the server then
+    /// sends no line per command. Errors still show. `restore_feedback` puts it back.
+    pub(super) fn silence_feedback(&mut self) {
+        let on = self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::SEND_COMMAND_FEEDBACK);
+        let mut off = feedback_off().lock().unwrap();
+        if on && !*off {
+            *off = true;
+            drop(off);
+            self.send_chat_from_screen("/gamerule sendCommandFeedback false");
+        }
+    }
+
+    /// Turns command feedback back on if this build turned it off.
+    pub(super) fn restore_feedback(&mut self) {
+        let mut off = feedback_off().lock().unwrap();
+        if *off {
+            *off = false;
+            drop(off);
+            self.send_chat_from_screen("/gamerule sendCommandFeedback true");
+        }
+    }
+
     /// The chat box's line: `/build` and `!build` are ours. Returns whether it was, so the caller
     /// leaves the message unsent.
     pub(super) fn build_chat_line(&mut self, message: &str) -> bool {
@@ -566,7 +640,14 @@ impl Game<'_> {
         let echo = format!("正在规划：{}", clip(description, 60));
         self.deepseek_say(Self::deepseek_line("[建造] ", &echo, GRAY));
         let attachment = take_attachment();
-        spawn(config, prompt(description, at, facing), attachment, sender);
+        let bounds = self.world_y_range();
+        let flat = self.level_flat();
+        spawn(
+            config,
+            prompt(description, at, facing, bounds, flat),
+            attachment,
+            sender,
+        );
     }
 
     /// Takes a finished plan, then sends one item every `TICK_GAP` ticks. Called from `Game::tick`
@@ -613,10 +694,12 @@ impl Game<'_> {
                 let mut build = build().lock().unwrap();
                 build.queue = queue;
                 build.total = total;
+                build.skipped = 0;
                 build.wait_until = now + 1;
             }
             let text = format!("规划了 {total} 条，开始施工");
             self.deepseek_say(Self::deepseek_line("[建造] ", &text, GRAY));
+            self.silence_feedback();
             return;
         }
         let mut next = None;
@@ -635,7 +718,11 @@ impl Game<'_> {
         *quiet_until().lock().unwrap() = Some(Instant::now() + Duration::from_secs(3));
         match step {
             Step::Command(command) => {
-                self.send_chat_from_screen(&format!("/{command}"));
+                if self.command_in_world(&command) {
+                    self.send_chat_from_screen(&format!("/{command}"));
+                } else {
+                    build().lock().unwrap().skipped += 1;
+                }
             }
             Step::Block(write) => {
                 let at = write.pos;
@@ -662,7 +749,15 @@ impl Game<'_> {
             Step::Shape(_) => {}
         }
         if left == 0 {
-            let total = build().lock().unwrap().total;
+            let (total, skipped) = {
+                let build = build().lock().unwrap();
+                (build.total, build.skipped)
+            };
+            self.restore_feedback();
+            if skipped > 0 {
+                let text = format!("有 {skipped} 条命令的 y 坐标超出世界高度，已跳过");
+                self.deepseek_say(Self::deepseek_line("[建造] ", &text, YELLOW));
+            }
             let text = format!("施工完成（{total} 项）");
             self.deepseek_say(Self::deepseek_line("[建造] ", &text, WHITE));
         }

@@ -148,7 +148,11 @@ fn pxm() -> &'static Mutex<Option<PxmPending>> {
     PXM.get_or_init(|| Mutex::new(None))
 }
 
-/// The model's answer to `/pxm`: a grid of block ids, checked for its shape and ids.
+/// The model's answer to `/pxm`: a grid of block ids. Its row and column counts are not required
+/// to be exact (a model miscounts a 64-wide grid): a grid of another size is resampled to
+/// `width` × `height` by repetition, so the wall still comes out at the size asked for.
+/// The model's answer to `/pxm`: a grid of block ids. Its row and column counts must be exactly
+/// `width` × `height`; a mismatch is an error the caller retries once with a correction.
 fn parse_grid(reply: &str, width: u32, height: u32) -> Result<Vec<Vec<String>>, String> {
     let (Some(start), Some(end)) = (reply.find('['), reply.rfind(']')) else {
         return Err("模型没有给出数组".to_string());
@@ -156,15 +160,10 @@ fn parse_grid(reply: &str, width: u32, height: u32) -> Result<Vec<Vec<String>>, 
     let value: serde_json::Value =
         serde_json::from_str(&reply[start..=end]).map_err(|e| format!("解析失败: {e}"))?;
     let rows = value.as_array().ok_or("不是数组")?;
-    if rows.len() != height as usize {
-        return Err(format!("行数不对：{} ≠ {height}", rows.len()));
-    }
-    let mut out = Vec::with_capacity(rows.len());
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut widest = 0usize;
     for row in rows {
         let cells = row.as_array().ok_or("有一行不是数组")?;
-        if cells.len() != width as usize {
-            return Err(format!("列数不对：{} ≠ {width}", cells.len()));
-        }
         let mut ids = Vec::with_capacity(cells.len());
         for cell in cells {
             let raw = cell.as_str().unwrap_or("").trim();
@@ -183,7 +182,28 @@ fn parse_grid(reply: &str, width: u32, height: u32) -> Result<Vec<Vec<String>>, 
             }
             ids.push(id);
         }
+        if ids.is_empty() {
+            continue;
+        }
+        widest = widest.max(ids.len());
         out.push(ids);
+    }
+    if out.is_empty() {
+        return Err("模型给出的数组是空的".to_string());
+    }
+    let width_now = widest;
+    let height_now = out.len();
+    // Rows of different lengths are padded with their last block.
+    for row in &mut out {
+        let last = row.last().cloned().unwrap_or_else(|| "minecraft:air".to_string());
+        while row.len() < width_now {
+            row.push(last.clone());
+        }
+    }
+    if width_now != width as usize || height_now != height as usize {
+        return Err(format!(
+            "尺寸不对：模型返回 {width_now} 列 × {height_now} 行，需要 {width} 列 × {height} 行"
+        ));
     }
     Ok(out)
 }
@@ -590,6 +610,11 @@ impl Game<'_> {
     /// The chat box's line: `!ai`/`/ai` are ours; anything else is the game's. Returns whether it
     /// was ours, so the caller leaves the message unsent.
     pub(super) fn deepseek_chat_line(&mut self, message: &str) -> bool {
+        // `/help` alone lists our commands (the vanilla /help keeps its arguments and others).
+        if message == "/help" || message == "!help" {
+            self.deepseek_help();
+            return true;
+        }
         // `/model <name>`: shows or sets the model every request uses.
         if let Some(rest) = message
             .strip_prefix("/model")
@@ -686,6 +711,25 @@ impl Game<'_> {
         }
         self.deepseek_ask(rest);
         true
+    }
+
+    /// `/help`: every command of ours, one chat line each.
+    fn deepseek_help(&mut self) {
+        const LINES: [&str; 10] = [
+            "/ai <问题> — 问 DeepSeek（回答进聊天）；/ai key <密钥> 设置",
+            "/model [名字] — 查看或切换模型，默认 deepseek-flash",
+            "/think [true|false] — 查看或开关思考模式",
+            "/file — 选一个文件（图片/文本），附给下一次 /ai 或 /build；/file clear 清除",
+            "/build <描述> — 让模型规划并建造（需要作弊/OP）",
+            "/tick [1~10] — 查询或设置施工时两条命令间的 tick 数",
+            "/pixelart [宽] [高] — 把图片砌成 16 色混凝土像素墙（别名 /px）",
+            "/pixelartmodel [宽] [高] — 让模型逐格挑任意方块（别名 /pxm）",
+            "/help — 这个列表",
+            "配置在游戏文件夹的 deepseek.txt：api_key / model / base_url / thinking / tick",
+        ];
+        for line in LINES {
+            self.deepseek_say(Self::deepseek_line("[帮助] ", line, YELLOW));
+        }
     }
 
     /// The usage line, with where the settings are read from.
@@ -838,9 +882,28 @@ impl Game<'_> {
         let spawned = std::thread::Builder::new()
             .name("DeepSeek pixel".into())
             .spawn(move || {
-                let result = match request(&config, &[("user".to_string(), text)], 384_000, Some(&attachment)) {
-                    Ok(reply) => parse_grid(&reply, width, height),
-                    Err(e) => Err(e),
+                let mut messages = vec![("user".to_string(), text)];
+                let mut retried = false;
+                let result = loop {
+                    let reply = match request(&config, &messages, 384_000, Some(&attachment)) {
+                        Ok(reply) => reply,
+                        Err(e) => break Err(e),
+                    };
+                    match parse_grid(&reply, width, height) {
+                        Ok(grid) => break Ok(grid),
+                        Err(e) if !retried && e.starts_with("尺寸不对") => {
+                            retried = true;
+                            // Let it see its own previous grid and correct that one.
+                            messages.push(("assistant".to_string(), reply.clone()));
+                            messages.push((
+                                "user".to_string(),
+                                format!(
+                                    "你上一版的输出有问题：{e}。请在这个版本的基础上修正，输出恰好 {height} 行、每行恰好 {width} 个方块 id 的 JSON 二维数组，不要省略任何行，不要解释。"
+                                ),
+                            ));
+                        }
+                        Err(e) => break Err(e),
+                    }
                 };
                 let _ = sender.send(result);
             });
@@ -886,6 +949,7 @@ impl Game<'_> {
                 let commands = wall_commands(&grid, pending.cx, pending.cz, pending.py, pending.rx, pending.rz);
                 let count = commands.len();
                 if super::deepseek_build::enqueue_commands(self.ticks, commands) {
+                    self.silence_feedback();
                     let text = format!(
                         "像素画（模型）{}×{}，共 {count} 条命令，开始施工",
                         pending.width, pending.height
@@ -922,7 +986,7 @@ impl Game<'_> {
             return;
         }
         let mut numbers = arg.split_whitespace().filter_map(|s| s.parse::<u32>().ok());
-        let width = numbers.next().unwrap_or(32).clamp(1, 64);
+        let width = numbers.next().unwrap_or(32).clamp(1, 128);
         let height_wanted = numbers.next().map(|h| h.clamp(1, 256));
         let Some(player) = self.player.as_ref() else {
             let text = "还没进入世界";
@@ -1002,6 +1066,7 @@ impl Game<'_> {
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
             return;
         }
+        self.silence_feedback();
         let text = format!("像素画 {width}×{height}，共 {count} 条命令，开始施工");
         self.deepseek_say(Self::deepseek_line("[像素画] ", &text, GRAY));
     }
