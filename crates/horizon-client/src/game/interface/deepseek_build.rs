@@ -658,6 +658,8 @@ impl Game<'_> {
                 );
                 self.deepseek_say(Self::deepseek_line("[建造] ", &text, GRAY));
             }
+            // A shape is expanded into commands when the plan arrives; it never reaches here.
+            Step::Shape(_) => {}
         }
         if left == 0 {
             let total = build().lock().unwrap().total;

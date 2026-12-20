@@ -18,7 +18,6 @@ use super::{Game, Screen};
 use horizon_client::chat::ChatSource;
 use horizon_client::text::{AQUA, GRAY, RED, WHITE, YELLOW};
 use horizon_client::text::Text;
-use image::GenericImageView;
 use std::{
     path::PathBuf,
     sync::{
