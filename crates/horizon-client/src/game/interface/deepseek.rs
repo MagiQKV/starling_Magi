@@ -18,10 +18,12 @@ use super::{Game, Screen};
 use horizon_client::chat::ChatSource;
 use horizon_client::text::{AQUA, GRAY, RED, WHITE, YELLOW};
 use horizon_client::text::Text;
+use image::GenericImageView;
 use std::{
     path::PathBuf,
     sync::{
         Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     time::Duration,
@@ -95,6 +97,137 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// 16 concrete colours, close to Minecraft's, for `/pixelart`.
+const PIXEL_PALETTE: [(&str, u8, u8, u8); 16] = [
+    ("minecraft:white_concrete", 0xCF, 0xD5, 0xD6),
+    ("minecraft:orange_concrete", 0xE0, 0x61, 0x01),
+    ("minecraft:magenta_concrete", 0xA5, 0x4D, 0x98),
+    ("minecraft:light_blue_concrete", 0x23, 0x89, 0xC6),
+    ("minecraft:yellow_concrete", 0xF1, 0xAF, 0x15),
+    ("minecraft:lime_concrete", 0x5E, 0xA8, 0x18),
+    ("minecraft:pink_concrete", 0xD5, 0x65, 0x8F),
+    ("minecraft:gray_concrete", 0x36, 0x39, 0x3D),
+    ("minecraft:light_gray_concrete", 0x7D, 0x7D, 0x73),
+    ("minecraft:cyan_concrete", 0x15, 0x77, 0x88),
+    ("minecraft:purple_concrete", 0x64, 0x20, 0x9C),
+    ("minecraft:blue_concrete", 0x2C, 0x2E, 0x8F),
+    ("minecraft:brown_concrete", 0x60, 0x3C, 0x20),
+    ("minecraft:green_concrete", 0x49, 0x5B, 0x24),
+    ("minecraft:red_concrete", 0x8E, 0x21, 0x21),
+    ("minecraft:black_concrete", 0x08, 0x0A, 0x0F),
+];
+
+/// The concrete closest to an RGB colour.
+fn nearest_block(r: u8, g: u8, b: u8) -> &'static str {
+    PIXEL_PALETTE
+        .iter()
+        .min_by_key(|(_, pr, pg, pb)| {
+            let dr = i32::from(r) - i32::from(*pr);
+            let dg = i32::from(g) - i32::from(*pg);
+            let db = i32::from(b) - i32::from(*pb);
+            dr * dr + dg * dg + db * db
+        })
+        .map(|(id, _, _, _)| *id)
+        .unwrap_or("minecraft:white_concrete")
+}
+
+/// One `/pxm` request waiting for the model's block grid.
+struct PxmPending {
+    receiver: Receiver<Result<Vec<Vec<String>>, String>>,
+    cx: i32,
+    cz: i32,
+    py: i32,
+    rx: i32,
+    rz: i32,
+    width: u32,
+    height: u32,
+}
+
+static PXM: OnceLock<Mutex<Option<PxmPending>>> = OnceLock::new();
+
+fn pxm() -> &'static Mutex<Option<PxmPending>> {
+    PXM.get_or_init(|| Mutex::new(None))
+}
+
+/// The model's answer to `/pxm`: a grid of block ids, checked for its shape and ids.
+fn parse_grid(reply: &str, width: u32, height: u32) -> Result<Vec<Vec<String>>, String> {
+    let (Some(start), Some(end)) = (reply.find('['), reply.rfind(']')) else {
+        return Err("模型没有给出数组".to_string());
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&reply[start..=end]).map_err(|e| format!("解析失败: {e}"))?;
+    let rows = value.as_array().ok_or("不是数组")?;
+    if rows.len() != height as usize {
+        return Err(format!("行数不对：{} ≠ {height}", rows.len()));
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cells = row.as_array().ok_or("有一行不是数组")?;
+        if cells.len() != width as usize {
+            return Err(format!("列数不对：{} ≠ {width}", cells.len()));
+        }
+        let mut ids = Vec::with_capacity(cells.len());
+        for cell in cells {
+            let raw = cell.as_str().unwrap_or("").trim();
+            let id = if raw.contains(':') {
+                raw.to_string()
+            } else {
+                format!("minecraft:{raw}")
+            };
+            if id.len() > 120
+                || !id.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, ':' | '_' | '-' | '.' | '[' | ']' | '=' | ',')
+                })
+            {
+                return Err(format!("方块 id 不合法：{raw}"));
+            }
+            ids.push(id);
+        }
+        out.push(ids);
+    }
+    Ok(out)
+}
+
+/// The fill commands a block grid becomes on the wall.
+fn wall_commands(
+    grid: &[Vec<String>],
+    cx: i32,
+    cz: i32,
+    py: i32,
+    rx: i32,
+    rz: i32,
+) -> Vec<String> {
+    let height = grid.len() as u32;
+    let width = grid.first().map_or(0, Vec::len) as u32;
+    let mut out = Vec::new();
+    for (row, cells) in grid.iter().enumerate() {
+        let y = py + (height as i32 - 1 - row as i32);
+        let mut col = 0usize;
+        while col < cells.len() {
+            let block = &cells[col];
+            let start = col;
+            col += 1;
+            while col < cells.len() && cells[col] == *block {
+                col += 1;
+            }
+            let off1 = start as i32 - width as i32 / 2;
+            let off2 = (col - 1) as i32 - width as i32 / 2;
+            out.push(format!(
+                "fill {} {} {} {} {} {} {}",
+                cx + rx * off1,
+                y,
+                cz + rz * off1,
+                cx + rx * off2,
+                y,
+                cz + rz * off2,
+                block
+            ));
+        }
+    }
+    out
+}
+
 /// What the game thread and the worker thread share.
 struct Chat {
     sender: Sender<Reply>,
@@ -131,6 +264,8 @@ pub(super) struct Config {
     pub(super) base_url: String,
     /// The thinking-mode switch written by /think; None leaves the API's default (on).
     pub(super) thinking: Option<bool>,
+    /// The ticks between two build commands written by /tick, 1..=10; None leaves 2.
+    pub(super) tick: Option<u64>,
 }
 
 /// `deepseek.txt` in the game folder.
@@ -145,6 +280,7 @@ pub(super) fn read_config() -> Config {
         model: "deepseek-flash".to_string(),
         base_url: "https://api.deepseek.com".to_string(),
         thinking: None,
+        tick: None,
     };
     let Ok(text) = std::fs::read_to_string(settings_path()) else {
         return config;
@@ -168,6 +304,12 @@ pub(super) fn read_config() -> Config {
                     "false" | "off" | "disabled" | "0" => Some(false),
                     _ => None,
                 };
+            }
+            "tick" => {
+                config.tick = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| (1..=10).contains(v));
             }
             _ => {}
         }
@@ -223,6 +365,26 @@ pub(super) fn write_model(model: &str) -> std::io::Result<()> {
     text.push_str(model);
     text.push('\n');
     std::fs::write(path, text)
+}
+
+/// The ticks between two build commands: `/tick`, or `tick=` in `deepseek.txt`, else 2.
+static TICK_GAP: OnceLock<AtomicU64> = OnceLock::new();
+
+/// The ticks between two `/build` commands (1..=10).
+pub(super) fn tick_gap() -> u64 {
+    TICK_GAP
+        .get_or_init(|| AtomicU64::new(read_config().tick.unwrap_or(2)))
+        .load(Ordering::Relaxed)
+}
+
+/// `/tick <1..=10>`: sets the gap and writes it to `deepseek.txt`.
+pub(super) fn set_tick_gap(value: u64) -> std::io::Result<()> {
+    let value = value.clamp(1, 10);
+    tick_gap();
+    if let Some(gap) = TICK_GAP.get() {
+        gap.store(value, Ordering::Relaxed);
+    }
+    write_setting("tick", &value.to_string())
 }
 
 /// Replaces a setting line in `deepseek.txt` (or adds it), keeping the rest of the file.
@@ -345,7 +507,7 @@ pub(super) fn request(
     );
     let response = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(270))
+        .timeout_read(Duration::from_secs(360))
         .build()
         .post(&url)
         .set("Content-Type", "application/json")
@@ -447,6 +609,41 @@ impl Game<'_> {
             self.deepseek_think(rest.trim());
             return true;
         }
+        // `/pixelartmodel [宽] [高]` / `/pxm`: the model picks any block for each cell of the grid.
+        if let Some(rest) = message
+            .strip_prefix("/pixelartmodel")
+            .or_else(|| message.strip_prefix("!pixelartmodel"))
+            .or_else(|| message.strip_prefix("/pxm"))
+            .or_else(|| message.strip_prefix("!pxm"))
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+        {
+            self.deepseek_pixelart_model(rest.trim());
+            return true;
+        }
+        // `/pixelart [宽] [高]` / `/px`: the attached image becomes a wall of blocks in front of you.
+        if let Some(rest) = message
+            .strip_prefix("/pixelart")
+            .or_else(|| message.strip_prefix("!pixelart"))
+            .or_else(|| message.strip_prefix("/px"))
+            .or_else(|| message.strip_prefix("!px"))
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+        {
+            self.deepseek_pixelart(rest.trim());
+            return true;
+        }
+        // `/tick <1..=10>`: the ticks between two /build commands. A non-number is left to the
+        // game's own /tick (freeze, step, rate...).
+        if let Some(rest) = message
+            .strip_prefix("/tick")
+            .or_else(|| message.strip_prefix("!tick"))
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+        {
+            let arg = rest.trim();
+            if arg.is_empty() || arg.parse::<u64>().is_ok_and(|v| (1..=10).contains(&v)) {
+                self.deepseek_tick_gap(arg);
+                return true;
+            }
+        }
         // `/file`: the picker for the next request; `/file clear` drops what is attached.
         if let Some(rest) = message
             .strip_prefix("/file")
@@ -495,7 +692,7 @@ impl Game<'_> {
     /// The usage line, with where the settings are read from.
     fn deepseek_usage(&mut self) {
         let text = format!(
-            "!ai <问题> 提问 · /ai key <密钥> 设置 · 配置: {}",
+            "!ai <问题> · /ai key <密钥> · /model <模型> · /think [true|false] · /file · /tick [1~10] · 配置: {}",
             settings_path().display()
         );
         self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, YELLOW));
@@ -553,6 +750,280 @@ impl Game<'_> {
             Err(e) => format!("保存失败: {e}"),
         };
         let color = if text.starts_with("思考模式已") { GRAY } else { RED };
+        self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, color));
+    }
+
+    /// `/pixelartmodel [宽] [高]` (or `/pxm`): the model picks any block per cell of the image's
+    /// grid (not just the 16 concrete colours), and the client cuts the grid and places the wall.
+    fn deepseek_pixelart_model(&mut self, arg: &str) {
+        if super::deepseek_build::busy() || pxm().lock().unwrap().is_some() {
+            let text = "还在施工或等模型，稍等";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+            return;
+        }
+        let Some(attachment) = take_attachment() else {
+            let text = "先用 /file 选一张图片，再 /pxm 32";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+            return;
+        };
+        if !attachment.image {
+            let text = "附加的不是图片：先用 /file 选一张图片";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+            return;
+        }
+        let mut numbers = arg.split_whitespace().filter_map(|s| s.parse::<u32>().ok());
+        let width = numbers.next().unwrap_or(32).clamp(1, 64);
+        let height_wanted = numbers.next().map(|h| h.clamp(1, 256));
+        let Some(player) = self.player.as_ref() else {
+            let text = "还没进入世界";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
+            return;
+        };
+        let px = player.position.x.floor() as i32;
+        let py = player.position.y.floor() as i32;
+        let pz = player.position.z.floor() as i32;
+        let yaw = player.yaw;
+        let Ok(decoded) = image::load_from_memory(&attachment.data) else {
+            let text = "图片解码失败（支持 png/jpeg/webp/gif）";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
+            return;
+        };
+        let rgba = decoded.to_rgba8();
+        let (sw, sh) = rgba.dimensions();
+        if sw == 0 || sh == 0 {
+            let text = "图片是空的";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
+            return;
+        }
+        let height = height_wanted.unwrap_or_else(|| {
+            ((f64::from(width) * f64::from(sh) / f64::from(sw)).round() as i64)
+                .clamp(1, 256) as u32
+        });
+        let resized = image::imageops::resize(
+            &rgba,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut grid = String::new();
+        for row in 0..height {
+            for col in 0..width {
+                let p = resized.get_pixel(col, row).0;
+                grid.push_str(&format!("#{:02x}{:02x}{:02x} ", p[0], p[1], p[2]));
+            }
+            grid.push('\n');
+        }
+        let quadrant = ((yaw / 90.0).round() as i32).rem_euclid(4);
+        let (fx, fz, rx, rz) = match quadrant {
+            0 => (0, 1, -1, 0),
+            1 => (-1, 0, 0, -1),
+            2 => (0, -1, 1, 0),
+            _ => (1, 0, 0, 1),
+        };
+        let cx = px + fx * 2;
+        let cz = pz + fz * 2;
+        let text = format!(
+            "你在玩《我的世界》。把这张图转成一面方块墙。图片已缩成 {width} 列 × {height} 行的网格，\
+             每格的平均颜色如下（第 1 行在最上面，每行从左到右）：\n{grid}\
+             只输出一个 JSON 二维数组：{height} 行，每行 {width} 个方块 id 字符串。\
+             可以用任何方块（石头、木头、羊毛、混凝土、陶瓦、染色玻璃…）来贴近颜色。\
+             只输出数组，不要解释、不要 Markdown。"
+        );
+        let config = read_config();
+        if config.api_key.trim().is_empty() {
+            let msg = "还没有密钥：先 /ai key <你的 DeepSeek API Key>";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", msg, YELLOW));
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("DeepSeek pixel".into())
+            .spawn(move || {
+                let result = match request(&config, &[("user".to_string(), text)], 384_000, Some(&attachment)) {
+                    Ok(reply) => parse_grid(&reply, width, height),
+                    Err(e) => Err(e),
+                };
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            let msg = "无法创建网络线程";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", msg, RED));
+            return;
+        }
+        *pxm().lock().unwrap() = Some(PxmPending {
+            receiver,
+            cx,
+            cz,
+            py,
+            rx,
+            rz,
+            width,
+            height,
+        });
+        let msg = format!("让模型按 {width}×{height} 的网格挑方块（可能较慢，可用 /think false 加速）");
+        self.deepseek_say(Self::deepseek_line("[像素画] ", &msg, GRAY));
+    }
+
+    /// Takes a finished `/pxm` grid and queues its wall.
+    fn deepseek_pxm_tick(&mut self) {
+        let received = {
+            let slot = pxm().lock().unwrap();
+            slot.as_ref().map(|p| p.receiver.try_recv())
+        };
+        let finished = match received {
+            Some(Ok(result)) => pxm().lock().unwrap().take().map(|p| (result, p)),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => pxm()
+                .lock()
+                .unwrap()
+                .take()
+                .map(|p| (Err("模型线程断了".to_string()), p)),
+            _ => None,
+        };
+        let Some((result, pending)) = finished else {
+            return;
+        };
+        match result {
+            Ok(grid) => {
+                let commands = wall_commands(&grid, pending.cx, pending.cz, pending.py, pending.rx, pending.rz);
+                let count = commands.len();
+                if super::deepseek_build::enqueue_commands(self.ticks, commands) {
+                    let text = format!(
+                        "像素画（模型）{}×{}，共 {count} 条命令，开始施工",
+                        pending.width, pending.height
+                    );
+                    self.deepseek_say(Self::deepseek_line("[像素画] ", &text, GRAY));
+                } else {
+                    let text = "还在施工，等这一轮做完";
+                    self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+                }
+            }
+            Err(problem) => {
+                let text = format!("没能生成像素画：{}", clip(&problem, 200));
+                self.deepseek_say(Self::deepseek_line("[像素画] ", &text, RED));
+            }
+        }
+    }
+
+    /// `/pixelart [宽] [高]` (or `/px`): the attached image becomes a wall of concrete blocks in
+    /// front of the player. The client does the grid, the palette match and the coordinates.
+    fn deepseek_pixelart(&mut self, arg: &str) {
+        if super::deepseek_build::busy() {
+            let text = "还在施工，等这一轮做完";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+            return;
+        }
+        let Some(attachment) = take_attachment() else {
+            let text = "先用 /file 选一张图片，再 /pixelart 32";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+            return;
+        };
+        if !attachment.image {
+            let text = "附加的不是图片：先用 /file 选一张图片";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+            return;
+        }
+        let mut numbers = arg.split_whitespace().filter_map(|s| s.parse::<u32>().ok());
+        let width = numbers.next().unwrap_or(32).clamp(1, 64);
+        let height_wanted = numbers.next().map(|h| h.clamp(1, 256));
+        let Some(player) = self.player.as_ref() else {
+            let text = "还没进入世界";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
+            return;
+        };
+        let px = player.position.x.floor() as i32;
+        let py = player.position.y.floor() as i32;
+        let pz = player.position.z.floor() as i32;
+        let yaw = player.yaw;
+        let Ok(decoded) = image::load_from_memory(&attachment.data) else {
+            let text = "图片解码失败（支持 png/jpeg/webp/gif）";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
+            return;
+        };
+        let rgba = decoded.to_rgba8();
+        let (sw, sh) = rgba.dimensions();
+        if sw == 0 || sh == 0 {
+            let text = "图片是空的";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
+            return;
+        }
+        let height = height_wanted.unwrap_or_else(|| {
+            ((f64::from(width) * f64::from(sh) / f64::from(sw)).round() as i64)
+                .clamp(1, 256) as u32
+        });
+        let resized = image::imageops::resize(
+            &rgba,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+        // The wall stands 2 blocks in front of the player, along the side (`right`) axis; rows
+        // go up from the feet.
+        let quadrant = ((yaw / 90.0).round() as i32).rem_euclid(4);
+        let (fx, fz, rx, rz) = match quadrant {
+            0 => (0, 1, -1, 0),
+            1 => (-1, 0, 0, -1),
+            2 => (0, -1, 1, 0),
+            _ => (1, 0, 0, 1),
+        };
+        let cx = px + fx * 2;
+        let cz = pz + fz * 2;
+        let mut commands = Vec::new();
+        for row in 0..height {
+            let y = py + (height as i32 - 1 - row as i32);
+            let mut col = 0;
+            while col < width {
+                let p = resized.get_pixel(col, row).0;
+                let block = nearest_block(p[0], p[1], p[2]);
+                let start = col;
+                col += 1;
+                while col < width {
+                    let q = resized.get_pixel(col, row).0;
+                    if nearest_block(q[0], q[1], q[2]) != block {
+                        break;
+                    }
+                    col += 1;
+                }
+                let off1 = start as i32 - width as i32 / 2;
+                let off2 = (col - 1) as i32 - width as i32 / 2;
+                commands.push(format!(
+                    "fill {} {} {} {} {} {} {}",
+                    cx + rx * off1,
+                    y,
+                    cz + rz * off1,
+                    cx + rx * off2,
+                    y,
+                    cz + rz * off2,
+                    block
+                ));
+            }
+        }
+        let count = commands.len();
+        if !super::deepseek_build::enqueue_commands(self.ticks, commands) {
+            let text = "还在施工，等这一轮做完";
+            self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
+            return;
+        }
+        let text = format!("像素画 {width}×{height}，共 {count} 条命令，开始施工");
+        self.deepseek_say(Self::deepseek_line("[像素画] ", &text, GRAY));
+    }
+
+    /// `/tick [1..=10]`: shows or sets the ticks between two `/build` commands.
+    fn deepseek_tick_gap(&mut self, arg: &str) {
+        if arg.is_empty() {
+            let gap = tick_gap();
+            let text = format!(
+                "发送间隔：{gap} tick（约 {} 条/秒）· 用法：/tick 1~10",
+                20 / gap.max(1)
+            );
+            self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, YELLOW));
+            return;
+        }
+        let value = arg.parse::<u64>().unwrap_or(2).clamp(1, 10);
+        let text = match set_tick_gap(value) {
+            Ok(()) => format!("发送间隔已设为 {value} tick"),
+            Err(e) => format!("保存失败: {e}"),
+        };
+        let color = if text.starts_with("发送间隔已设") { GRAY } else { RED };
         self.deepseek_say(Self::deepseek_line("[DeepSeek] ", &text, color));
     }
 
@@ -689,6 +1160,7 @@ impl Game<'_> {
     /// game under a server (`remote` set), which the window always is.
     pub(super) fn deepseek_tick(&mut self) {
         self.deepseek_attachments();
+        self.deepseek_pxm_tick();
         let mut finished: Vec<Reply> = Vec::new();
         {
             let mut chat = chat().lock().unwrap();

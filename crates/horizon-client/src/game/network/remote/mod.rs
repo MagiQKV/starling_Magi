@@ -2298,6 +2298,10 @@ impl Game<'_> {
             return false;
         }
         let plain = content.plain();
+        // A build's command success feedback is held back; errors still show.
+        if super::deepseek_build::silent_feedback(&plain) {
+            return false;
+        }
         let focused = self.screen == Screen::Chat;
         if source == horizon_client::chat::ChatSource::Player {
             self.ui.chat.add_signed(

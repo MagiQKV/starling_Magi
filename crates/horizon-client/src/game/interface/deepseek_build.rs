@@ -6,7 +6,7 @@
 //! Commands are sent as the player's own, so the server decides what is legal. Single player needs
 //! cheats on; on a server, you need to be op.
 
-use super::deepseek::{Attachment, Config, clip, read_config, request, take_attachment};
+use super::deepseek::{Attachment, Config, clip, read_config, request, take_attachment, tick_gap};
 use super::Game;
 use horizon_client::text::{GRAY, RED, WHITE, YELLOW};
 use horizon_protocol::packets::play::{Serverbound as S, SetCommandBlock};
@@ -16,20 +16,39 @@ use std::{
         Mutex, OnceLock,
         mpsc::{self, Receiver, Sender},
     },
+    time::{Duration, Instant},
 };
 
 /// The commands a plan may use: the batch builders, nothing that touches player data.
 const ALLOWED: [&str; 2] = ["fill ", "setblock "];
 /// How many items one plan may hold.
-const MAX_COMMANDS: usize = 30;
-/// Ticks between two items, so a batch is not one burst.
-const TICK_GAP: u64 = 2;
+const MAX_COMMANDS: usize = 3000;
+
 
 /// What one item of a plan does: a chat command, or a command block filled through its packet.
 enum Step {
     Command(String),
     Block(BlockWrite),
+    /// A precise shape the client generates itself (a `fill` cannot draw a ball).
+    Shape(ShapeWrite),
 }
+
+/// A shape to generate: a sphere, a cylinder or a pyramid, from the model's parameters.
+struct ShapeWrite {
+    /// "sphere", "cylinder" or "pyramid".
+    kind: String,
+    pos: [i32; 3],
+    /// Sphere and cylinder radius, pyramid's half base; 1..=48.
+    radius: i32,
+    /// Cylinder height, pyramid height; 1..=96.
+    height: i32,
+    block: String,
+    /// A sphere or cylinder's shell only.
+    hollow: bool,
+}
+
+/// How many chat commands one shape may generate.
+const MAX_SHAPE_COMMANDS: usize = 4000;
 
 /// A command block to place and fill: where it goes, which block, and its command text.
 struct BlockWrite {
@@ -81,6 +100,35 @@ fn build() -> &'static Mutex<Build> {
     })
 }
 
+/// Until when a build's own command success feedback is kept out of the chat.
+static QUIET_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn quiet_until() -> &'static Mutex<Option<Instant>> {
+    QUIET_UNTIL.get_or_init(|| Mutex::new(None))
+}
+
+/// Keeps a build command out of the chat: while the gap timer runs, the server's success
+/// feedback ("已成功填充…", "已更改位于…") is not shown, so a plan of hundreds of commands does
+/// not flood the chat. Errors (a refused command) are not matched and still show.
+pub(super) fn silent_feedback(plain: &str) -> bool {
+    let quiet = quiet_until()
+        .lock()
+        .unwrap()
+        .is_some_and(|until| Instant::now() < until);
+    if !quiet {
+        return false;
+    }
+    let text = plain.trim();
+    [
+        "已成功填充",
+        "已更改位于",
+        "Successfully filled",
+        "Changed the block at",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
 /// The direction a yaw looks along, as the prompt says it (0 is south, 90 is west).
 fn facing_word(yaw: f32) -> &'static str {
     let yaw = yaw.rem_euclid(360.0);
@@ -100,14 +148,19 @@ fn prompt(description: &str, at: [f64; 3], facing: &str) -> String {
     format!(
         "你在玩《我的世界》。玩家站在 x={:.1}, y={:.1}, z={:.1}，面朝{facing}。\n\
          需求：{description}\n\
-         只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。数组元素可以是两种：\n\
+         只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。数组元素可以是三种：\n\
          1. 命令字符串，只能用 /fill 和 /setblock；\n\
          2. 命令方块对象，形如 {{\"pos\":[x,y,z],\"kind\":\"impulse|repeating|chain\",\
-         \"command\":\"要写入的命令，不带斜杠\"}}，用来把长命令写进命令方块，长度不受聊天限制。\n\
+         \"command\":\"要写入的命令，不带斜杠\"}}，用来把长命令写进命令方块，长度不受聊天限制；\n\
+         3. 精确形状对象（球、圆柱、金字塔由客户端精确生成，fill 画不出球）：\
+         {{\"shape\":\"sphere|cylinder|pyramid\",\"pos\":[x,y,z],\"radius\":5,\
+         \"block\":\"minecraft:stone\",\"hollow\":false}}，cylinder 和 pyramid 的 pos 是底面中心，\
+         圆柱和金字塔用 height（高度）；radius 最大 48，height 最大 96；hollow 表示只要外壳。\n\
          规则：坐标取整数，都在玩家周围 24 格内；每条 fill 的跨度不超过 16 格；\
          方块 id 用合法的 minecraft: 前缀，例如 minecraft:oak_planks。最多 {MAX_COMMANDS} 个元素。\n\
          示例：[\"/fill 100 64 -20 104 64 -24 minecraft:oak_planks\", \
-         {{\"pos\":[102,64,-22],\"kind\":\"impulse\",\"command\":\"give @p minecraft:stick\"}}]",
+         {{\"pos\":[102,64,-22],\"kind\":\"impulse\",\"command\":\"give @p minecraft:stick\"}},\
+         {{\"shape\":\"sphere\",\"pos\":[100,66,-20],\"radius\":5,\"block\":\"minecraft:glass\"}}]",
         at[0], at[1], at[2]
     )
 }
@@ -193,6 +246,174 @@ fn json_safe(text: &str) -> String {
     out
 }
 
+/// Integer square root, for the sphere's rows.
+fn isqrt(n: i32) -> i32 {
+    if n <= 0 {
+        return 0;
+    }
+    let mut r = (n as f64).sqrt() as i32;
+    while (r + 1) * (r + 1) <= n {
+        r += 1;
+    }
+    while r * r > n {
+        r -= 1;
+    }
+    r
+}
+
+/// A shape object of the answer: `{"shape":"sphere","pos":[x,y,z],"radius":5,"block":"minecraft:stone","hollow":false}`.
+fn parse_shape(value: &serde_json::Value) -> Option<ShapeWrite> {
+    let kind = value.get("shape")?.as_str()?.to_ascii_lowercase();
+    if !matches!(kind.as_str(), "sphere" | "cylinder" | "pyramid") {
+        return None;
+    }
+    let pos = value.get("pos")?.as_array()?;
+    if pos.len() != 3 {
+        return None;
+    }
+    let pos = [
+        pos[0].as_i64()? as i32,
+        pos[1].as_i64()? as i32,
+        pos[2].as_i64()? as i32,
+    ];
+    let radius = value
+        .get("radius")
+        .and_then(|r| r.as_i64())
+        .unwrap_or(5)
+        .clamp(1, 48) as i32;
+    let height = value
+        .get("height")
+        .and_then(|h| h.as_i64())
+        .unwrap_or(radius as i64)
+        .clamp(1, 96) as i32;
+    let raw = value
+        .get("block")
+        .and_then(|b| b.as_str())
+        .unwrap_or("minecraft:stone")
+        .trim();
+    if raw.is_empty()
+        || raw.len() > 120
+        || !raw.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '.' | '[' | ']' | '=' | ',')
+        })
+    {
+        return None;
+    }
+    let block = if raw.contains(':') {
+        raw.to_string()
+    } else {
+        format!("minecraft:{raw}")
+    };
+    let hollow = value
+        .get("hollow")
+        .and_then(|h| h.as_bool())
+        .unwrap_or(false);
+    Some(ShapeWrite {
+        kind,
+        pos,
+        radius,
+        height,
+        block,
+        hollow,
+    })
+}
+
+/// The chat commands a shape becomes (fill lines for a solid sphere and cylinder, air fills for
+/// a hollow one).
+fn shape_commands(shape: &ShapeWrite) -> Vec<String> {
+    let [x0, y0, z0] = shape.pos;
+    let r = shape.radius;
+    let inner = if shape.hollow { (r - 1).max(0) } else { 0 };
+    let mut out: Vec<String> = Vec::new();
+    match shape.kind.as_str() {
+        "sphere" => {
+            for y in -r..=r {
+                for x in -r..=r {
+                    let d2 = x * x + y * y;
+                    if d2 > r * r || out.len() >= MAX_SHAPE_COMMANDS {
+                        continue;
+                    }
+                    let zmax = isqrt(r * r - d2);
+                    out.push(format!(
+                        "fill {} {} {} {} {} {} {}",
+                        x0 + x,
+                        y0 + y,
+                        z0 - zmax,
+                        x0 + x,
+                        y0 + y,
+                        z0 + zmax,
+                        shape.block
+                    ));
+                    if shape.hollow && inner > 0 && d2 <= inner * inner && out.len() < MAX_SHAPE_COMMANDS {
+                        let zmin = isqrt(inner * inner - d2);
+                        out.push(format!(
+                            "fill {} {} {} {} {} {} minecraft:air",
+                            x0 + x,
+                            y0 + y,
+                            z0 - zmin,
+                            x0 + x,
+                            y0 + y,
+                            z0 + zmin
+                        ));
+                    }
+                }
+            }
+        }
+        "cylinder" => {
+            for y in 0..shape.height {
+                for x in -r..=r {
+                    if out.len() >= MAX_SHAPE_COMMANDS {
+                        continue;
+                    }
+                    let zmax = isqrt(r * r - x * x);
+                    out.push(format!(
+                        "fill {} {} {} {} {} {} {}",
+                        x0 + x,
+                        y0 + y,
+                        z0 - zmax,
+                        x0 + x,
+                        y0 + y,
+                        z0 + zmax,
+                        shape.block
+                    ));
+                    if shape.hollow && inner > 0 && x * x <= inner * inner && out.len() < MAX_SHAPE_COMMANDS {
+                        let zmin = isqrt(inner * inner - x * x);
+                        out.push(format!(
+                            "fill {} {} {} {} {} {} minecraft:air",
+                            x0 + x,
+                            y0 + y,
+                            z0 - zmin,
+                            x0 + x,
+                            y0 + y,
+                            z0 + zmin
+                        ));
+                    }
+                }
+            }
+        }
+        "pyramid" => {
+            for k in 0..shape.height {
+                let half = (r - k).max(0);
+                if out.len() >= MAX_SHAPE_COMMANDS {
+                    break;
+                }
+                out.push(format!(
+                    "fill {} {} {} {} {} {} {}",
+                    x0 - half,
+                    y0 + k,
+                    z0 - half,
+                    x0 + half,
+                    y0 + k,
+                    z0 + half,
+                    shape.block
+                ));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// The steps in a reply, between the outermost brackets.
 fn parse(reply: &str) -> Vec<Step> {
     let (Some(start), Some(end)) = (reply.find('['), reply.rfind(']')) else {
@@ -209,7 +430,9 @@ fn parse(reply: &str) -> Vec<Step> {
     for item in &items {
         let step = match item {
             serde_json::Value::String(raw) => allowed_line(raw).map(Step::Command),
-            serde_json::Value::Object(_) => parse_block(item).map(Step::Block),
+            serde_json::Value::Object(_) => parse_block(item)
+                .map(Step::Block)
+                .or_else(|| parse_shape(item).map(Step::Shape)),
             _ => None,
         };
         if let Some(step) = step {
@@ -259,6 +482,24 @@ fn spawn(
             note: "无法创建网络线程".to_string(),
         });
     }
+}
+
+/// Whether a plan or a client-generated build is still going.
+pub(super) fn busy() -> bool {
+    let build = build().lock().unwrap();
+    build.pending || !build.queue.is_empty()
+}
+
+/// Queues client-generated commands (a `/pixelart` wall) for the paced sending.
+pub(super) fn enqueue_commands(now: u64, commands: Vec<String>) -> bool {
+    let mut build = build().lock().unwrap();
+    if build.pending || !build.queue.is_empty() {
+        return false;
+    }
+    build.total = commands.len();
+    build.queue = commands.into_iter().map(Step::Command).collect();
+    build.wait_until = now + 1;
+    true
 }
 
 impl Game<'_> {
@@ -347,10 +588,30 @@ impl Game<'_> {
                 self.deepseek_say(Self::deepseek_line("[建造] ", &text, RED));
                 return;
             }
-            let total = steps.len();
+            let mut queue: VecDeque<Step> = VecDeque::new();
+            let mut total = 0;
+            for step in steps {
+                match step {
+                    Step::Shape(shape) => {
+                        for line in shape_commands(&shape) {
+                            queue.push_back(Step::Command(line));
+                            total += 1;
+                        }
+                    }
+                    other => {
+                        queue.push_back(other);
+                        total += 1;
+                    }
+                }
+            }
+            if total == 0 {
+                let text = "没能生成命令：形状参数无效";
+                self.deepseek_say(Self::deepseek_line("[建造] ", text, RED));
+                return;
+            }
             {
                 let mut build = build().lock().unwrap();
-                build.queue = steps.into_iter().collect();
+                build.queue = queue;
                 build.total = total;
                 build.wait_until = now + 1;
             }
@@ -364,13 +625,14 @@ impl Game<'_> {
             let mut build = build().lock().unwrap();
             if !build.queue.is_empty() && now >= build.wait_until {
                 next = build.queue.pop_front();
-                build.wait_until = now + TICK_GAP;
+                build.wait_until = now + tick_gap();
                 left = build.queue.len();
             }
         }
         let Some(step) = next else {
             return;
         };
+        *quiet_until().lock().unwrap() = Some(Instant::now() + Duration::from_secs(3));
         match step {
             Step::Command(command) => {
                 self.send_chat_from_screen(&format!("/{command}"));
