@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The port ledger: every vanilla method next to the Horizon functions that port it, both ways, and the gaps.
+"""The port ledger: every vanilla method next to the Sunrise functions that port it, both ways, and the gaps.
 
 vanilla_map.py maps vanilla classes to the files that name them. The ledger goes one level down and both
 ways: each vanilla method (from the game jar's bytecode and the decompiled sources) to the Rust functions,
@@ -34,7 +34,7 @@ method-by-method reading misses:
     python3 tools/port_ledger.py build                         # index into .local/port-ledger/ledger.json
     python3 tools/port_ledger.py where KineticWeapon.damageEntities
     python3 tools/port_ledger.py where ShulkerBulletRenderer   # a whole class
-    python3 tools/port_ledger.py what crates/horizon-client/src/game/items/spear.rs:150
+    python3 tools/port_ledger.py what crates/sunrise-gameplay-common/src/game/items/spear.rs:150
     python3 tools/port_ledger.py class Shulker                 # every method: ported where, or not
     python3 tools/port_ledger.py issue 3123                    # the classes, code and gaps a report points at
     python3 tools/port_ledger.py blame blaze v                 # what computes a field a parity trace shows differ
@@ -66,10 +66,8 @@ import subprocess
 import sys
 import tempfile
 
-try:
-    import lab
-except ImportError:
-    from . import lab
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import lab
 
 ROOT = Path(os.environ.get("PORT_LEDGER_ROOT") or Path(__file__).resolve().parents[1])
 OUT = Path(os.environ.get("PORT_LEDGER_OUT") or ROOT / ".local" / "port-ledger")
@@ -343,10 +341,10 @@ MAP_DIR = ROOT / "tools" / "port_map"
 # Why a vanilla method or class needs no port of its own (`skip:<reason>` in the verdict map).
 SKIP_REASONS = {
     "java": "Java plumbing Rust doesn't need: codecs, builders, collections, caches, JIT-minded optimisations",
-    "data": "data Horizon reads from tables or files instead of code: registries, bootstraps, datagen",
-    "ui": "layout or drawing Horizon's own UI and renderer do differently, with no behaviour of its own",
+    "data": "data Sunrise reads from tables or files instead of code: registries, bootstraps, datagen",
+    "ui": "layout or drawing Sunrise's own UI and renderer do differently, with no behaviour of its own",
     "debug": "debug and developer tooling",
-    "service": "an online service Horizon doesn't offer: Realms, telemetry, chat reporting, social",
+    "service": "an online service Sunrise doesn't offer: Realms, telemetry, chat reporting, social",
     "server": "dedicated-server and JVM tooling: RCON, JMX, the server GUI, profilers",
     "other": "see the note",
 }
@@ -590,10 +588,7 @@ def jar_entries(jar):
 
 def parse_class_bytes(item):
     name, data = item
-    try:
-        import class_index
-    except ImportError:
-        from . import class_index
+    from tools import class_index
     try:
         cf = class_index.ClassFile(data)
     except Exception:
@@ -757,7 +752,9 @@ def parse_rust(path):
             header = " ".join(code[seg_start:i].split())
             m = RUST_FN.search(header)
             impl_type = next((s[1] for s in reversed(scopes) if s[0] in ("impl", "trait")), None)
-            if m and "=" not in header[:m.start()]:
+            # An attribute's `=` (`#[sunrise_loop(name = "x")]`) says nothing about what follows it.
+            before = re.sub(r"#!?\[[^\]]*\]", "", header[:m.start()]) if m else ""
+            if m and "=" not in before:
                 line = line_of(starts, seg_start + (code[seg_start:i].find("fn") if "fn" in code[seg_start:i] else 0))
                 owner = next((s[1] for s in reversed(scopes) if s[0] == "fn"), None)
                 in_tests = any(s[0] == "mod" and s[1] in ("tests", "test") for s in scopes) or "#[test]" in header
@@ -973,7 +970,7 @@ def parse_rust(path):
 
 
 def rust_files():
-    out = subprocess.run(["git", "ls-files", "crates/*.rs", "launcher/*.rs"], cwd=ROOT, capture_output=True, text=True).stdout
+    out = subprocess.run(["git", "ls-files", "crates/*.rs"], cwd=ROOT, capture_output=True, text=True).stdout
     return [f for f in out.split() if f.endswith(".rs")]
 
 
@@ -1095,12 +1092,12 @@ def registry_aliases(sources, van):
     return out
 
 
-ORACLE_DIR = ROOT / "mods" / "horizon" / "src" / "test" / "java" / "dev" / "horizonlab" / "parity"
+ORACLE_DIR = ROOT / "mods" / "sunrise" / "src" / "test" / "java" / "dev" / "sunriselab" / "parity"
 
 
 def harness_coverage(van, methods, fns, edges, known):
     """The parity harnesses that cover each ported method. A harness (tools/test_*_parity.py) runs a vanilla oracle
-    (mods/horizon/src/test/java/.../parity/*.java) and a Rust fixture (crates/*/examples/**/*_fixture.rs) on the same
+    (mods/sunrise/src/test/java/.../parity/*.java) and a Rust fixture (crates/*/examples/**/*_fixture.rs) on the same
     inputs. It covers a method when its fixture reaches the method's port and the vanilla side is in reach too: the
     oracle calls into the method, or the harness or oracle names the method's class (oracles often reach vanilla
     through an interface, a block state for the block, which a call graph can't follow)."""
@@ -1395,7 +1392,7 @@ def build(sources, jars, jobs):
         return lineage_cache[cp]
 
     def resembles_a_class(name):
-        """HurtByTarget is HurtByTargetGoal's port; Game and MotionWorld are Horizon's own containers."""
+        """HurtByTarget is HurtByTargetGoal's port; Game and MotionWorld are Sunrise's own containers."""
         n = name.lower()
         i = bisect.bisect_left(simple_names, n)
         return i < len(simple_names) and simple_names[i].startswith(n)
@@ -1403,7 +1400,7 @@ def build(sources, jars, jobs):
     def owner_fits(fid, class_path):
         """Whether a fn's impl type lets it port a method of `class_path`: `impl HurtByTarget` doesn't port
         AvoidEntityGoal.canUse however alike the names; `impl Mob` may port LivingEntity's or Zombie's; a fn
-        on one of Horizon's own containers (Game, Sim, MotionWorld) may port anything."""
+        on one of Sunrise's own containers (Game, Sim, MotionWorld) may port anything."""
         owner = fns[fid].get("owner")
         if not owner:
             return True
@@ -1811,7 +1808,7 @@ def build(sources, jars, jobs):
         return set()
 
     def substantial(c):
-        """Worth reporting as a missing call: Horizon ports it as a function of its own (or an override
+        """Worth reporting as a missing call: Sunrise ports it as a function of its own (or an override
         of it), or it is more than a getter."""
         if any(ported.get(o) for o in [c] + overrides(c)):
             return True
@@ -1929,7 +1926,7 @@ def build(sources, jars, jobs):
         gaps.append({"kind": "stale", **s})
     for row in map_problems:
         gaps.append({"kind": "map", "src": row["src"], "row": row["vanilla"], "problem": row["problem"]})
-    # Whole classes nothing ports, in packages where Horizon ports the neighbours (a renderer, a sound
+    # Whole classes nothing ports, in packages where Sunrise ports the neighbours (a renderer, a sound
     # instance, a goal): the kind of gap no call graph shows, since the game reaches them by registration.
     by_class = defaultdict(list)
     for k, m in methods.items():
@@ -2339,7 +2336,7 @@ def issue_text(ref):
 
 
 REPORT_BOILERPLATE = re.compile(
-    r"^\W*(\*\*)?(version|os|horizon version|os, cpu, gpu|reported on discord|attachments|opened by|tags)\b.*$"
+    r"^\W*(\*\*)?(version|os|sunrise version|os, cpu, gpu|reported on discord|attachments|opened by|tags)\b.*$"
     r"|^\W*(what i did|what happened|what i expected)\s*:", re.I | re.M)
 
 
@@ -2640,7 +2637,7 @@ def changed_ranges(base):
     mb = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if mb.returncode:
         sys.exit(f"No merge base with {base}: {mb.stderr.strip()}")
-    diff = subprocess.run(["git", "diff", "-U0", mb.stdout.strip(), "--", "crates", "launcher"],
+    diff = subprocess.run(["git", "diff", "-U0", mb.stdout.strip(), "--", "crates"],
                           cwd=ROOT, capture_output=True, text=True).stdout
     ranges, path = defaultdict(list), None
     for line in diff.splitlines():

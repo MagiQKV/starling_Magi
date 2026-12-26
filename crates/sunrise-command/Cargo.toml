@@ -1,0 +1,18 @@
+[package]
+name = "sunrise-command"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Commands (Brigadier): the vanilla command tree, argument types, selectors, parsing, suggestions and the network form of the tree"
+
+[dependencies]
+sunrise-game-data = { path = "../sunrise-game-data" }
+sunrise-core = { path = "../sunrise-core" }
+mod_vocab = { package = "sunrise-mod-vocab", path = "../sunrise-mod-vocab" }
+sunrise-items = { path = "../sunrise-items" }
+sunrise-protocol = { path = "../sunrise-protocol" }
+sunrise-world = { path = "../sunrise-world" }
+
+[lints]
+workspace = true

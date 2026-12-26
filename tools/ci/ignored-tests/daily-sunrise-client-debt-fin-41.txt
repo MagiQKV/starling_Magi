@@ -1,0 +1,9 @@
+sunrise-client cut_layout::game::server_side::native_damage_tests::a_death_listener_without_post_runs_before_the_next_hurt lib daily resources
+sunrise-client cut_layout::game::server_side::native_damage_tests::a_dolphin_goal_move_posts_before_the_next_goal lib daily child-process
+sunrise-client cut_layout::game::server_side::native_damage_tests::a_falling_block_finishes_each_hit_before_the_next_victim lib daily resources
+sunrise-client cut_layout::game::server_side::native_damage_tests::borrowed_mob_landing_posts_before_the_travel_tail lib daily child-process
+sunrise-client cut_layout::game::server_side::native_damage_tests::borrowed_pufferfish_posts_before_poison_and_the_next_sting lib daily child-process
+sunrise-client cut_layout::game::server_side::native_damage_tests::guest_landing_posts_before_its_ground_hit lib daily resources
+sunrise-client cut_layout::game::server_side::native_damage_tests::mounted_fall_posts_before_the_next_rider lib daily child-process
+sunrise-client cut_layout::game::server_side::native_damage_tests::ordinary_guest_move_settles_fall_before_resuming lib daily child-process
+sunrise-client cut_layout::game::server_side::native_damage_tests::projectile_killing_hit_posts_before_its_follow_up lib daily child-process

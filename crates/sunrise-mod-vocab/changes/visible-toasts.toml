@@ -1,0 +1,3 @@
+ids = ["method:prelude::ScreensClientHost::visible_toasts"]
+why = "#7191: a client mod reads where the visible toasts are drawn (ToastManager.visibleToasts), one GUI-pixel rectangle per toast in draw order with the slide-in, so a recipe viewer (JEI) can reflow its top-right panel around them instead of covering them."
+migrate = "Nothing to change: additive."

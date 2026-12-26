@@ -1,0 +1,2 @@
+# Synthetic input injection must not fire device-input hooks.
+sunrise-client-gameplay game::client_side::native_client_input::tests::synthetic_key_and_wheel_do_not_fire_device_hooks lib daily resources

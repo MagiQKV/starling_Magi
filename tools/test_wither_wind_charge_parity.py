@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Wind charges meeting a wither, on a dedicated server, against vanilla's, seen by a vanilla client.
 
-A vanilla dedicated server and Horizon's (`horizon-client --dedicated --nogui`) each serve a copy of one flat world
+A vanilla dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each serve a copy of one flat world
 vanilla generated first, with Alice an operator in survival. Three summoned withers (NoAI, so none heals, moves or
 shoots) each take one charge from above:
 
@@ -15,10 +15,11 @@ with is not asked: only that it changed.
 """
 import sys
 
-try:
-    from . import test_locator_bar_parity as locator
-except ImportError:
-    import test_locator_bar_parity as locator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
 
 NAME = 'wither-wind-charge-parity'
 # server_dir and generate_world write these server.properties.

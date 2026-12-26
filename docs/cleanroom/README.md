@@ -4,7 +4,7 @@
 > October 2026, except that local paths, machine names and the names of private files are replaced by a
 > description of what they were, and the last section was added. Nothing else was changed.
 
-Horizon's first shader pack support was written from another loader's source code, under a licence we do not meet,
+Sunrise's first shader pack support was written from another loader's source code, under a licence we do not meet,
 and it is being removed. This folder holds what is needed to bring the feature back without taking anyone's code: a
 specification written from public documentation, and the rules that keep the people who implement it away from
 everything else.
@@ -25,9 +25,9 @@ An agent session that has read any forbidden material is disqualified for both r
 
 | | Spec team | Implementation team |
 |---|---|---|
-| May read | Public documentation of the pack format for pack authors (OptiFine's `shaders.txt` / `shaders.properties` docs, the `shaders.properties` documentation site, ShaderDoc, the shaderLABS wiki, tutorials about writing packs); the GLSL and OpenGL specifications; packs' own `.properties` and `.lang` files and folder layout; Minecraft 26.3 | **This folder only** (the spec, its open questions, the answers to its questions); Minecraft 26.3 (the project's reference, as for every Horizon feature); wgpu and naga documentation; Horizon's code outside the removed shader feature |
-| May use | web search and fetch for documentation pages; local copies of public packs | running shader packs inside Horizon as black boxes and looking at the result; the packs' own `.properties` and `.lang` files when a test needs them |
-| Never | source or binaries of Iris, OptiFine, Oculus, Canvas, Sodium or any other loader or renderer; Horizon's removed shader code (`crates/horizon-shaderpack`, `java_pack.rs`, `gfx/java_stages.rs`, `gfx/java_terrain.rs`, `gfx/pack_stages.rs`, `shader_pack.rs`, `docs/shader-packs.md`, `docs/java-packs.md`), its git history and its PRs; "how X does it" answers built from code | everything in the spec team's "Never" column, **and** the documentation the spec team read (the spec is the only channel), old Horizon notes, reports or issues about the removed feature, and `git log` / `git show` / `git blame` of the removed paths |
+| May read | Public documentation of the pack format for pack authors (OptiFine's `shaders.txt` / `shaders.properties` docs, the `shaders.properties` documentation site, ShaderDoc, the shaderLABS wiki, tutorials about writing packs); the GLSL and OpenGL specifications; packs' own `.properties` and `.lang` files and folder layout; Minecraft 26.3 | **This folder only** (the spec, its open questions, the answers to its questions); Minecraft 26.3 (the project's reference, as for every Sunrise feature); wgpu and naga documentation; Sunrise's code outside the removed shader feature |
+| May use | web search and fetch for documentation pages; local copies of public packs | running shader packs inside Sunrise as black boxes and looking at the result; the packs' own `.properties` and `.lang` files when a test needs them |
+| Never | source or binaries of Iris, OptiFine, Oculus, Canvas, Sodium or any other loader or renderer; Sunrise's removed shader code (`crates/sunrise-shaderpack`, `java_pack.rs`, `gfx/java_stages.rs`, `gfx/java_terrain.rs`, `gfx/pack_stages.rs`, `shader_pack.rs`, `docs/shader-packs.md`, `docs/java-packs.md`), its git history and its PRs; "how X does it" answers built from code | everything in the spec team's "Never" column, **and** the documentation the spec team read (the spec is the only channel), old Sunrise notes, reports or issues about the removed feature, and `git log` / `git show` / `git blame` of the removed paths |
 
 The Khronos GLSL and OpenGL specifications are public standards the spec cites by section. Whether the implementation
 team may read them directly (they are needed to write a GLSL front end) is Ludovic's call; the spec team's
@@ -41,11 +41,11 @@ needed, the spec team records the observation (what was seen, with which pack an
 1. **Spec.** The spec team writes `shader-packs-spec.md`, tags each statement with its source, and lists in section 9
    every point the documentation leaves open or contradicts. Each revision updates the revision line at the top,
    `provenance-log.md`, and a short changelog at the end of the spec.
-2. **Implementation.** The implementation team builds the feature in Horizon from the spec, in Rust on wgpu/naga,
-   following Horizon's usual rules (small PRs, harnesses, both single-player paths, `pr_ready.py`). Every PR body says
+2. **Implementation.** The implementation team builds the feature in Sunrise from the spec, in Rust on wgpu/naga,
+   following Sunrise's usual rules (small PRs, harnesses, both single-player paths, `pr_ready.py`). Every PR body says
    which spec revision it implements and links the decisions it relied on.
 3. **Open questions.** For each OQ of section 9 the implementer decides from first principles and from tests (packs
-   run in Horizon, vanilla 26.3, the GL conventions in spec 5.5), and records the decision and the test in
+   run in Sunrise, vanilla 26.3, the GL conventions in spec 5.5), and records the decision and the test in
    `decisions.md`. A decision is never taken from another implementation, its code, its issue tracker or its changelog.
 4. **Questions back to the spec team.** When the spec is unclear, the implementer writes `questions/Q-NNN.md`: the
    spec section, the question, and what was observed. It contains no code from anywhere else and no guess about how
@@ -78,13 +78,15 @@ needed, the spec team records the observation (what was seen, with which pack an
 ## Orchestrator decisions (2026-10-24)
 
 - The implementation team **may read the Khronos GLSL and OpenGL specifications** directly. They are public language standards, not any loader.
-- **OQ-2: Horizon does not define another loader's identity macros** (`IS_IRIS`, `IRIS_VERSION`, `IRIS_FEATURE_*`, or OptiFine's version macro if one names OptiFine itself). Horizon is not that loader, and pretending to be it is how the complaint started. Packs that branch on those macros get their non-Iris path. The format's documented `MC_*` macros are defined.
+- **OQ-2: Sunrise does not define another loader's identity macros** (`IS_IRIS`, `IRIS_VERSION`, or OptiFine's version macro if one names OptiFine itself). Sunrise is not that loader, and pretending to be it is how the complaint started. Packs that branch on those macros get their non-Iris path. The format's documented `MC_*` macros are defined.
+  - *Rewritten 2026-11-26 ([#6054](https://github.com/sunrise-org/sunrise/issues/6054), PR A):* `IRIS_FEATURE_<flag>` is no longer in this list. A feature macro answers what a pack asks for, as spec 3.2 describes ("define `IRIS_FEATURE_<flag>`" for each supported flag of `iris.features.optional`, spec lines 167 and 373); it names a feature, not a loader. Sunrise defines it for every flag the pack lists that it supports, in either list, for the programs and the property files ([decisions.md](decisions.md), D-7). The identity macros above are unchanged.
+  - *Rewritten 2026-11-26 ([#6054](https://github.com/sunrise-org/sunrise/issues/6054), PR B):* `IS_IRIS` and `IRIS_VERSION` are no longer in this list either. A per-pack switch, Iris compatibility (Auto, On, Off), decides: on Auto Sunrise gives them only to a pack that asks for them (its programs test either name in a conditional directive); On gives them to any pack the player turns it on for; Off, never ([decisions.md](decisions.md), D-8, which also sets `IRIS_VERSION` to 11103). They select the path a pack wrote for Iris; Sunrise doesn't present itself as Iris to the player. OptiFine's version macro and `IRIS_TAG_SUPPORT`, `IRIS_HAS_TRANSLUCENCY_SORTING` and `IRIS_HAS_CONNECTED_TEXTURES` stay undefined.
 - The old Rust spike is no longer in this folder. It was moved out of every agent's reach, to a private archive outside every repository.
 - The implementation starts only after the removal PR (shaders-remove-1) has merged, in a fresh worktree of that main.
 
 ## Since publication (2026-11-08)
 
-- The implementation is `crates/horizon-shaders` ([docs/shaders.md](../shaders.md) covers Horizon's own WGSL packs).
+- The implementation is `crates/sunrise-shaders` ([docs/shaders.md](../shaders.md) covers Sunrise's own WGSL packs).
   Its first slices were written by the implementation team above; later contributors did not have the spec, which
   was private until now.
 - Not published: the implementer's question files and the implementation plan, which were working notes.

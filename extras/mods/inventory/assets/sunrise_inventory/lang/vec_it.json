@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "El mouse el canbia i controłi",
+  "sunrise_inventory.category.sorting": "Bottoni de ordinasion",
+  "sunrise_inventory.setting.mouse_tweaks": "El mouse el canbia i controłi",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "El trascinamento a destra el ne mete uno par slot, el trascinamento a sinistra el rancura l’ełemento tegnùo, el trascinamento a sinistra el sposta ogni slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Ła roda de scorrimento ła sposta i ogeti",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "In zo el manda un ogeto del slot da l’altra parte, in alto el ghe ne porta uno indrio.",
+  "sunrise_inventory.setting.sort": "Bottoni de ordinasion",
+  "sunrise_inventory.setting.sort.tooltip": "Ordinà l’inventario, i scrigni, łe bote, i scrigni e łe scatołe de shulker in ordine de schede creativi, metendo insieme łe pile.",
+  "sunrise_inventory.setting.sort_key": "Chiave de ordinasion",
+  "sunrise_inventory.setting.sort_key.tooltip": "Ordina la parte sotto el cursore. Clicca, dopo premi un tasto; La fuga la desliga."
+}

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Controles de ajustes do mouse",
+  "sunrise_inventory.category.sorting": "Botões de classificação",
+  "sunrise_inventory.setting.mouse_tweaks": "Controles de ajustes do mouse",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Arrastar com o botão direito posiciona um por slot, arrastar com a esquerda reúne o item retido, Shift + arrastar com a esquerda move cada slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "A roda de rolagem move os itens",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Para baixo envia um item do slot para o outro lado, para cima traz um de volta.",
+  "sunrise_inventory.setting.sort": "Botões de classificação",
+  "sunrise_inventory.setting.sort.tooltip": "Classifica o inventário, baús, barris, baús finais e caixas shulker em ordem de tabulação criativa, mesclando pilhas.",
+  "sunrise_inventory.setting.sort_key": "Chave de classificação",
+  "sunrise_inventory.setting.sort_key.tooltip": "Classifica a peça sob o cursor. Clique e pressione uma tecla; A fuga o desvincula."
+}

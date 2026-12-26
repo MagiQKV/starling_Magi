@@ -1,0 +1,13 @@
+sunrise-client cut_layout::game::server_side::world_fluids_tests::a_declining_liquid_parts_writes_stay_for_the_next_part_and_commit lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::direct_spread_skips_container_writes_during_an_open_transaction lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::dispenser_uses_the_liquid_part_with_no_user lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::journal_level_host_retains_neighbour_updates_from_earlier_writes lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::journal_level_host_stages_block_entity_random_and_effect_changes lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::liquid_hosts_read_the_same_comparator_signal_without_unpacking_loot lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::liquid_part_accepts_nonwater_from_bucket_and_predicts_the_same_target lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::live_structure_restores_fluid_directly_and_retries_with_a_neighbour_source lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::staged_copper_chest_weathering_keeps_its_inventory lib daily resources
+sunrise-client cut_layout::game::server_side::world_fluids_tests::validated_fluid_utility_keeps_a_refusing_parts_writes_in_its_outer_transaction lib daily resources
+sunrise-world level::liquid_container_tests::lateral_flow_does_not_destroy_a_target_changed_by_an_earlier_container lib daily resources
+sunrise-world level::liquid_container_tests::lava_bucket_fills_a_solid_non_template_container lib daily resources
+sunrise-world level::liquid_container_tests::refusing_container_stays_where_water_would_wash_it_away lib daily resources

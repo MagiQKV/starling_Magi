@@ -1,0 +1,3 @@
+sunrise-client cut_layout::game::client_side::native_general_renderers_tests::a_panicking_renderer_stays_disabled_across_reload_and_a_type_without_one_draws_nothing lib daily child-process
+sunrise-client cut_layout::game::client_side::native_general_renderers_tests::a_row_is_drawn_by_its_types_renderer_at_the_frames_pose_reading_its_synced_fields lib daily child-process
+sunrise-client cut_layout::game::client_side::native_general_renderers_tests::general_submission_keeps_lookup_order_across_removal_and_reentry lib daily child-process

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Шӑши Tweaks управленийӗсем",
+  "sunrise_inventory.category.sorting": "Сортировка кнопкисем",
+  "sunrise_inventory.setting.mouse_tweaks": "Шӑши Tweaks управленийӗсем",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Сылтӑм еннелле туртни кашни слота пӗрер вырнаҫтарать, сулахай еннелле туртни тытса тӑракан япалана пухать, Shift + сулахай еннелле туртни кашни слота куҫарать.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Прокрутка урапи япаласене куҫарать",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Аялалла слотӑн пӗр япалине тепӗр еннелле ярать, ҫӳлелле пӗрне каялла илсе килет.",
+  "sunrise_inventory.setting.sort": "Сортировка кнопкисем",
+  "sunrise_inventory.setting.sort.tooltip": "Инвентаре, арчасене, пичкесене, вӗҫлӗ арчасене тата шулкер ещӗкӗсене творчествӑлла вкладка йӗркипе йӗркелет, стексене пӗрлештерет.",
+  "sunrise_inventory.setting.sort_key": "Сортировка уҫҫи",
+  "sunrise_inventory.setting.sort_key.tooltip": "Курсор айӗнчи пайне йӗркелет. Пусӑр, унтан клавишӑна пусӑр; Тарасси ӑна салтать."
+}

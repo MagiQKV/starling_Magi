@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::server_side::server_reload::tests::world_open_reports_nested_reload_causes lib daily resources
+sunrise-client-gameplay game::client_side::model_baking_completed_tests::a_panicking_publication_notice_does_not_stop_later_subscribers_or_recur lib daily resources

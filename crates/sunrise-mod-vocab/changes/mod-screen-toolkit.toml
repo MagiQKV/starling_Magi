@@ -1,0 +1,10 @@
+ids = [
+  "method:DrawContext::scrolling_text",
+  "method:DrawContext::ellipsize",
+  "method:DrawContext::sprite_inscribed",
+  "method:DrawContext::draw_menu_background_with_piping",
+  "type:Slider",
+  "type:ScrollPanel",
+]
+why = "#1173: a mod screen gets the toolkit NeoForge ships for its own screens. DrawContext gains a scrolling label (`GuiGraphics.drawScrollingString`), an aspect-correct inscribed sprite (`blitInscribed`), text cut with an ellipsis (`IFontExtension.ellipsize`) and a list background with vanilla's header/footer piping immediately above and below the panel. `Slider` is `AbstractSliderButton` with NeoForge `ExtendedSlider`'s min, max and step, a replaceable `label_format` and a cached label; `ScrollPanel` is a clipped viewport with vanilla's scrollbar and an eight-pixel travel even on a short panel. Both are mounted `ScreenWidget`s, so the engine keeps focus, Tab traversal and input dispatch. `Button` gains `glyph_scale` for a scaled glyph label (`UnicodeGlyphButton`). New surface only: no existing call changes."
+migrate = "Nothing to change for existing mods. Rebuild native mods against the updated SDK to use DrawContext::scrolling_text, ellipsize, sprite_inscribed, draw_menu_background_with_piping, or mount Slider and ScrollPanel with ScreenWidgets::add_widget; `scrolling_text` and `ellipsize` return `TextFormError`."

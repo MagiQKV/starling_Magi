@@ -1,0 +1,6 @@
+# Retained text meshes drawn as the per-frame GUI and world text draws them (#7264), each in a fresh child.
+sunrise-client-gameplay game::client_side::text_mesh_tests::a_fade_multiplies_the_alpha_and_moves_nothing lib daily child-process
+sunrise-client-gameplay game::client_side::text_mesh_tests::a_mesh_is_stale_after_a_resource_reload_and_when_its_glyphs_move lib daily child-process
+sunrise-client-gameplay game::client_side::text_mesh_tests::a_prepared_mesh_draws_the_vertices_the_per_frame_text_draws lib daily child-process
+sunrise-client-gameplay game::client_side::text_mesh_tests::destroy_disabling_the_mod_and_refusals_retire_or_keep_meshes lib daily child-process
+sunrise-client-gameplay game::client_side::text_mesh_tests::obfuscated_and_inline_object_text_is_laid_out_again_at_each_draw lib daily child-process

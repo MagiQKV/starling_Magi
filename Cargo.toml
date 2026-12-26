@@ -1,89 +1,106 @@
 [workspace]
-exclude = ["crates/horizon-telemetry-server", "launcher", "crates/horizon-mod-registry", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/winit", "third_party/android-activity", "tools/fixtures/paper-trace-mod"]
+exclude = ["crates/sunrise-telemetry-server", "third_party/wgpu-hal", "third_party/naga", "third_party/libmimalloc-sys", "third_party/android-activity", "third_party/winit", "third_party/ndk-context", "tools/fixtures/paper-trace-mod", "tools/fixtures/mod-pipeline-bench"]
 members = [
     "crates/starling-catalog",
-    "crates/horizon-guest-stack",
-    "crates/horizon-mod-vocab",
-    "crates/horizon-game-discovery",
-    "crates/horizon-cosmetics",
-    "crates/horizon-telemetry",
-    "crates/horizon-hooks",
-    "crates/horizon-mod-host",
-    "crates/horizon-game",
-    "crates/horizon-official",
-    "crates/horizon-heartbeat",
-    "crates/horizon-core",
-    "crates/horizon-platform",
-    "crates/horizon-addresses",
-    "crates/horizon-mod-runtime",
-    "crates/horizon-mod-render",
+    "crates/starling-platform",
+    "crates/starling-pad-bridge",
+    "crates/sunrise-mod-vocab",
+    "crates/sunrise-game-discovery",
+    "crates/sunrise-telemetry",
+    "crates/sunrise-hooks",
+    "crates/sunrise-mod-host",
+    "crates/sunrise-game",
+    "crates/sunrise-official",
+    "extras/mods/*",
+    "extras/libraries/*",
+    "crates/sunrise-heartbeat",
+    "crates/sunrise-core",
+    "crates/sunrise-platform",
+    "crates/sunrise-addresses",
+    "crates/sunrise-mod-runtime",
+    "crates/sunrise-mod-render",
     "docs/modding/examples",
-    "crates/horizon-dualsense",
-    "crates/horizon-narrator",
-    "crates/horizon-threads",
-    "crates/horizon-hdr",
-    "crates/horizon-world",
-    "crates/horizon-client",
+    "crates/sunrise-dualsense",
+    "crates/sunrise-narrator",
+    "crates/sunrise-audio-input",
+    "crates/sunrise-threads",
+    "crates/sunrise-hdr",
+    "crates/sunrise-world",
+    "crates/sunrise-sim",
+    "crates/sunrise-level",
+    "crates/sunrise-entity-data",
+    "crates/sunrise-client",
     # Starling: the game as a NativeActivity library; empty on other targets.
-    "crates/horizon-android",
-    "crates/horizon-engine-slots",
-    "crates/horizon-mod-points",
-    "crates/horizon-internals",
-    "crates/horizon-client-lib",
-    "crates/horizon-client-core",
-    "crates/horizon-client-input",
-    "crates/horizon-client-render",
-    "crates/horizon-command",
-    "crates/horizon-items",
-    "crates/horizon-server-files",
-    "crates/horizon-java-properties",
-    "crates/horizon-anticheat",
-    "crates/horizon-chat-filter",
-    # The Model Context Protocol, shared by horizon-ctl, horizon-server and the launcher.
-    "crates/horizon-mcp",
-    "crates/horizon-server",
-    "crates/horizon-server-launch",
-    "crates/horizon-bots",
-    "crates/horizon-assets",
-    "crates/horizon-protocol",
-    "crates/horizon-theme",
-    "crates/horizon-prepare",
-    "crates/horizon-system",
-    "crates/horizon-bench",
-    "crates/horizon-perf-format",
-    "crates/horizon-perf",
-    "crates/horizon-perf-share",
-    "crates/horizon-friends",
-    "crates/horizon-relay",
-    "crates/horizon-mod-package",
-    "crates/horizon-mod-wasm",
-    "crates/horizon-mod-api-gen",
-    "crates/horizon-mod-api",
-    "crates/horizon-mod-dimension-game",
-    "crates/horizon-hot-paths-game",
-    "crates/horizon-mod-api-macros",
-    "crates/horizon-mod-point-shape",
-    "crates/horizon-mod-source",
-    "crates/horizon-mod-surface",
-    "crates/horizon-mod-point-emit",
-    "crates/horizon-mod-api-gen/dispatch-tests",
-    "crates/horizon-mod-wasm/wire-loopback",
-    "crates/cargo-horizon-mod",
-    "crates/horizon-port-pack",
-    "crates/horizon-shaders",
-    "crates/horizon-optifine",
-    "crates/horizon-polytone",
-    "crates/horizon-shader-api",
-    "crates/horizon-release-sign",
+    "crates/sunrise-android",
+    "crates/sunrise-parity-fixtures",
+    "crates/sunrise-internals",
+    "crates/sunrise-client-lib",
+    "crates/sunrise-gameplay-common",
+    "crates/sunrise-gameplay",
+    "crates/sunrise-client-gameplay",
+    "crates/sunrise-game-data",
+    "crates/sunrise-client-input",
+    "crates/sunrise-border",
+    "crates/sunrise-client-render",
+    "crates/sunrise-render-core",
+    "crates/sunrise-render-shaderpack",
+    "crates/sunrise-command",
+    "crates/sunrise-items",
+    "crates/sunrise-server-files",
+    "crates/sunrise-server-profiles-http",
+    "crates/sunrise-java-properties",
+    "crates/sunrise-deflate",
+    # The Model Context Protocol, shared by sunrise-ctl, sunrise-server and the launcher.
+    "crates/sunrise-mcp",
+    "crates/sunrise-server",
+    "crates/sunrise-server-launch",
+    "crates/sunrise-bots",
+    "crates/sunrise-assets",
+    "crates/sunrise-protocol",
+    "crates/sunrise-theme",
+    "crates/sunrise-prepare",
+    "crates/sunrise-system",
+    "crates/sunrise-bench",
+    "crates/sunrise-perf-format",
+    "crates/sunrise-perf",
+    "crates/sunrise-perf-share",
+    "crates/sunrise-perf-overlay",
+    "crates/sunrise-friends",
+    "crates/sunrise-relay",
+    "crates/sunrise-mod-package",
+    "crates/sunrise-attestation",
+    "crates/sunrise-mod-api-gen",
+    "crates/sunrise-stage",
+    "crates/sunrise-mod-api",
+    "crates/sunrise-mod-dimension-game",
+    "crates/sunrise-hot-paths-game",
+    "crates/sunrise-mod-api-macros",
+    "crates/sunrise-mod-source",
+    "crates/sunrise-mod-surface",
+    "crates/sunrise-native-build",
+    "crates/sunrise-mod-api-gen/dispatch-tests",
+    "crates/cargo-sunrise-mod",
+    "crates/sunrise-jar-fetch",
+    "crates/sunrise-port-pack",
+    "crates/sunrise-proxy",
+    "crates/sunrise-glsl",
+    "crates/sunrise-shaders",
+    "crates/sunrise-connected",
+    "crates/sunrise-optifine",
+    "crates/sunrise-polytone",
+    "crates/sunrise-shader-api",
+    "crates/sunrise-mod-pipeline",
+    "crates/sunrise-release-sign",
     "crates/starling-account",
-    "crates/horizon-mod-deps",
+    "crates/sunrise-mod-deps",
+    "crates/sunrise-dependency-rule",
     "xtask",
 ]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
-license = "MIT"
+license = "PolyForm-Shield-1.0.0"
 rust-version = "1.95"
 
 # Ports mirror vanilla's Java signatures, index loops and nested generic types
@@ -108,14 +125,16 @@ large_enum_variant = "allow"
 # winit 0.30.13 with an input hook on Android (`winit::platform::android::set_input_hook`): its
 # Android backend makes touches of a controller's sticks and a mouse's buttons and drops the
 # rest (hover, the wheel, the buttons' own events), and the app never sees the raw events.
-# Starling takes those there (crates/horizon-client/src/android_lib.rs). A few lines in the
-# backend, marked "Horizon's patch"; nothing changes on the other platforms.
+# Starling takes those there (crates/sunrise-client/src/android_lib.rs). A few lines in the
+# backend, marked "Sunrise's patch"; nothing changes on the other platforms. Sunrise's own patch is
+# in the same folder: X11 raw motion from the slave pointers, once each under its pointer grab
+# (#3022; THIRD_PARTY_NOTICES.md).
 [patch.crates-io]
 wgpu-hal = { path = "third_party/wgpu-hal" }
 winit = { path = "third_party/winit" }
 # android-activity 0.6.1 whose NativeActivity thread, the game's, has the wasm guest stack on 64-bit
-# Android (horizon-guest-stack): std's 2 MiB was too little for a wasm mod to run on it. One spawn,
-# marked "Horizon's patch" (src/native_activity/glue.rs); the folder drops android-games-sdk, which
+# Android (sunrise-guest-stack): std's 2 MiB was too little for a wasm mod to run on it. One spawn,
+# marked "Sunrise's patch" (src/native_activity/glue.rs); the folder drops android-games-sdk, which
 # only GameActivity builds. Drop this once android-activity takes a stack size.
 android-activity = { path = "third_party/android-activity" }
 # naga 30.0.1, with the fixes to its GLSL frontend that shader packs need (THIRD_PARTY_NOTICES.md).
@@ -124,6 +143,11 @@ naga = { path = "third_party/naga" }
 # game died before main on CPUs without it (Core 2, #7264; THIRD_PARTY_NOTICES.md). Drop this and
 # the folder once a libmimalloc-sys release has microsoft/mimalloc#1291's fix.
 libmimalloc-sys = { path = "third_party/libmimalloc-sys" }
+# Starling: ndk-context 0.1.1's API, whose copy in a native mod takes the game's Android context when
+# the game loads the mod (`starling_ndk_context_adopt`): a mod's own copy was never set, and cpal
+# panicked there ("android context was not initialized", Earshot on Preview 6). The mods build in
+# this workspace, so the patch reaches them.
+ndk-context = { path = "third_party/ndk-context" }
 
 # Line tables keep file:line in backtraces; full debug info made every
 # example and test binary hundreds of megabytes and slow to link.
@@ -136,21 +160,14 @@ debug = "line-tables-only"
 [profile.dev.package.sha2]
 opt-level = 3
 
-# Fixture tests compile real wasm modules with Cranelift at runtime. Keep the
-# compiler optimized without optimizing (or weakening) the tests themselves.
-[profile.dev.package.wasmtime]
+[profile.dev.package.sunrise-game-discovery]
 opt-level = 3
-[profile.dev.package.cranelift-codegen]
+[profile.dev.package.sunrise-mod-api-gen]
 opt-level = 3
-
-# Packaging validates each real module repeatedly. Optimize the validator, not
-# the fixture or guest code (which use their separate horizon-wasm profile).
-[profile.dev.package.horizon-mod-package]
+# The generator and wiring checker walk and resolve the game's sources here.
+[profile.dev.package.sunrise-mod-source]
 opt-level = 3
-[profile.dev.package.wasmparser]
-opt-level = 3
-
-[profile.dev.package.horizon-mod-api-gen]
+[profile.dev.package.sunrise-stage]
 opt-level = 3
 [profile.dev.package.syn]
 opt-level = 3
@@ -159,7 +176,33 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.proc-macro2]
 opt-level = 3
-[profile.release.package.horizon-mod-api-gen]
+# shader_fuzz's fixed-seed test loads its cases through the shader pack translator (sunrise-shaders on naga): 2.5 s of
+# CPU unoptimized, which verify's busy runners stretched to 5.5-8 s against its 5 s limit; 1.0 s with both at level 3.
+[profile.dev.package.naga]
+opt-level = 3
+[profile.dev.package.sunrise-shaders]
+opt-level = 3
+# The parity runner builds at opt-level 3 (CARGO_PROFILE_DEV_OPT_LEVEL, tools/parity.py), and harnesses that run
+# `cargo test -p sunrise-client --lib` compiled its lib test there in one rustc of 15.2 GiB, whatever the job count,
+# which a 16 GiB parity runner killed (signal 9, mount_control, 2026-11-16). At opt-level 0, the test profile's own
+# level and verify's, it takes 12.0 GiB and 124 s instead of 378 s; its dependencies stay at the runner's level.
+# Its line tables went too: verify's build of this lib test (the whole game plus every in-crate test module in one
+# rustc) filled the 16 GiB runner and was killed by signal 9 at -j4 and again at -j1 (rollup 179 at 26a4df3591, run
+# 45333586536: memory.peak 16 GiB, oom_kill 2). A test's panic keeps its file and line without debuginfo; only
+# backtraces lose their lines.
+[profile.test.package.sunrise-client]
+opt-level = 0
+debug = 0
+# 256 smaller codegen units instead of the non-incremental 16: this lib test's rustc at Rollup 218 peaked at 16.4 GiB
+# with 16 and 14.1 GiB with 256 (8 jobs), and compiled in 2m54 instead of 4m04 (sunrise#5839).
+codegen-units = 256
+# The same for sunrise-client-lib's lib test, which a dozen harnesses run: 6.3 GiB and 253 s at opt-level 0 against
+# 8.7 GiB and 349 s at 3 (damage_catalog's build of it beside sunrise-client's was killed, main, run 43884739298).
+[profile.test.package.sunrise-client-lib]
+opt-level = 0
+[profile.release.package.sunrise-mod-api-gen]
+opt-level = 3
+[profile.release.package.sunrise-stage]
 opt-level = 3
 [profile.release.package.syn]
 opt-level = 3
@@ -173,7 +216,8 @@ codegen-units = 1
 # Optimized but quick-to-link builds for iteration: cargo build --profile fast
 [profile.fast]
 inherits = "release"
-lto = false
+# Not `false`: mbx compiles opt-level 2+ incrementally only with lto "off", and an edit then rebuilt sunrise-client whole.
+lto = "off"
 codegen-units = 16
 incremental = true
 
@@ -188,11 +232,11 @@ codegen-units = 256
 lto = "off"
 
 # The crates edits land in, lightly optimized; the dependencies stay fully optimized.
-[profile.quick.package.horizon-client]
+[profile.quick.package.sunrise-client]
 opt-level = 1
 
-[profile.quick.package.horizon-android]
+[profile.quick.package.sunrise-android]
 opt-level = 1
 
-[profile.quick.package.horizon-client-lib]
+[profile.quick.package.sunrise-client-lib]
 opt-level = 1

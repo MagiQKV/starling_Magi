@@ -1,0 +1,8 @@
+# Server-side player move collision (Hub::settle_conn) and EntityRef::move_by on players.
+sunrise-client cut_layout::game::server_side::native_colliders_tests::a_call_into_another_level_reads_that_levels_colliders_and_restores_the_callers lib daily resources
+sunrise-client cut_layout::game::server_side::native_guest_turn_tests::a_players_move_by_falls_through_a_happy_ghast_that_is_not_held_still lib daily resources
+sunrise-client cut_layout::game::server_side::native_guest_turn_tests::a_players_move_by_is_heard_once_and_a_cancel_moves_nothing lib daily resources
+sunrise-client cut_layout::game::server_side::native_guest_turn_tests::a_players_move_by_stops_at_a_boat lib daily resources
+sunrise-client cut_layout::game::server_side::native_guest_turn_tests::move_by_moves_a_player_and_refuses_what_it_cannot lib daily resources
+sunrise-client cut_layout::game::server_side::native_guest_turn_tests::a_players_move_by_is_the_mover_a_colliders_stack_exempts lib daily resources
+sunrise-sim lan::hub::tests::displace_tests::the_move_stops_at_a_wall lib daily resources

@@ -1,0 +1,3 @@
+ids = ["handle:LevelRef::check_light"]
+why = "`LevelRef::check_light` now works on clients as well as servers. On a client it asks the `light_emission` part again and queues on the client's own `light_edits` to relight locally; nothing goes to the server. Its host parameter now accepts `&mut dyn ServerHost`, `&mut dyn ClientHost`, `&mut HostSide<'_>`, or any `H: ServerHost` through `HostSideMut`."
+migrate = "Pass `&mut dyn ServerHost`, `&mut dyn ClientHost`, or `&mut HostSide<'_>` directly to `level.check_light(host, pos)`. Existing server callers need no source change; rebuild against this SDK."

@@ -1,0 +1,4 @@
+sunrise-client cut_layout::game::native_tags::native_damage_tag_tests::a_hit_listener_reads_its_damage_type_tags_as_bound lib daily child-process
+sunrise-client cut_layout::game::client_side::remote_tags::tests::a_client_reads_the_damage_type_tags_its_server_sent lib daily child-process
+sunrise-gameplay-common game::native_tags::tests::damage_type_membership_follows_the_last_bound_catalog lib daily child-process
+sunrise-gameplay-common game::api_values::loot_values::tests::a_loot_function_reads_the_bound_damage_type_tags lib daily child-process

@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "generated": "2026-10-24T18:00:00Z",
+  "projects": [
+    {
+      "id": "coords_hud",
+      "kind": "mod",
+      "name": "Coordinates HUD",
+      "summary": "Sample content: a resource translation.",
+      "description": "A signed content-only package with a resource translation for registry tests.",
+      "authors": [
+        "Sunrise"
+      ],
+      "owners": [
+        "ludovic111"
+      ],
+      "license": "MIT",
+      "source": "https://github.com/horizon-rust/horizon",
+      "icon": "https://horizon-rust.github.io/horizon-mods/icons/coords_hud.png?v=565b7c33f72f",
+      "categories": ["utility"],
+      "key": "RWTVDqAKF4nm3+eZIK4SeLU6R6sSdJyNgrG/8bdFuTPpXlGK0I8+7wmc",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "published": "2026-10-24",
+          "api": "0.2",
+          "side": "client",
+          "capabilities": [
+            "registries"
+          ],
+          "game": "26.3",
+          "file": {
+            "name": "coords_hud-0.1.0.smod",
+            "url": "https://github.com/sunrise-org/sunrise-mods/releases/download/coords_hud-0.1.0/coords_hud-0.1.0.smod",
+            "size": 447,
+            "sha256": "cb6e658445269b2a4d2eb104e83e4b993586bc2e56814fd56454244139f08364",
+            "signature": "untrusted comment: test fixture signature\nRUTVDqAKF4nm3wlb5rk/J+aVkHYWB89CbNN1J0/kP00Pu6mqxQCMROQhWQPHW90Yx1hvMFqzAzE3LYVITHnRtGKZ3OKC6VSHIws=\ntrusted comment: coords_hud 0.1.0 content fixture\noMt+4NMkeWeXKJW0SPKl5hXT7De8JZ27X+aoCQ4ng/l+hffy/AZa/sBeBB4feIibyYBUo4L1t6TbmF4xBnJHBA==\n"
+          }
+        }
+      ]
+    },
+    {
+      "id": "cozy",
+      "kind": "modpack",
+      "name": "Cozy",
+      "summary": "Coordinates and a calm render distance.",
+      "authors": [
+        "Sunrise"
+      ],
+      "owners": [
+        "ludovic111"
+      ],
+      "license": "MIT",
+      "source": "https://github.com/horizon-rust/horizon-mods",
+      "icon": "https://horizon-rust.github.io/horizon-mods/icons/cozy.png?v=565b7c33f72f",
+      "categories": ["lightweight"],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "published": "2026-10-24",
+          "api": "1",
+          "game": "26.3",
+          "requires": [
+            {
+              "id": "coords_hud",
+              "version": "0.1.0",
+              "sha256": "cb6e658445269b2a4d2eb104e83e4b993586bc2e56814fd56454244139f08364"
+            }
+          ],
+          "file": {
+            "name": "cozy-1.0.0.spack",
+            "url": "https://github.com/sunrise-org/sunrise-mods/releases/download/cozy-1.0.0/cozy-1.0.0.spack",
+            "size": 470,
+            "sha256": "ca9a0207d5a9df142962a2dd7563a639eea6774e7f144b6ef239eb6eaf753f58"
+          }
+        }
+      ],
+      "description": "Coordinates HUD with a calm render distance, played together as one profile."
+    },
+    {
+      "id": "glow",
+      "kind": "shader",
+      "name": "Soft Glow",
+      "summary": "A post-processing pass over the world.",
+      "authors": [
+        "Sunrise"
+      ],
+      "owners": [
+        "ludovic111"
+      ],
+      "license": "MIT",
+      "source": "https://github.com/horizon-rust/horizon-mods",
+      "icon": "https://horizon-rust.github.io/horizon-mods/icons/glow.png?v=565b7c33f72f",
+      "categories": ["bloom"],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "published": "2026-10-26",
+          "api": "0.1",
+          "game": "26.3",
+          "file": {
+            "name": "glow-1.0.0.sshader",
+            "url": "https://github.com/sunrise-org/sunrise-mods/releases/download/glow-1.0.0/glow-1.0.0.sshader",
+            "size": 693,
+            "sha256": "a23c5fe9fd173243704dd51160f20f35927c6e0060c5541ce1823f25db8c7961"
+          }
+        }
+      ],
+      "description": "A soft bloom drawn over the world after it renders, in Sunrise's own shader format."
+    },
+    {
+      "id": "skyblock_start",
+      "kind": "world",
+      "name": "Skyblock start",
+      "summary": "A kind this reader doesn't know yet: kept, not offered.",
+      "license": "CC0-1.0",
+      "source": "https://example.org/skyblock",
+      "future_field": true,
+      "versions": [
+        {
+          "version": "1",
+          "api": "1",
+          "game": "26.3",
+          "file": {
+            "name": "skyblock.hworld",
+            "url": "https://example.org/skyblock.hworld",
+            "size": 1,
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        }
+      ]
+    }
+  ],
+  "revoked": [
+    {
+      "id": "bad_mod",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "reason": "Sent chat messages it didn't declare.",
+      "date": "2026-10-24"
+    }
+  ]
+}

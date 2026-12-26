@@ -3,10 +3,12 @@
 import itertools
 import json
 
-try:
-    from . import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking
-except ImportError:
-    import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking
 
 
 def make_input(build):
@@ -34,9 +36,11 @@ def main():
     report.unlink(missing_ok=True)
     sources = [lab.ROOT / path for path in (
         'tools/test_inline_object_parity.py',
-        'crates/horizon-client-render/src/hud.rs',
-        'crates/horizon-client/examples/probe/inline_object_fixture.rs',
-        'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaInlineObjectOracle.java')]
+        'crates/sunrise-client-render/src/hud.rs',
+        'crates/sunrise-client-render/src/hud/batch.rs',
+        'crates/sunrise-client-render/src/hud/batch_text.rs',
+        'crates/sunrise-client/examples/probe/inline_object_fixture.rs',
+        'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaInlineObjectOracle.java')]
     tested = base.source_hashes(sources)
     inputs, count = make_input(build)
     classes, dependencies, _ = harness.compile_oracle(
@@ -45,7 +49,7 @@ def main():
                      [inputs, build / 'client.txt'], 'client')
     # Text geometry needs neither an audio device nor controller system libraries.
     harness.run_logged(['cargo', 'build', '--locked', '--no-default-features',
-                        '-p', 'horizon-client-lib', '--example', 'client_probe'], build, 'compile-rust')
+                        '-p', 'sunrise-client-lib', '--example', 'client_probe'], build, 'compile-rust')
     harness.run_logged([lab.cargo_target() / 'debug/examples/client_probe', 'inline_object_fixture',
                         inputs, build / 'rust.txt'], build, 'rust')
     matched = base.compare(build / 'client.txt', build / 'rust.txt')

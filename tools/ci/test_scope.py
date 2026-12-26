@@ -10,6 +10,7 @@ A change outside every package directory, such as Cargo.lock, .github/ or tools/
 import argparse
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -24,90 +25,177 @@ from tools.ci.rust_changes import changed_paths  # noqa: E402
 # own files had changed: whatever depends on it is selected too.
 # tests/test_ci_test_scope.py scans crates/ and xtask/ and fails on a read missing here. Entries outside every package
 # directory only document the read: a change there selects the whole workspace.
-HORIZON_CLIENT = [
-    # The build script and the native hook tests read the hook targets' sources.
-    "crates/horizon-client-render/src", "crates/horizon-world/src", "crates/horizon-items/src",
-    "crates/horizon-guest-stack/src/guest_stack_constants.rs", "crates/horizon-mod-wasm/tests/fixture/src",
-    "docs/api/launch-reference.md", "docs/horizon-ctl-commands.md", "docs/modding/examples/src/worldgen.rs",
-    "docs/parity/random-chance-seeded.jsonl", "packaging/android/bedrock-controls.json",
-    "packaging/android/build-server.txt", "packaging/executable_link.rs", "packaging/windows/exe.rs",
+SUNRISE_CLIENT = [
+    # The build script and the native hook tests read the hook targets' sources; prepared-data tests include the shared boundary.
+    "crates/sunrise-client-render/src", "crates/sunrise-core/src/prepared_test_root.rs",
+    "crates/sunrise-world/src", "crates/sunrise-items/src",
+    "docs/api/launch-reference.md", "docs/sunrise-ctl-commands.md", "docs/modding/examples/src/worldgen.rs",
+    "docs/parity/block-entity-client-ticks.jsonl", "docs/parity/random-chance-seeded.jsonl",
+    "packaging/android/bedrock-controls.json", "packaging/android/build-server.txt",
     "research-lock.json", "tests/fixture_support/item_resource_properties.rs", "tests/fixtures",
+    # mobs::render's compile_part tests compile the fn-replace-check `lower` fixture's helpers (`include!`).
+    "tools/ci/fn-replace-check/lower/src",
 ]
-# The generator scans these to write the mod API, the points and the host boundary: its own sources, the vocabulary, the
+# The generator scans these to write the mod API and the host boundary: its own sources, the vocabulary, the
 # engine crates holding hook targets and their manifests.
 MOD_API_GEN = [
-    "Cargo.lock", "crates/horizon-assets/src", "crates/horizon-client", "crates/horizon-client-core/src",
-    "crates/horizon-client-render", "crates/horizon-core/src", "crates/horizon-engine-slots", "crates/horizon-items",
-    "crates/horizon-mod-api", "crates/horizon-mod-api-macros/src/lib.rs", "crates/horizon-mod-package/src",
-    "crates/horizon-mod-render", "crates/horizon-mod-runtime/src", "crates/horizon-mod-vocab/src",
-    "crates/horizon-world", "packaging/executable_link.rs", "tools/layering/mod_vocab_state.json", "tools/refactors",
+    "Cargo.lock", "crates/sunrise-assets/src", "crates/sunrise-client", "crates/sunrise-client-gameplay",
+    "crates/sunrise-game-data/src", "crates/sunrise-client-render", "crates/sunrise-core/src",
+    "crates/sunrise-gameplay", "crates/sunrise-gameplay-common", "crates/sunrise-items",
+    "crates/sunrise-mod-api", "crates/sunrise-mod-api-macros/src/lib.rs", "crates/sunrise-mod-package/src",
+    "crates/sunrise-mod-render", "crates/sunrise-mod-runtime/src", "crates/sunrise-mod-vocab/behaviours",
+    "crates/sunrise-mod-vocab/src", "crates/sunrise-sim/src", "crates/sunrise-world",
+    "tools/layering/mod_vocab_state.json",
 ]
 READERS = {
-    "cargo-horizon-mod": [
-        "Cargo.lock", "crates/horizon-mod-api", "crates/horizon-mod-package/src/sdk/fixture.tar.xz",
-        "crates/horizon-mod-package/tests/index", "docs/modding/src/how-to/native-mods.md", "tools/ci/rust-version",
+    "cargo-sunrise-mod": [
+        "Cargo.lock", "crates/sunrise-attestation/tests/fixtures", "crates/sunrise-mod-api",
+        # The cold-discovery test copies the generator's inputs into a scratch tree.
+        "crates/sunrise-mod-api-gen/internals.txt", "crates/sunrise-mod-api-gen/source-layout",
+        "crates/sunrise-mod-package/src/sdk/fixture.tar.xz",
+        # The page checks read the package crate's screenshot fixtures.
+        "crates/sunrise-mod-package/tests/fixtures",
+        "crates/sunrise-mod-package/tests/index", "crates/sunrise-mod-vocab/changes/debt-re-wl-re-wl.toml",
+        "docs/modding/src/how-to/native-mods.md", "tools/ci/rust-version",
+        # The installed-client daily builds and installs the fn-replace-check `lower` fixture.
+        "tools/ci/fn-replace-check/lower",
     ],
-    "horizon-client": HORIZON_CLIENT,
-    # Starling's Android library is built from horizon-client's files, like horizon-client-lib.
-    "horizon-android": HORIZON_CLIENT,
-    # Shares horizon-client's sources, so its unit tests run the same reads.
-    "horizon-client-lib": HORIZON_CLIENT,
+    # The pinned Rust, the mods library's template and the packager's game/SDK lock pair.
+    "sunrise-native-build": [
+        "crates/sunrise-client/src/native_mod_entry.rs.template", "extras/libraries/geckolib",
+        "tools/ci/rust-version", "tools/fixtures/sdk-git-patches",
+    ],
+    # The pipeline bench example links the bench mod's source in.
+    "sunrise-mod-host": ["tools/fixtures/mod-pipeline-bench"],
+    "sunrise-client": SUNRISE_CLIENT,
+    # Starling's Android library is built from sunrise-client's files, like sunrise-client-lib.
+    # Starling: its build.rs embeds the built-in mods' packages (inventory, JEI).
+    "sunrise-android": [*SUNRISE_CLIENT, "extras/mods"],
+    # Shares sunrise-client's sources, so its unit tests run the same reads.
+    "sunrise-client-lib": SUNRISE_CLIENT,
+    "sunrise-gameplay-common": [
+        "crates/sunrise-core/src/prepared_test_root.rs",
+        "crates/sunrise-gameplay/src", "crates/sunrise-mod-vocab/src/hooks", "crates/sunrise-world/src",
+        "docs/api/launch-reference.md", "docs/modding/examples/src/worldgen.rs",
+    ],
+    # The parked-level import test reads the hub's JVM kit cases.
+    "sunrise-gameplay": [
+        "crates/sunrise-core/src/prepared_test_root.rs", "crates/sunrise-mod-vocab/src/hooks",
+        "crates/sunrise-sim/src/lan/hub/chunk_send_cases.json", "tests/fixtures",
+    ],
+    # Its prepared-data dailies include the shared prepared-root boundary.
+    "sunrise-client-gameplay": [
+        "crates/sunrise-core/src/prepared_test_root.rs", "crates/sunrise-mod-vocab/src/hooks",
+    ],
+    "sunrise-sim": [
+        "crates/sunrise-client/tests/fixtures/advancement-icons/data",
+        "crates/sunrise-client/tests/fixtures/dialog_codec_cases.json",
+        "crates/sunrise-core/src/prepared_test_root.rs",
+        "docs/parity/random-chance-seeded.jsonl",
+    ],
     # lang.rs embeds the bundled language files.
-    "horizon-client-core": ["crates/horizon-client/assets/horizon/lang"],
-    "horizon-client-render": [
-        "crates/horizon-client/assets/horizon/lang", "crates/horizon-client/assets/horizon/textures/gui",
-        "crates/horizon-client/assets/touch",
+    "sunrise-game-data": ["crates/sunrise-client/assets/sunrise/lang"],
+    "sunrise-client-render": [
+        "crates/sunrise-client/assets/sunrise/lang", "crates/sunrise-client/assets/sunrise/textures/gui",
+        "crates/sunrise-client/assets/touch",
+        "crates/sunrise-core/src/prepared_test_root.rs",
+        # Its WGSL validation compiles the shader pack crate's shaders too.
+        "crates/sunrise-render-shaderpack/src",
+        "tools/light_storage_scenario.txt", "tools/light_storage_witness.txt",
     ],
-    # The build scripts hand the repository root to the generator.
-    "horizon-engine-slots": MOD_API_GEN,
-    "horizon-game": ["packaging/windows/exe.rs"],
-    # The shared guest-stack tests read the sources that use its constants, and the jobs they wait on.
-    "horizon-guest-stack": ["crates/horizon-client/src", "crates/horizon-threads/src"],
-    "horizon-mod-api": MOD_API_GEN,
-    "horizon-mod-api-gen": MOD_API_GEN,
-    "horizon-mod-api-gen-tests": MOD_API_GEN,
-    "horizon-mod-package": [
-        "Cargo.lock", "docs/modding/src/how-to/native-mods/07-local-developer-builds.md",
+    # The daily Character comparator reads the original public-JDK API helper.
+    "sunrise-core": ["tools/JavaCharacterTables.java"],
+    "sunrise-game": ["packaging/windows/exe.rs", "packaging/macos/exe.rs"],
+    # The ignored-test inventory reads the game's modules and the vocabulary's export fragments.
+    "sunrise-game-discovery": [
+        "crates/sunrise-client/src", "crates/sunrise-gameplay-common/src", "crates/sunrise-gameplay/src",
+        "crates/sunrise-client-gameplay/src", "crates/sunrise-mod-vocab/src",
+    ],
+    "sunrise-items": ["crates/sunrise-core/src/prepared_test_root.rs"],
+    "sunrise-mod-api": MOD_API_GEN,
+    "sunrise-mod-api-gen": [
+        *MOD_API_GEN,
+        "crates/sunrise-mod-surface/tests/fixtures/occultism-0.9.0-alpha.1/uses.json",
+        "crates/sunrise-mod-vocab/changes",
+        "crates/sunrise-mod-vocab/extension-tags",
+        # The generator's build test lays out the vocabulary-state file in a scratch tree.
+        "tools/layering",
+    ],
+    "sunrise-mod-api-gen-tests": MOD_API_GEN,
+    # content_keys' source guard searches these crates' sources for the files that define declaration types.
+    "sunrise-mod-package": [
+        "Cargo.lock", "crates/sunrise-core/src", "crates/sunrise-mod-vocab/src", "docs/developer-install.md",
         "tools/mixins/narrow-reference-rule.patch",
     ],
-    "horizon-mod-points": MOD_API_GEN,
-    "horizon-mod-render": MOD_API_GEN,
-    "horizon-mod-wasm": [*MOD_API_GEN, "crates/horizon-guest-stack/src/guest_stack_constants.rs"],
-    "horizon-mod-wasm-wire-loopback": [
-        *MOD_API_GEN, "crates/horizon-guest-stack/src/guest_stack_constants.rs", "crates/horizon-mod-wasm/src/prepared.rs",
-        "crates/horizon-mod-wasm/tests/fixture/src", "crates/horizon-mod-wasm/tests/support",
+    "sunrise-mod-render": MOD_API_GEN,
+    "sunrise-official": ["extras", "extras/mods", "packaging/windows/exe.rs", "packaging/macos/exe.rs"],
+    "sunrise-perf": ["crates/sunrise-perf-format/tests/fixtures", "tests/fixtures/pacing_slow_frames.hzperf"],
+    "sunrise-port-pack": ["docs/modpacks/atm10-mods.csv"],
+    "sunrise-prepare": [
+        "crates/sunrise-gameplay-common/src/game/runtime/launch_api.rs", "mods/sunrise/src/test/java", "research-lock.json",
     ],
-    "horizon-official": ["packaging/windows/exe.rs"],
-    "horizon-perf": ["crates/horizon-perf-format/tests/fixtures", "tests/fixtures/pacing_slow_frames.hzperf"],
-    "horizon-port-pack": ["docs/modpacks/atm10-mods.csv"],
-    "horizon-prepare": [
-        "crates/horizon-client/src/game/runtime/launch_api.rs", "mods/horizon/src/test/java", "research-lock.json",
+    # The RSA key tests verify the client's signed-textures fixture.
+    "sunrise-protocol": [
+        "crates/sunrise-client/src/cut_layout/game/network/remote/fixtures/signed_textures.json",
+        "crates/sunrise-core/src/prepared_test_root.rs",
     ],
-    "horizon-release-sign": ["tools/ci/sign_native_build.sh", "tools/ci/sign_release.sh"],
-    "horizon-server": [
-        "crates/horizon-theme/fonts", "crates/horizon-theme/icons", "docs/api/server-reference.md",
-        "packaging/executable_link.rs",
+    "sunrise-release-sign": [
+        "tests/install_ps1_signature.ps1", "tools/ci/sign_native_build.sh", "tools/ci/sign_release.sh",
     ],
-    "horizon-shader-api": ["docs/api/shaders-reference.md", "docs/api/shaders-reference-0.2.md"],
-    "horizon-world": ["crates/horizon-core", "Cargo.lock"],
+    # The HDR extension's fixture pack, read and translated as the game loads it.
+    "sunrise-shaders": ["tools/fixtures/shaderpacks/hdr_extension"],
+    "sunrise-server": [
+        "crates/sunrise-theme/fonts", "crates/sunrise-theme/icons", "docs/api/server-reference.md",
+    ],
     # Starling's own crates: the account tests read the research lock, the catalog its launcher's sources.
     "starling-account": ["research-lock.json"],
     "starling-catalog": ["launcher/src"],
+    "sunrise-shader-api": ["docs/api/shaders-reference.md", "docs/api/shaders-reference-0.2.md"],
+    # Its daily stable-release test drives the release gate's Python through the real surface differ.
+    "sunrise-stage": [
+        "tests/stable_mod_api_integration.py", "tests/test_stable_mod_api.py", "tools/ci/nightly.py",
+        "tools/release_train.py",
+    ],
+    # Worldgen prepared-data tests include the shared prepared-root boundary.
+    "sunrise-world": ["crates/sunrise-core/src/prepared_test_root.rs"],
     # Commands (tokens, icons, package), not tests: listed so the scan finds nothing unexplained.
     "xtask": [
-        "crates/horizon-client/src", "crates/horizon-mod-vocab/src/hooks", "crates/horizon-perf/web",
-        "crates/horizon-prepare", "crates/horizon-theme", "docs/media/brand", "mods/horizon/src/test/java", "packaging",
-        "research-lock.json", "tools",
+        "crates/sunrise-client/src", "crates/sunrise-mod-vocab/src/hooks",
+        "extras", "crates/sunrise-perf/web",
+        "crates/sunrise-prepare", "crates/sunrise-theme", "docs/media/brand", "mods/sunrise/src/test/java", "packaging",
+        "research-lock.json", "tools", "LICENSES/MIT-Horizon.txt",
     ],
 }
 # What a package's tests only read at run time and nothing else uses: the package is selected, its dependents are not.
-# horizon-client-core's lang.rs tests read the sources of every crate for the language keys the code names.
-SCANNED = {"horizon-client-core": ["crates"]}
+# sunrise-game-data's lang.rs tests read the sources of every crate for the language keys the code names.
+SCANNED = {"sunrise-game-data": ["crates"]}
 # Literals the scan takes for a walk up to crates/ that are not one (a ".." among path-traversal checks).
 # "machines/.." in a test's sample paths, "mods/" in an instance's file names: no read either.
 NOT_READS = {
-    "horizon-android": {"crates"}, "horizon-client": {"crates"}, "horizon-client-lib": {"crates"}, "horizon-mod-package": {"crates"},
-    "horizon-mod-vocab": {"."}, "horizon-port-pack": {"mods"}, "horizon-prepare": {"crates"},
+    "sunrise-android": {"crates"}, "sunrise-client": {"crates"}, "sunrise-client-lib": {"crates"},
+    "sunrise-gameplay-common": {"crates"}, "sunrise-sim": {"crates"},
+    "sunrise-level": {"crates/sunrise-client-render"},
+    "sunrise-mod-package": {"crates"},
+    # The retained-SDK test writes a synthetic render.rs into its temporary archive, not this checkout.
+    "cargo-sunrise-mod": {"crates/sunrise-mod-render/src/render.rs"},
+    "sunrise-mod-vocab": {"."}, "sunrise-port-pack": {"mods"}, "sunrise-prepare": {"crates"},
+    # A package's source-file names (`package::source_files`), never this checkout's lock.
+    "sunrise-mod-source": {"Cargo.lock"},
+    # shader_fuzz's `..` path parts, in the packs it writes and reads, beside its own seed pack.
+    "sunrise-render-shaderpack": {"crates"},
+    # Server init uses the filename as a checkout-root sentinel; only sunrise-prepare reads its contents.
+    "sunrise-server": {"research-lock.json"},
+    # Paths inside a staged game source or a test's scratch folder, never this checkout's files.
+    "sunrise-native-build": {
+        "Cargo.lock", "crates/sunrise-client/Cargo.toml", "crates/sunrise-client/build.rs", "crates/sunrise-client/src",
+        "crates/sunrise-client/src/native_main.rs.template", "crates/sunrise-core/src", "crates/sunrise-core/src/storage.rs",
+        "crates/sunrise-mod-api", "crates/sunrise-mod-host", "crates/sunrise-mod-host/Cargo.toml", "crates/sunrise-official",
+        "crates/sunrise-official/Cargo.toml",
+        # The discovery tests' scratch game source (`discover_tests.rs`).
+        "crates/sunrise-client/src/entry.rs", "crates/sunrise-gameplay-common/src/game.rs", "crates/sunrise-client/src/lib.rs",
+        "crates/sunrise-gameplay/src", "crates/sunrise-gameplay/src/game.rs",
+        "crates/sunrise-mod-api-gen", "crates/sunrise-mod-api-gen/internals.txt",
+    },
 }
 
 
@@ -120,7 +208,8 @@ class Workspace:
         root = metadata["workspace_root"]
 
         def relative(path):
-            return os.path.relpath(os.path.normpath(path), root)
+            # Repository paths in `/` form on every platform, as git and under() name them.
+            return Path(os.path.relpath(os.path.normpath(path), root)).as_posix()
 
         names = [package["name"] for package in metadata["packages"]]
         home = {p["name"]: relative(os.path.dirname(p["manifest_path"])) for p in metadata["packages"]}
@@ -128,9 +217,9 @@ class Workspace:
         for package in metadata["packages"]:
             for target in package["targets"]:
                 source = relative(target["src_path"])
-                # horizon-client-lib builds horizon-client's files: all of that package's folder counts.
+                # sunrise-client-lib builds sunrise-client's files: all of that package's folder counts.
                 folder = max((d for d in home.values() if under(source, d)), key=len, default=None)
-                self.dirs[package["name"]].add(folder or os.path.dirname(source))
+                self.dirs[package["name"]].add(folder or posixpath.dirname(source))
         self.home = home
         self.dependents = {name: set() for name in names}
         for package in metadata["packages"]:
@@ -138,12 +227,42 @@ class Workspace:
                 if dependency["name"] in self.dependents:
                     self.dependents[dependency["name"]].add(package["name"])
 
+        # The stable mod API auditor reads every workspace package manifest, then indexes library
+        # sources reachable from the facade and its three seam crates. Discover both sets from
+        # Cargo metadata so adding a workspace member or an internal dependency needs no scope-list edit.
+        packages = {package["name"]: package for package in metadata["packages"]}
+        self.mod_api_gen_inputs = {relative(os.path.join(root, "Cargo.toml"))}
+        self.mod_api_gen_inputs.update(relative(package["manifest_path"]) for package in metadata["packages"])
+        pending = ["sunrise-mod-api", "sunrise-mod-vocab", "sunrise-core", "sunrise-mod-runtime"]
+        indexed = set()
+        while pending:
+            name = pending.pop()
+            if name in indexed or name not in packages:
+                continue
+            indexed.add(name)
+            package = packages[name]
+            for dependency in package["dependencies"]:
+                # OutsideSeam follows normal dependencies (including target-specific ones), not
+                # build or dev dependencies. Cargo metadata resolves workspace package names here.
+                if dependency.get("kind") in (None, "normal") and dependency["name"] in packages:
+                    pending.append(dependency["name"])
+            for target in package["targets"]:
+                if {"lib", "proc-macro"}.intersection(target.get("kind", ())):
+                    self.mod_api_gen_inputs.add(posixpath.dirname(relative(target["src_path"])))
+
     def owners(self, path):
         return {name for name, dirs in self.dirs.items() if any(under(path, d) for d in dirs)}
 
     def readers(self, path, table=None):
+        dynamic = table is None
         table = READERS if table is None else table
-        return {name for name, paths in table.items() if name in self.dirs and any(under(path, p) for p in paths)}
+        readers = {name for name, paths in table.items()
+                   if name in self.dirs and any(under(path, p) for p in paths)}
+        if dynamic and "sunrise-mod-api-gen" in self.dirs and any(
+            under(path, p) for p in self.mod_api_gen_inputs
+        ):
+            readers.add("sunrise-mod-api-gen")
+        return readers
 
     def scope(self, paths):
         """The packages to test, or None for the whole workspace."""
@@ -186,7 +305,7 @@ def reads(workspace):
     "../.." in a file with CARGO_MANIFEST_DIR is the repository root or crates/, reported as "." or "crates".
     """
     tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
-    known = {"."} | {t for path in tracked if path for t in [path, *map(str, Path(path).parents)]}
+    known = {"."} | {t for path in tracked if path for t in [path, *(p.as_posix() for p in Path(path).parents)]}
     found = {}
     for file in tracked:
         owners = workspace.owners(file) if file.endswith(".rs") else ()
@@ -202,12 +321,12 @@ def reads(workspace):
                     continue
                 if ROOT_JOIN.match(literal):
                     # A walk up from the manifest folder: the repository root, or crates/ for its siblings.
-                    candidates = {os.path.normpath(os.path.join(home, stripped))} & {".", "crates"} if manifest else set()
+                    candidates = {posixpath.normpath(posixpath.join(home, stripped))} & {".", "crates"} if manifest else set()
                     candidates = {c for c in candidates if c != home}
                 elif stripped.strip("./"):
-                    candidates = {os.path.normpath(os.path.join(base, stripped)) for base in (home, os.path.dirname(file))}
+                    candidates = {posixpath.normpath(posixpath.join(base, stripped)) for base in (home, posixpath.dirname(file))}
                     if "/" in literal and not literal.startswith(".") or literal in ROOT_FILES:
-                        candidates.add(os.path.normpath(stripped))
+                        candidates.add(posixpath.normpath(stripped))
                     candidates = {c for c in candidates if c in known and not c.startswith("..")
                                   and not any(under(c, d) or under(d, c) for d in workspace.dirs[name])}
                 else:

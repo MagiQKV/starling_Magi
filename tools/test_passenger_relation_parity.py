@@ -3,11 +3,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sys
-try:
-    from . import test_command_exec_parity as driver
-except ImportError:
-    import test_command_exec_parity as driver
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_command_exec_parity as driver
 
 """H150 predeclared actual direct passenger relation program; no custom observer."""
 ACTORS=[('root','cow'),('child','pig'),('grandchild','chicken'),('boat','oak_boat'),('boat_child','cow'),('empty','pig'),('unrelated','cow'),('multi','cow'),('first','pig'),('second','chicken'),('reverse','oak_boat'),('rev_first','pig'),('rev_second','chicken')]
@@ -93,7 +93,10 @@ def main():
     if '--help' in sys.argv or '-h' in sys.argv:
         driver.main()
         return 0
-    if '--work-dir' not in sys.argv:parser.error('--work-dir must name a fresh capture directory')
+    if '--work-dir' not in sys.argv:  # tools/parity.py passes none: a fresh folder of its own each run
+        default = driver.lab.LOCAL / 'passenger-relation-parity'
+        shutil.rmtree(default, ignore_errors=True)
+        sys.argv += ['--work-dir', str(default)]
     folder=Path(sys.argv[sys.argv.index('--work-dir')+1]).resolve()
     assert not folder.exists(),'preserve previous attempts'
     driver.corpus_module.groups=lambda:[('Direct passenger relation',program())]

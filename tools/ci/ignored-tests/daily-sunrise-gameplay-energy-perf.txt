@@ -1,0 +1,2 @@
+# 161-machine mod energy push repro benchmark uses prepared resources.
+sunrise-gameplay game::server_side::machines::native_energy::tests::energy_push_161_machines_benchmark lib daily resources

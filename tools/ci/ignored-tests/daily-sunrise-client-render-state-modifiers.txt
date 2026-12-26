@@ -1,0 +1,2 @@
+# Production-path entity render-state modifier extraction and layer safety (#970).
+sunrise-client-gameplay game::client_side::native_render_state_modifiers::tests::production_living_draw_runs_modifier_once_for_renderer_and_layer_and_handles_cleared_living lib daily resources

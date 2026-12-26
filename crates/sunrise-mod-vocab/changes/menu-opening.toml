@@ -1,0 +1,3 @@
+ids = ["type:MenuOpening", "handle:MenuRef::opening", "handle:MenuRef::still_valid"]
+why = "A typed play payload can identify one opening even after the same window id is reused. Menu validity can be read without closing the menu. Older clients still read the old opening layout and receive no token."
+migrate = "Include `menu.opening(host)` in the typed play payload when present. Using the context's sending player and server host, read `player.container_menu(host)`, then require `menu.opening(host) == Some(opening)`, `player.is_spectator(host) == Some(false)`, and `menu.still_valid(host) == Some(true)` in that order before applying the edit."

@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::native_text_json_tests::host_nbt_and_owned_stack_text_follow_component_semantics lib daily child-process
+sunrise-client cut_layout::game::native_text_json_tests::the_host_reads_components_and_returns_none_for_the_rest lib daily resources

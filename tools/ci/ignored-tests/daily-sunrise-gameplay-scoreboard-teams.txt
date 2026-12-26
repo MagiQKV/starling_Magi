@@ -1,0 +1,1 @@
+sunrise-gameplay game::server_side::native_scoreboard_teams::tests::teams_are_written_joined_synced_saved_and_stale_once_removed lib daily resources

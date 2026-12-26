@@ -5,10 +5,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
-import test_command_exec_parity as runner
-from stand_lodestone_corpus import program
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import oracle_harness, test_command_exec_parity as runner
+from tools.stand_lodestone_corpus import program
 
 
 def sha(path):
@@ -18,11 +23,29 @@ def sha(path):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--work-dir',type=Path,required=True)
+    parser.add_argument('--work-dir',type=Path,help='a new capture folder; without it, a fresh Java capture and '
+                        'the native run go to .local/stand-lodestone-parity (what tools/parity.py runs)')
     parser.add_argument('--reference-only',action='store_true')
     parser.add_argument('--reference-dir',type=Path)
     parser.add_argument('--binary',type=Path)
     args=parser.parse_args()
+    if args.work_dir:
+        return run(args)
+    assert not args.reference_only and not args.reference_dir,'--reference-only and --reference-dir need --work-dir'
+    base=runner.lab.LOCAL/'stand-lodestone-parity'
+    shutil.rmtree(base,ignore_errors=True)
+    run(argparse.Namespace(work_dir=base/'java',reference_only=True,reference_dir=None,binary=None))
+    binary=args.binary
+    if not binary:
+        subprocess.run(['cargo','build','--profile','fast','-p','sunrise-game','--bin','sunrise-client', *runner.lab.VANILLA_GAME],
+                       cwd=runner.lab.ROOT,check=True)
+        metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],
+                                                    cwd=runner.lab.ROOT,text=True))
+        binary=Path(metadata['target_directory'])/'fast'/('sunrise-client.exe' if os.name=='nt' else 'sunrise-client')
+    return run(argparse.Namespace(work_dir=base/'native',reference_only=False,reference_dir=base/'java',binary=binary))
+
+
+def run(args):
     out=args.work_dir.resolve();out.mkdir(parents=True,exist_ok=False)
     ops=program()
     recorded=[x for x in ops if x['op'] in ('tick','player_loop') or x['op']=='cmd' and x.get('record',True)]
@@ -58,12 +81,15 @@ def main():
         lock,jars,libraries=runner.base.verify_artifacts()
         classes=out/'classes';classes.mkdir()
         dependency=os.pathsep.join(map(str,libraries))
-        oracle=runner.lab.ROOT/'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCommandExecOracle.java'
+        oracle = runner.lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaCommandExecOracle.java'
+        command = oracle_harness.javac_test_command(
+            lock['minecraft']['java_major'], str(jars['server']) + os.pathsep + dependency, classes, oracle,
+        )
         with (out/'compile-java.log').open('w') as log:
-            subprocess.run(['javac','--release',str(lock['minecraft']['java_major']),'-proc:none','-cp',str(jars['server'])+os.pathsep+dependency,'-d',str(classes),str(oracle)],stdout=log,stderr=subprocess.STDOUT,check=True)
+            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
         cwd=out/'java';cwd.mkdir()
         with (out/'java.log').open('w') as log:
-            subprocess.run(['java','-Xmx3G','-Duser.timezone=UTC','-cp',os.pathsep.join([str(classes),str(jars['server']),dependency]),'dev.horizonlab.parity.VanillaCommandExecOracle',str(cwd/'universe'),str(source),str(out/'java.jsonl'),str(runner.SEED)],cwd=cwd,stdout=log,stderr=subprocess.STDOUT,check=True)
+            subprocess.run(['java','-Xmx3G','-Duser.timezone=UTC','-cp',os.pathsep.join([str(classes),str(jars['server']),dependency]),'dev.sunriselab.parity.VanillaCommandExecOracle',str(cwd/'universe'),str(source),str(out/'java.jsonl'),str(runner.SEED)],cwd=cwd,stdout=log,stderr=subprocess.STDOUT,check=True)
         rows=read(out/'java.jsonl');admit(rows)
         print('Fresh Java admitted',len(rows),'complete records',flush=True)
         return 0
@@ -74,7 +100,7 @@ def main():
     java=read(ref/'java.jsonl');admit(java)
     (out/'java.jsonl').write_bytes(reference_bytes)
     binary_sha=sha(binary);cwd=out/'native';cwd.mkdir()
-    env=runner.lab.game_env(HORIZON_PLAYER_NAME='Player',HORIZON_COMMAND_SCRIPT=source,HORIZON_COMMAND_OUTPUT=out/'native.jsonl',HORIZON_API_DISCOVERY='http://127.0.0.1:9/')
+    env=runner.lab.game_env(SUNRISE_PLAYER_NAME='Player',SUNRISE_COMMAND_SCRIPT=source,SUNRISE_COMMAND_OUTPUT=out/'native.jsonl',SUNRISE_API_DISCOVERY='http://127.0.0.1:9/')
     with (out/'native.log').open('w') as log:
         result=runner.run_game([str(binary),'--resources',str(runner.lab.RESOURCES),'--world','harness','--seed',str(runner.SEED),'--radius','4'],cwd=cwd,env=env,stdout=log,stderr=subprocess.STDOUT)
     assert result.returncode==0,result.returncode

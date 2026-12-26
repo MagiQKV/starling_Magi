@@ -1,0 +1,68 @@
+{
+  "routes": {
+    "package": {
+      "program": [
+        "sunrise-ctl",
+        "sunrise-prepare",
+        "sunrise-server",
+        "sunrise-port-pack"
+      ],
+      "checkout": [
+        "exporters/manifest.json"
+      ]
+    },
+    "package-server": {
+      "program": [
+        "sunrise-prepare",
+        "sunrise-server"
+      ],
+      "checkout": [
+        "exporters/manifest.json"
+      ]
+    },
+    "api": {
+      "sdk": [
+        "runtime",
+        "api"
+      ]
+    },
+    "engine": {
+      "sdk": [
+        "runtime",
+        "api",
+        "engine"
+      ]
+    },
+    "tool": {
+      "sdk": [
+        "tool"
+      ]
+    }
+  },
+  "how": {
+    "sunrise-ctl": "cargo build PROFILE -p sunrise-client-lib --bin sunrise-ctl",
+    "sunrise-prepare": "cargo build PROFILE -p sunrise-prepare",
+    "sunrise-server": "cargo build PROFILE -p sunrise-server",
+    "sunrise-port-pack": "cargo build PROFILE -p sunrise-port-pack",
+    "exporters/manifest.json": "sunrise-prepare compile-exporters --root CHECKOUT, then copy its server, client and manifest.json into CHECKOUT/exporters/",
+    "runtime": "the SDK release of the game's exact commit",
+    "api": "the SDK release of the game's exact commit",
+    "engine": "the SDK release of the game's exact commit",
+    "tool": "the SDK release of the game's exact commit"
+  },
+  "members": {
+    "runtime": [
+      "sunrise-prebuilt.json",
+      "bin/@program:sunrise-client",
+      "deps/@dylib:sunrise_mod_host",
+      "deps/@dylib:mod_api",
+      "deps/@dylib:mod_vocab"
+    ],
+    "api": [
+      "native_mod_entry.rs.template",
+      "internals.json",
+      "loops.json",
+      "deps/@rmeta:mod_api"
+    ]
+  }
+}

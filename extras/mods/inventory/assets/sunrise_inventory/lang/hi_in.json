@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "माउस ट्वािक्स नियंत्रण",
+  "sunrise_inventory.category.sorting": "बटन सॉर्ट करें",
+  "sunrise_inventory.setting.mouse_tweaks": "माउस ट्वािक्स नियंत्रण",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "राइट-ड्रैग प्रति स्लॉट एक रखता है, लेफ्ट-ड्रैग पकड़े गए आइटम को इकट्ठा करता है, Shift + लेफ्ट-ड्रैग हर स्लॉट को ले जाता है।",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "स्क्रॉल व्हील आइटम स्थानांतरित करता है",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "नीचे स्क्रॉल करने पर स्लॉट से एक आइटम दूसरी तरफ जाता है, ऊपर करने पर वापस आता है।",
+  "sunrise_inventory.setting.sort": "बटन सॉर्ट करें",
+  "sunrise_inventory.setting.sort.tooltip": "रचनात्मक टैब क्रम में इन्वेंट्री, चेस्ट, बैरल, एंडर चेस्ट और शल्कर बॉक्स को सॉर्ट करता है, स्टैक को मर्ज करता है।",
+  "sunrise_inventory.setting.sort_key": "सॉर्ट कुंजी",
+  "sunrise_inventory.setting.sort_key.tooltip": "कर्सर के नीचे के हिस्से को सॉर्ट करता है। क्लिक करें, फिर कोई कुंजी दबाएं; Escape इसे अनबाउंड करता है।"
+}

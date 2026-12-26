@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A dedicated server's resource pack (server.properties `resource-pack`), against vanilla's, as vanilla clients see it.
 
-A vanilla dedicated server and Horizon's (`horizon-client --dedicated --nogui`) each serve a copy of one flat world
+A vanilla dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each serve a copy of one flat world
 vanilla generated first, twice: once with a required pack (an id, a SHA-1 and a prompt), once with an optional one
 (none of those: the id is derived from the URL). ServerPackClient, players made of vanilla's protocol code, join each
 and answer the offer the way vanilla's client can:
@@ -24,15 +24,11 @@ import shutil
 import subprocess
 import sys
 
-try:
-    from . import lab, test_rust_parity as base
-    from .test_dedicated_server_parity import Server, free_port
-    from .test_locator_bar_parity import generate_world
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    from test_dedicated_server_parity import Server, free_port
-    from test_locator_bar_parity import generate_world
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
+from tools.test_dedicated_server_parity import Server, free_port
+from tools.test_locator_bar_parity import generate_world
 
 NAME = 'server-resource-pack-parity'
 PROPERTIES = {
@@ -47,7 +43,7 @@ PROPERTIES = {
     'pause-when-empty-seconds': '-1',
 }
 # The URL is never fetched: the servers only offer it.
-URL = 'http://127.0.0.1:9/horizon-test-pack.zip'
+URL = 'http://127.0.0.1:9/sunrise-test-pack.zip'
 SERVERS = {
     'required': {
         'resource-pack': URL,
@@ -126,31 +122,31 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/ServerPackClient.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/ServerPackClient.java'
     classes = build / 'classes'
     shutil.rmtree(classes, ignore_errors=True)
     classes.mkdir()
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
     subprocess.run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none', '-nowarn', '-sourcepath',
-                    lab.ROOT / 'mods/horizon/src/test/java', '-cp', dependencies, '-d', classes, oracle],
+                    lab.ROOT / 'mods/sunrise/src/test/java', '-cp', dependencies, '-d', classes, oracle],
                    cwd=lab.ROOT, check=True, capture_output=True)
-    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-game', '--bin', 'horizon-client'], cwd=lab.ROOT,
+    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client', *lab.VANILLA_GAME], cwd=lab.ROOT,
                    check=True, capture_output=True)
-    binary = lab.cargo_target() / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
+    binary = lab.cargo_target() / 'fast' / ('sunrise-client.exe' if os.name == 'nt' else 'sunrise-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
-    client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.ServerPackClient']
+    sunrise_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
+    client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.sunriselab.parity.ServerPackClient']
 
     world = generate_world(vanilla_server, build)
     differ = []
     for kind in SERVERS:
         vanilla = run_side('vanilla', kind, vanilla_server, client, build, world)
-        horizon = run_side('horizon', kind, horizon_server, client, build, world)
+        sunrise = run_side('sunrise', kind, sunrise_server, client, build, world)
         if not any('offer ' in l for l in vanilla) or any(' error ' in f' {l} ' for l in vanilla):
             raise AssertionError(f'{kind}: vanilla offered no pack or the client failed: {vanilla}')
-        if vanilla != horizon:
+        if vanilla != sunrise:
             import difflib
-            differ.append(f'{kind}:\n' + '\n'.join(difflib.unified_diff(vanilla, horizon, 'vanilla', 'horizon',
+            differ.append(f'{kind}:\n' + '\n'.join(difflib.unified_diff(vanilla, sunrise, 'vanilla', 'sunrise',
                                                                         n=2, lineterm='')))
     if differ:
         raise AssertionError(f'the servers differ (see {build}):\n' + '\n'.join(differ)[:8000])

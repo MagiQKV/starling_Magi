@@ -1,0 +1,6 @@
+version = 1
+handle = "handle:EntityRef::teleport_to_level"
+doc = "Moves a parked entity across dimensions and preserves its UUID and data."
+tests = [
+    "crates/sunrise-client/src/cut_layout/game/modding/native_entity_refs/parked_entities_tests.rs::a_hook_lists_a_parked_levels_entities_and_moves_them_into_the_level_in_place",
+]

@@ -2,10 +2,12 @@
 """Compare rain and snow column instances and quads (positions, texture coordinates, alpha, light) with 26.3."""
 import random
 
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab, oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 
 def make_input(build):
@@ -32,7 +34,7 @@ def make_input(build):
 def main():
     harness.differential("weather-render-parity", "VanillaWeatherRenderOracle", "weather_fixture", make_input,
                          "Rain/snow column instances and quad vertices; not full framebuffer parity.",
-                         sources=[lab.ROOT / "crates/horizon-client-render/src/weather.rs"])
+                         sources=[lab.ROOT / "crates/sunrise-client-render/src/weather.rs"])
 
 
 if __name__ == "__main__":

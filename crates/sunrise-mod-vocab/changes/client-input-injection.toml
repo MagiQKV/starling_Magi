@@ -1,0 +1,19 @@
+ids = [
+  "method:prelude::ClientInputClientHost::inject_key",
+  "method:prelude::ClientInputClientHost::inject_char",
+  "method:prelude::ClientInputClientHost::inject_pointer_move",
+  "method:prelude::ClientInputClientHost::inject_pointer_button",
+  "method:prelude::ClientInputClientHost::inject_scroll",
+  "method:prelude::ClientInputClientHost::set_os_cursor_hidden",
+  "method:prelude::ClientInputClientHost::last_input_type",
+  "method:prelude::ScreensClientHost::is_input_captured",
+  "method:prelude::ScreensClientHost::screen_focus",
+  "method:prelude::ScreensClientHost::screen_targets",
+  "method:prelude::ClientViewClientHost::turn_player",
+  "type:InputType",
+  "type:ScreenFocus",
+  "type:ScreenScrollArea",
+  "type:ScreenTargets",
+]
+why = "Exposes vanilla-anchored client input injection (KeyboardHandler.keyPress/charTyped, MouseHandler.onMove/onButton/onScroll, Entity.turn), OS cursor hiding, and screen focus/target/input-capture/InputType reads so client input mods drive menus and gameplay through the typed API."
+migrate = "Additive: nothing to change."

@@ -1,0 +1,4 @@
+# Local player state and server-owned air.
+sunrise-sim motion::tests::client_air_stays_synced_while_server_air_drops lib daily resources
+sunrise-client cut_layout::game::client_side::native_small_reads_tests::client_player_state_reads_its_own_copy_only lib daily resources
+sunrise-client cut_layout::game::client_side::native_small_reads_tests::client_abilities_follow_predicted_flying_between_packets lib daily resources

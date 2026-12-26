@@ -10,11 +10,11 @@ import os
 import platform
 from pathlib import Path
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 
 def corpus():
@@ -46,22 +46,23 @@ def main():
     report_path.unlink(missing_ok=True)
     inputs = build / 'cases.jsonl'
     inputs.write_text(''.join(json.dumps(c) + '\n' for c in corpus()), encoding='utf-8')
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaStackFoilOracle.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaStackFoilOracle.java'
     flags_oracle = oracle.with_name('VanillaStackModelFlagsOracle.java')
     flags_inputs = build / 'flags-cases.jsonl'
     flags_inputs.write_text(''.join(json.dumps(c) + '\n' for c in flags_corpus()), encoding='utf-8')
-    probe = lab.ROOT / 'crates/horizon-client/examples/probe/stack_foil_fixture.rs'
+    probe = lab.ROOT / 'crates/sunrise-client/examples/probe/stack_foil_fixture.rs'
     sources = [Path(__file__), oracle, flags_oracle, oracle.with_name('ParityData.java'), probe,
-               lab.ROOT / 'tools/lab.py', lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'Cargo.lock', lab.ROOT / 'crates/horizon-client/src/item_render.rs',
-               lab.ROOT / 'crates/horizon-items/src/item_data.rs', lab.ROOT / 'crates/horizon-assets/src/item_model.rs']
+               lab.ROOT / 'tools/lab.py', lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'Cargo.lock', lab.ROOT / 'crates/sunrise-client/src/item_render.rs',
+               lab.ROOT / 'crates/sunrise-items/src/item_data.rs', lab.ROOT / 'crates/sunrise-assets/src/item_model.rs',
+               lab.ROOT / 'crates/sunrise-assets/src/item_model/json.rs', lab.ROOT / 'crates/sunrise-assets/src/item_model/properties.rs']
     tested = base.source_hashes(sources)
     classes = build / 'classes'
     classes.mkdir(exist_ok=True)
     deps = os.pathsep.join(map(str, libraries))
     subprocess.run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none',
-                    '-sourcepath', str(lab.ROOT / 'mods/horizon/src/test/java'),
+                    '-sourcepath', str(lab.ROOT / 'mods/sunrise/src/test/java'),
                     '-cp', str(jars['client']) + os.pathsep + deps, '-d', str(classes), str(oracle), str(flags_oracle)], check=True)
-    subprocess.run(['cargo', 'build', '--locked', '-p', 'horizon-client-lib', '--example', 'client_probe'],
+    subprocess.run(['cargo', 'build', '--locked', '-p', 'sunrise-client-lib', '--example', 'client_probe'],
                    cwd=lab.ROOT, check=True)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps',
                                                   '--format-version', '1'], cwd=lab.ROOT, text=True))
@@ -76,14 +77,14 @@ def main():
     for side, jar in jars.items():
         output = build / f'{side}.jsonl'
         subprocess.run(['java', '-Xmx512M', '-cp', os.pathsep.join([str(classes), str(jar), deps]),
-                        'dev.horizonlab.parity.VanillaStackFoilOracle', str(inputs), str(output)], check=True)
+                        'dev.sunriselab.parity.VanillaStackFoilOracle', str(inputs), str(output)], check=True)
         expected = rows(output)
         assert len(actual) == len(expected) == len(list(corpus())), f'{side}: output length differs'
         assert actual == expected, f'{side}: stack foil differs: {[(a,b) for a,b in zip(actual,expected) if a != b][:3]}'
         native.append({'side': side, 'sha256': lab.digest(jar, 'sha256'), 'matched': len(expected)})
     flags_output = build / 'client-flags.jsonl'
     subprocess.run(['java', '-Xmx512M', '-cp', os.pathsep.join([str(classes), str(jars['client']), deps]),
-                    'dev.horizonlab.parity.VanillaStackModelFlagsOracle', str(flags_inputs), str(flags_output)], check=True)
+                    'dev.sunriselab.parity.VanillaStackModelFlagsOracle', str(flags_inputs), str(flags_output)], check=True)
     actual_flags, expected_flags = rows(build / 'rust-flags.jsonl'), rows(flags_output)
     assert len(actual_flags) == len(expected_flags) == len(list(flags_corpus())), 'Custom model flag output length differs'
     assert actual_flags == expected_flags, f'Custom model flags differ: {[(a,b) for a,b in zip(actual_flags,expected_flags) if a != b][:3]}'

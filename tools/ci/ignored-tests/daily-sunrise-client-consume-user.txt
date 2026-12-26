@@ -1,0 +1,5 @@
+sunrise-client cut_layout::game::server_side::commands::items::component_modifier_tests::item_modify_removal_hides_the_prototype_and_a_set_clears_the_marker lib daily resources
+sunrise-client cut_layout::game::consume_effect_dispatch_tests::a_foxs_later_custom_effect_keeps_the_original_user_and_stack_after_discard lib daily resources
+sunrise-client cut_layout::game::consume_effect_dispatch_tests::consuming_player_is_supplied_outside_a_guest_action lib daily resources
+sunrise-client cut_layout::game::consume_effect_dispatch_tests::potion_finishes_with_its_patched_effects_after_potion_contents lib daily resources
+sunrise-client cut_layout::game::consume_effect_dispatch_tests::replacing_the_consumed_hand_keeps_the_new_item_and_emits_no_remainder lib daily resources

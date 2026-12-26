@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::client_side::locator_bar::tests::block_waypoints_use_live_non_player_eyes_within_manhattan_three lib daily child-process
+sunrise-client cut_layout::game::client_side::locator_bar::tests::spectated_locator_uses_camera_entity_for_identity_and_distance lib daily child-process

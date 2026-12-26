@@ -1,0 +1,6 @@
+sunrise-client cut_layout::game::general::save_load_tests::removing_a_vehicle_dismounts_general_and_mob_passengers_immediately_in_order lib daily resources
+sunrise-client cut_layout::game::server_side::vehicle_removal_tests::mob_removal_keeps_a_veto_until_the_next_eligible_pre_with_or_without_off_level_objects lib daily resources
+sunrise-client cut_layout::game::server_side::vehicle_removal_tests::mob_removal_order_witness lib daily resources
+sunrise-client cut_layout::game::server_side::vehicle_removal_tests::nested_blast_skips_the_stand_or_cushion_already_being_removed lib daily resources
+sunrise-client cut_layout::game::server_side::vehicle_removal_tests::stand_equipment_and_below_world_spills_are_visible_at_dismount lib daily resources
+sunrise-client cut_layout::game::client_side::vehicle_removal_tests_client::wind_charged_mob_removal_cannot_reenter_through_its_own_burst lib daily resources

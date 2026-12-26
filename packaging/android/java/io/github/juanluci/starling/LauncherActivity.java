@@ -1,6 +1,7 @@
 package io.github.juanluci.starling;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
@@ -28,7 +29,7 @@ import java.io.OutputStream;
  * What runs before the game (StarlingActivity) when it is handed something, in a process and a
  * task of its own: a file opened with Starling or shared to it (a resource pack, a world, a mod,
  * the prepared resources) is copied into the game's import inbox, which the game installs from
- * (crates/horizon-client/src/import.rs); and a restart the game asked for starts it again once
+ * (crates/sunrise-client/src/import.rs); and a restart the game asked for starts it again once
  * its old process has ended.
  */
 public final class LauncherActivity extends Activity {
@@ -49,7 +50,7 @@ public final class LauncherActivity extends Activity {
                 @Override
                 public void run() {
                     // A few seconds at most: the game saves and ends as its activity finishes.
-                    for (int i = 0; i < 100 && new File("/proc/" + after).exists(); i++) {
+                    for (int i = 0; i < 100 && alive(after); i++) {
                         try {
                             Thread.sleep(50);
                         } catch (InterruptedException e) {
@@ -84,6 +85,34 @@ public final class LauncherActivity extends Activity {
         } else {
             play();
         }
+    }
+
+    /**
+     * Whether the game's process `pid` is still there. /proc alone was not enough: on a POCO F6 Pro
+     * (HyperOS 3, Android 16) the wait ended at its first look while the game's process lived on
+     * for seconds, so the game was asked for again while its old activity was still finishing;
+     * the old process took the request and ended with it, and the launcher never opened. Android
+     * lists an app its own processes.
+     */
+    private boolean alive(int pid) {
+        ActivityManager manager = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+        if (manager != null) {
+            try {
+                java.util.List<ActivityManager.RunningAppProcessInfo> running =
+                        manager.getRunningAppProcesses();
+                if (running != null) {
+                    for (ActivityManager.RunningAppProcessInfo process : running) {
+                        if (process.pid == pid) {
+                            return true;
+                        }
+                    }
+                    return new File("/proc/" + pid).exists();
+                }
+            } catch (RuntimeException e) {
+                // As before: /proc only.
+            }
+        }
+        return new File("/proc/" + pid).exists();
     }
 
     private void play() {
@@ -161,7 +190,7 @@ public final class LauncherActivity extends Activity {
 
     /**
      * The restart screen: Horizon Android's launcher intro as it ends (android_control_theme.rs
-     * `draw_horizon_intro`, its first frame in the new process), the bar moving until the game
+     * `draw_sunrise_intro`, its first frame in the new process), the bar moving until the game
      * is back, and the game's line under it.
      */
     private static final class RestartView extends View {
@@ -266,7 +295,7 @@ public final class LauncherActivity extends Activity {
         }
     }
 
-    /** The file an "Open with" or a share hands to Horizon, if any. */
+    /** The file an "Open with" or a share hands to Sunrise, if any. */
     @SuppressWarnings("deprecation")
     private static Uri handedFile(Intent intent) {
         if (intent == null) {

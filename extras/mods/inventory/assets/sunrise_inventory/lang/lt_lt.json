@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks valdikliai",
+  "sunrise_inventory.category.sorting": "Rūšiavimo mygtukai",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks valdikliai",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Dešiniuoju pelės mygtuku perkeliamas vienas į lizdą, kairėn – surenkamas sulaikytas elementas, o klavišas „Shift“ + vilkite kairėn – perkelia kiekvieną lizdą.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Slinkties ratukas perkelia elementus",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Žemyn vieną lizdo elementą siunčia į kitą pusę, o aukštyn – atgal.",
+  "sunrise_inventory.setting.sort": "Rūšiavimo mygtukai",
+  "sunrise_inventory.setting.sort.tooltip": "Rūšiuoja inventorių, skrynias, statines, enderų skrynias ir šulerių dėžutes kūrybine skirtukų tvarka, sujungia krūvas.",
+  "sunrise_inventory.setting.sort_key": "Rūšiavimo raktas",
+  "sunrise_inventory.setting.sort_key.tooltip": "Rūšiuoja dalį po žymekliu. Spustelėkite, tada paspauskite klavišą; Pabėgimas jį atriša."
+}

@@ -1,0 +1,3 @@
+ids = ["method:BlockEntityDrawContext::item_tinted"]
+why = "BlockEntityDrawContext::item_tinted draws what item draws with every vertex, tinted layers included, multiplied by an ARGB tint, as a buffer source that multiplies each vertex colour draws it: an item fading in as it cools, a ghost item (#5175). Below opaque the item blends as entityTranslucent does, with depth writes, before banner patterns and the glint overlay, and an enchanted item's glint draws after it without raising the faded alpha."
+migrate = "Nothing to change for mods: additive. Only the engine implements BlockEntityDrawContext."

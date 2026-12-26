@@ -496,7 +496,10 @@ impl super::Instance {
                 .flags(vk::AndroidSurfaceCreateFlagsKHR::empty())
                 .window(window);
 
-            unsafe { a_loader.create_android_surface(&info, None) }.expect("AndroidSurface failed")
+            // Starling: an error, not a panic: the caller tries another backend, or says why.
+            unsafe { a_loader.create_android_surface(&info, None) }.map_err(|e| {
+                crate::InstanceError::new(format!("vkCreateAndroidSurfaceKHR failed: {e}"))
+            })?
         };
 
         Ok(self.create_surface_from_vk_surface_khr(surface, None))

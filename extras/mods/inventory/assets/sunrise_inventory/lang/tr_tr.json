@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks denetimleri",
+  "sunrise_inventory.category.sorting": "Düğmeleri sırala",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks denetimleri",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Sağ tıklayıp sürüklemek her yuvaya bir tane bırakır, sol tıklayıp sürüklemek tutulan eşyayı toplar, Shift + sol tıklayıp sürüklemek her yuvayı taşır.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Kaydırma tekerleği eşyaları taşır",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Aşağı, yuvadaki bir eşyayı diğer tarafa gönderir; yukarı, bir tanesini geri getirir.",
+  "sunrise_inventory.setting.sort": "Düğmeleri sırala",
+  "sunrise_inventory.setting.sort.tooltip": "Envanteri, sandıkları, fıçıları, ender sandıklarını ve shulker kutularını yaratıcı sekme sırasına göre sıralar, yığınları birleştirir.",
+  "sunrise_inventory.setting.sort_key": "Sıralama tuşu",
+  "sunrise_inventory.setting.sort_key.tooltip": "İmlecin altındaki kısmı sıralar. Tıklayın, sonra bir tuşa basın; Escape bağlantıyı kaldırır."
+}

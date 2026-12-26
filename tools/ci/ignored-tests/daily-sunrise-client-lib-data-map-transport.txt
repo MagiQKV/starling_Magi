@@ -1,0 +1,7 @@
+# Data-map transport capability negotiation and >1 MiB snapshot daily proofs (#7122).
+# Rows: PACKAGE TEST TARGET daily REASON.
+sunrise-client-lib asymmetric_channel_offer_gates_negotiation_and_play_sync test:data_map_sync daily network
+sunrise-client-lib duplicate_known_data_maps_reply_cannot_replace_validated_answer test:data_map_sync daily network
+sunrise-client-lib large_combined_snapshot_above_one_mib_syncs_over_loopback test:data_map_sync daily network
+sunrise-client-lib negotiation_with_channel_on_optional_only_server_waits_for_reply_before_registries test:data_map_sync daily network
+sunrise-client-lib negotiation_without_channel_disconnects_on_mandatory_and_skips_on_optional test:data_map_sync daily network

@@ -1,0 +1,2 @@
+sunrise-gameplay game::server_side::weather_server::tests::parked_weather_respects_its_shape_and_fades_with_the_cycle_disabled lib daily resources
+sunrise-gameplay game::server_side::weather_server::tests::weather_uses_the_selected_levels_rng_and_preserves_its_chunk_memo lib daily resources

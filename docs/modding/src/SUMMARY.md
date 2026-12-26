@@ -1,14 +1,18 @@
 # Summary
 
-[Modding Horizon](introduction.md)
+[Modding Sunrise](introduction.md)
+
+# For players
+
+- [Installing and using mods](players/installing-mods.md)
 
 # Getting started
 
-- [Installing and using mods](start/installing.md)
+- [Install the mod tool](start/install-tool.md)
 - [Your first content mod](start/first-content-mod.md)
 - [Your first native mod](start/first-mod.md)
-- [Your first WebAssembly mod](start/first-wasm-mod.md)
 - [Writing hooks](start/writing-hooks.md)
+- [Using an AI agent](for-agents.md)
 
 # Concepts
 
@@ -25,7 +29,6 @@
 - [Registry keys](concepts/registry-keys.md)
 - [Wire types](concepts/wire-types.md)
 - [Dependencies between mods](concepts/dependencies.md)
-- [Injections](concepts/injections.md)
 - [The native route](concepts/native-route.md)
 - [Testing a mod](concepts/testing.md)
 
@@ -33,7 +36,6 @@
 
 - [Content mods](how-to/content-mods.md)
 - [Native mods: building and shipping](how-to/native-mods.md)
-- [WebAssembly mods](how-to/wasm-mods.md)
 - [Config files and settings](how-to/mod-settings.md)
 - [Publishing your mod](how-to/publish.md)
 - [Levels, dimensions and blocks](how-to/world.md)
@@ -44,18 +46,18 @@
 # Reference
 
 - [The manifest and the package](reference/manifest.md)
-- [FML loader APIs and their Horizon routes](reference/fml-loader-apis.md)
-- [The registry index and `.hpack`](reference/registry-index.md)
+- [FML loader APIs and their Sunrise routes](reference/fml-loader-apis.md)
+- [Porting a 1.7.10 mod to Sunrise](reference/porting-from-1.7.10.md)
+- [The registry index and `.spack`](reference/registry-index.md)
 - [The mod API reference](reference/api.md)
+- [Recipe removal and filters](reference/recipe-removal.md)
+<!-- The api-reference preprocessor supplies this chapter and its published URL from catalog and host declarations. -->
+- [API reference]()
 - [The mod SDK](reference/sdk.md)
 <!-- The hook-notes preprocessor supplies this chapter and its published URL from catalog notes. -->
 - [Hook notes]()
-<!-- The counterparts preprocessor renders the current declarations at the published URL. -->
+<!-- The counterparts preprocessor supplies this chapter and its published URL from catalog declarations. -->
 - [NeoForge counterparts]()
 - [The process, versions and game tests](reference/process-environment.md)
 - [Maths and network NBT](reference/maths-and-network-nbt.md)
 - [Saved-world mod mismatches](reference/saved-world-mod-mismatch.md)
-
-- [Container loot](reference/container-loot.md)
-
-- [Crafting recipe kinds](crafting-recipe-kinds.md)

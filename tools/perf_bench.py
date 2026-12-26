@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fair Horizon vs vanilla 26.3 benchmark (methodology: docs/benchmark.md).
+"""Fair Sunrise vs vanilla 26.3 benchmark (methodology: docs/benchmark.md).
 
 Runs one game per render distance, each from a fresh world (seed 1234,
 creative), through the same steps: start to the title screen, create the
@@ -8,35 +8,41 @@ settle and fly a fixed straight path at constant speed. Every frame time of
 every flight is kept and the statistics are computed here, by one function,
 for every game. RSS is sampled from outside the process for every game too.
 
-    python3 tools/perf_bench.py --game horizon --label horizon-m4
+    python3 tools/perf_bench.py --game sunrise --label sunrise-m4
     python3 tools/perf_bench.py --game vanilla --label vanilla-m4
     python3 tools/perf_bench.py --game vanilla-mods --label mods-m4
-    python3 tools/perf_bench.py --table horizon-m4 vanilla-m4 mods-m4
+    python3 tools/perf_bench.py --table sunrise-m4 vanilla-m4 mods-m4
 
 A ported mod pack against the same mods on their own loader (docs/modpacks.md, "Measured"):
 
-    python3 tools/perf_bench.py --game horizon --port-work WORK --label pack-horizon
+    python3 tools/perf_bench.py --game sunrise --port-work WORK --label pack-sunrise
     python3 tools/perf_bench.py --game neoforge --mod-jars JARS --deps DEPS --label pack-neoforge
 
 Games:
-  horizon       target/release/horizon-client, driven over its control socket
+  sunrise       target/release/sunrise-client, driven over its control socket
   vanilla       your own 26.3 client.jar + Fabric Loader + a dev-only driver
-                mod (mods/horizon/src/bench), built here; nothing of the game
+                mod (mods/sunrise/src/bench), built here; nothing of the game
                 is redistributed
   vanilla-mods  the same + Sodium, Lithium, FerriteCore and ImmediatelyFast
                 (pinned in tools/benchmark-deps/mods.lock.json)
   neoforge      Minecraft 1.21.1 on NeoForge (dev-only, tools/neoforge_oracle.py
                 installs it under .local/neoforge-oracle) + a driver mod
-                (mods/horizon/src/neoforge-bench) + the jars of --mod-jars and
+                (mods/sunrise/src/neoforge-bench) + the jars of --mod-jars and
                 --deps, the user's own; 26.3 options it does not know are ignored
 
 Many-entity stress scenes (tools/stress_scenes.py: mobs, dropped items, item frames, armor stands,
 containers, signs, banners, particles), built by the same vanilla commands in every game and held still:
 
-    python3 tools/perf_bench.py --game horizon --scenes stress --distances 16 --label stress-horizon
+    python3 tools/perf_bench.py --game sunrise --scenes stress --distances 16 --label stress-sunrise
 
---port-work loads the mods a horizon-port-pack work folder carried over into
-Horizon as dev mods.
+--port-work loads the mods a sunrise-port-pack work folder carried over into
+Sunrise as dev mods. --graphics, --resource-pack and --shader-pack set up
+Sunrise's game folder; --scenes menu_hold holds the Options screen instead of flying.
+
+Two builds against each other, games alternating (B A A B), each gated figure
+within a budget of the first build's (#2510's 3% gate; exit status 1 when one misses):
+
+    python3 tools/perf_bench.py --compare BEFORE_DIR AFTER_DIR --budget 3 --repeats 6
 
 Results: benchmarks/perf/<label>-rd<N>.json, one benchmark report per render
 distance (docs/benchmark-report.md), over --repeats games. Games run with no
@@ -64,14 +70,11 @@ import uuid
 import zipfile
 from pathlib import Path
 
-try:
-    from . import lab, runtime, stress_scenes
-except ImportError:
-    import lab
-    import runtime
-    import stress_scenes
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, runtime, stress_scenes
+from tools.ci import cargo_jobs
 
-ROOT = lab.ROOT
 WORK = ROOT / ".local/perf-bench"
 VANILLA = lab.GAME
 SEED = 1234
@@ -84,7 +87,10 @@ SCENES = [
     ("ocean", (-300.0, 85.0, -420.0), (-300.0, 85.0, -228.0), 10.0),
     ("mountain", (560.0, 260.0, 860.0), (752.0, 260.0, 860.0), 30.0),
 ]
-# One options.txt for every game: vanilla's own keys, which Horizon reads too.
+# Options held open, keyboard focus stepping every 250 ms (#2498): at the village flight's start.
+MENU_HOLD = ("menu_hold", SCENES[0][1], SCENES[0][1], SCENES[0][3])
+MENU_STEP_S = 0.25
+# One options.txt for every game: vanilla's own keys, which Sunrise reads too.
 # The graphics settings are those of vanilla's default preset (Fancy) with the
 # preset set to Custom, so the render distance is the one asked for (a preset
 # would replace it on load). maxFps 260 is "Unlimited"; inactivityFpsLimit
@@ -132,9 +138,9 @@ PERF_MODS = ["sodium", "lithium", "ferrite-core", "immediatelyfast"]
 NEOFORGE_DATA_VERSION = "3955"
 
 
-# The benchmark report format, version 1 (docs/benchmark-report.md). crates/horizon-bench is the
+# The benchmark report format, version 1 (docs/benchmark-report.md). crates/sunrise-bench is the
 # reference: these functions compute the same figures, with the same rounding, for every game.
-REPORT_FORMAT, REPORT_VERSION = "horizon-benchmark-report", 1
+REPORT_FORMAT, REPORT_VERSION = "sunrise-benchmark-report", 1
 HISTOGRAM_EDGES_MS = [0, 1, 2, 3, 4.17, 5, 6, 7, 8.33, 10, 12, 14, 16.67, 20, 25, 33.33, 40,
                       50, 66.67, 100, 150, 250, 500, 1000]
 # Two-sided 95% critical values of Student's t for 1..30 degrees of freedom.
@@ -149,7 +155,7 @@ def rnd(v):
 
 
 def frames(phase, repeat, frame_ms, cpu_ms=(), gpu_ms=()):
-    """Every figure of a flight, from its frame times in milliseconds (horizon_bench::Frames::of).
+    """Every figure of a flight, from its frame times in milliseconds (sunrise_bench::Frames::of).
 
     The x% low is the average frame time of the slowest x% of frames, as
     frames per second (so a single 2-second freeze shows in the 0.1% low of a
@@ -182,7 +188,7 @@ def frames(phase, repeat, frame_ms, cpu_ms=(), gpu_ms=()):
 
 
 def summary(values):
-    """A measurement over repeats (horizon_bench::Summary::of); None for no values."""
+    """A measurement over repeats (sunrise_bench::Summary::of); None for no values."""
     values = [v for v in values if v is not None]
     n = len(values)
     if n == 0:
@@ -232,7 +238,7 @@ def windows_working_set(pid):
 
 
 def load_average():
-    """The one-minute load average; None on Windows, which has none (horizon_bench::hardware::load_average)."""
+    """The one-minute load average; None on Windows, which has none (sunrise_bench::hardware::load_average)."""
     return os.getloadavg()[0] if hasattr(os, "getloadavg") else None
 
 
@@ -319,7 +325,7 @@ def parse_sizes(text):
 
 
 def size_label(label, width, height):
-    """Reports at 1280x720 keep the plain label; other sizes add theirs: horizon-m4-1080p, or -2560x1080."""
+    """Reports at 1280x720 keep the plain label; other sizes add theirs: sunrise-m4-1080p, or -2560x1080."""
     if (width, height) == SIZES[0]:
         return label
     return f"{label}-{height}p" if width * 9 == height * 16 else f"{label}-{width}x{height}"
@@ -327,12 +333,19 @@ def size_label(label, width, height):
 
 def scene_list(args):
     """(name, from, to, pitch) of the scenes asked for: the flights, then the stress scenes ("stress" is all of them)."""
-    picked = args.scenes.split(",") if args.scenes else [s[0] for s in SCENES]
+    picked = args.scenes.split(",") if args.scenes is not None else [s[0] for s in SCENES]
     if "stress" in picked:
         picked += stress_scenes.NAMES
     # --server-bots adds the crowd scene over the bots.
     return ([s for s in SCENES if s[0] in picked] + list(getattr(args, "extra_scenes", None) or [])
-            + [stress_scenes.scene(n) for n in stress_scenes.NAMES if n in picked])
+            + [stress_scenes.scene(n) for n in stress_scenes.NAMES if n in picked]
+            + [MENU_HOLD] * (MENU_HOLD[0] in picked))
+
+
+def unknown_scenes(spec):
+    """The tokens of a --scenes value that name no scene, an empty one included (`village,,forest`, `''`)."""
+    known = {s[0] for s in SCENES} | set(stress_scenes.NAMES) | {"stress", MENU_HOLD[0]}
+    return [t for t in spec.split(",") if t not in known]
 
 
 # Seconds a stress scene settles after its setup: the server spawns, the client receives and draws it.
@@ -362,14 +375,14 @@ def yaw(start, end):
     return math.degrees(math.atan2(-(end[0] - start[0]), end[2] - start[2]))
 
 
-# Horizon -------------------------------------------------------------------
+# Sunrise -------------------------------------------------------------------
 
 def control_path():
-    """Where the game opens its control endpoint (crates/horizon-client/src/control.rs): a Unix socket, or,
+    """Where the game opens its control endpoint (crates/sunrise-sim/src/control.rs): a Unix socket, or,
     where Python has none (Windows), a JSON file in which the game names a localhost TCP port and a token."""
     if hasattr(socket, "AF_UNIX"):
-        return Path("/tmp") / f"horizon-bench-{os.getpid()}.sock"
-    return Path(tempfile.gettempdir()) / f"horizon-bench-{os.getpid()}.json"
+        return Path("/tmp") / f"sunrise-bench-{os.getpid()}.sock"
+    return Path(tempfile.gettempdir()) / f"sunrise-bench-{os.getpid()}.json"
 
 
 def read_line(s):
@@ -427,14 +440,14 @@ def poll(control, check, limit, interval=0.05):
 # Fewer section meshes than this in a second is the game remeshing blocks that change (random
 # ticks), not loading.
 QUIET_MESHES_PER_S = 100
-# PERF_BENCH_TRACE=<file>: where a load spends its time, one JSON line each: every status Horizon's wait_loaded
+# PERF_BENCH_TRACE=<file>: where a load spends its time, one JSON line each: every status Sunrise's wait_loaded
 # reads, after a {"tp", "scene"} line per teleport; the vanilla driver's "progress" every 50 ms while it loads
 # (its loaded chunk count, and "around": the chunks within the render distance minus one it holds, of all).
 TRACE = os.environ.get("PERF_BENCH_TRACE")
 
 
 def view_chunks(distance):
-    """80% of the view circle (pi x RD^2): Horizon keeps 637 columns at RD 12 and 3725 at RD 32."""
+    """80% of the view circle (pi x RD^2): Sunrise keeps 637 columns at RD 12 and 3725 at RD 32."""
     return int(0.8 * math.pi * distance ** 2)
 
 
@@ -451,7 +464,7 @@ def wait_loaded(control, near, limit, min_chunks=0):
     already taken, and sections waiting for their neighbours' light.)"""
     deadline = time.time() + limit
     last, changed, previous, meshing = None, time.time(), None, time.time()
-    # Right after a teleport (and at spawn) Horizon reports nothing queued and steady counts for over a second
+    # Right after a teleport (and at spawn) Sunrise reports nothing queued and steady counts for over a second
     # before it starts loading: the counts must change once, or stay full for 5 s, and the resident chunks reach
     # min_chunks, before "steady" means loaded.
     first, moved, began = None, False, time.time()
@@ -524,8 +537,8 @@ class LocalServer:
         offline = uuid.UUID(bytes=hashlib.md5(f"OfflinePlayer:{BENCH_PLAYER}".encode()).digest(), version=3)
         (self.dir / "ops.json").write_text(json.dumps(
             [{"uuid": str(offline), "name": BENCH_PLAYER, "level": 4, "bypassesPlayerLimit": False}]))
-        if self.kind == "horizon":
-            binary = Path(args.server_build).resolve() / ("horizon-client.exe" if sys.platform == "win32" else "horizon-client")
+        if self.kind == "sunrise":
+            binary = Path(args.server_build).resolve() / ("sunrise-client.exe" if sys.platform == "win32" else "sunrise-client")
             self.command = [str(binary), "--resources", str(Path(args.resources).resolve()), "--dedicated", "--nogui"]
         else:
             java = Path(os.environ["JAVA_HOME"]) / "bin/java" if os.environ.get("JAVA_HOME") else "java"
@@ -538,7 +551,7 @@ class LocalServer:
     def __enter__(self):
         self.log_path = self.dir / "server.log"
         self.log = self.log_path.open("w")
-        env = lab.game_env() if self.kind == "horizon" else None
+        env = lab.game_env() if self.kind == "sunrise" else None
         self.proc = subprocess.Popen(self.command, cwd=self.dir, env=env, stdin=subprocess.PIPE, text=True,
                                      stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.time() + 600
@@ -550,9 +563,9 @@ class LocalServer:
         return self
 
     def crowd(self, args):
-        """--server-bots: horizon-bots walking around the spawn for the whole run (they need a few seconds to join
+        """--server-bots: sunrise-bots walking around the spawn for the whole run (they need a few seconds to join
         and settle), and the scene that flies over them: (name, from, to, pitch)."""
-        binary = Path(args.bots_build or args.build).resolve() / ("horizon-bots.exe" if sys.platform == "win32" else "horizon-bots")
+        binary = Path(args.bots_build or args.build).resolve() / ("sunrise-bots.exe" if sys.platform == "win32" else "sunrise-bots")
         self.bots = subprocess.Popen([str(binary), "--server", self.address, "--bots", str(args.server_bots),
                                       "--behaviour", "walk", "--view-distance", "10", "--join-every", "0.1",
                                       "--seconds", "100000", "--seed", str(SEED)],
@@ -563,12 +576,12 @@ class LocalServer:
                 sx, sy, sz = json.loads(line)["spawn"]
                 break
             if time.time() > deadline:
-                raise RuntimeError("horizon-bots: no spawn position")
+                raise RuntimeError("sunrise-bots: no spawn position")
         else:
-            raise RuntimeError("horizon-bots ended before a bot spawned")
+            raise RuntimeError("sunrise-bots ended before a bot spawned")
         threading.Thread(target=self.bots.stdout.read, daemon=True).start()
         time.sleep(args.server_bots * 0.1 + 10)
-        # Bots fly 24 blocks above the spawn, 8 to 48 blocks out (horizon-bots' walk).
+        # Bots fly 24 blocks above the spawn, 8 to 48 blocks out (sunrise-bots' walk).
         return ("crowd", (sx - 32.0, sy + 40.0, sz), (sx + 32.0, sy + 40.0, sz), 50.0)
 
     def __exit__(self, *_):
@@ -594,27 +607,108 @@ def scene_commands(args, control, start, pitch):
         control("tp {} {} {}".format(*start))
 
 
-def run_horizon(args, distance):
-    game_dir = WORK / "horizon"
+def game_folder_extras(args, game_dir):
+    """--graphics, --resource-pack and --shader-pack in Sunrise's game folder: the options.txt lines and environment added."""
+    if args.graphics:
+        (game_dir / "sunrise-graphics.txt").write_text("".join(f"{line}\n" for line in args.graphics))
+    lines, env = "", {}
+    packs = [Path(p).resolve() for p in args.resource_pack or ()]
+    for pack in packs:
+        copy = shutil.copytree if pack.is_dir() else shutil.copy2
+        (game_dir / "resourcepacks").mkdir(exist_ok=True)
+        copy(pack, game_dir / "resourcepacks" / pack.name)
+    if packs:
+        lines = "resourcePacks:" + json.dumps(["vanilla"] + [f"file/{p.name}" for p in packs], separators=(",", ":")) + "\n"
+        with (game_dir / "options.txt").open("a") as out:
+            out.write(lines)
+    if args.shader_pack:
+        pack = Path(args.shader_pack).resolve()
+        (game_dir / "shaderpacks").mkdir(exist_ok=True)
+        (shutil.copytree if pack.is_dir() else shutil.copy2)(pack, game_dir / "shaderpacks" / pack.name)
+        env["SUNRISE_SHADER_PACK"] = pack.name
+    return lines, env
+
+
+TICK_PERCENTILES = re.compile(r"P50: ([\d.]+) ?ms P95: ([\d.]+) ?ms P99: ([\d.]+) ?ms\. Sample: (\d+)")
+# `/tick query` keeps vanilla's last 100 tick times (MinecraftServer.tickTimesNanos), shown in 0.1 ms steps.
+TICK_WINDOW, TICK_STEP_MS = 100, 0.1
+
+
+def parse_tick_query(lines):
+    """`/tick query`'s percentiles line as {p50_ms, p95_ms, p99_ms, samples}; None without one."""
+    for line in lines:
+        if m := TICK_PERCENTILES.search(line):
+            return dict(zip(("p50_ms", "p95_ms", "p99_ms"), map(float, m.groups()[:3])), samples=int(m[4]))
+    return None
+
+
+def parse_game_time(reply):
+    """The game time in a `command time query gametime` reply: the command's own `result`, not its chat text."""
+    # The game answers "The game time is N tick(s)" in a line the control reply may not carry, and its result is N.
+    result = reply.get("result")
+    if not reply.get("success") or isinstance(result, bool) or not isinstance(result, int):
+        raise RuntimeError(f"`time query gametime` gave no game time: {reply}")
+    return result
+
+
+def game_time(control):
+    """The server's game time (`/time query gametime`): one per server tick, so two readings count the ticks between."""
+    return parse_game_time(control("command time query gametime"))
+
+
+def server_ticks(control, ticked):
+    """The server's tick times over the flight; raises unless `/tick query` answers with a window inside the flight's `ticked` server ticks."""
+    reply = control("command tick query")
+    query = parse_tick_query(reply.get("chat") or [])
+    if query is None:
+        raise RuntimeError(f"`tick query` gave no percentiles line: {reply}")
+    if query["samples"] < TICK_WINDOW or ticked < TICK_WINDOW:
+        raise RuntimeError(f"`tick query` shows {query['samples']} tick times but the flight ran {ticked} server ticks; "
+                           f"its window of {TICK_WINDOW} needs a longer --seconds")
+    return query
+
+
+def menu_hold(control, seconds):
+    """The menu-hold scene: Options open while Tab steps the keyboard focus; the frames' summary, as `fly` gives."""
+    control("options")
+    control("stats reset")
+    start = time.monotonic()
+    for step in range(int(seconds / MENU_STEP_S)):
+        time.sleep(max(0.0, start + step * MENU_STEP_S - time.monotonic()))
+        control("key tab tap")
+    time.sleep(max(0.0, start + seconds - time.monotonic()))
+    summary = control("stats raw")
+    for _ in range(5):
+        if control("status").get("screen") == "playing":
+            break
+        control("key escape tap")
+        time.sleep(0.2)
+    return summary
+
+
+def run_sunrise(args, distance):
+    game_dir = WORK / "sunrise"
     shutil.rmtree(game_dir, ignore_errors=True)
     options = write_options(game_dir, distance)
+    extra_options, extra_env = game_folder_extras(args, game_dir)
+    options += extra_options
     sock = control_path()
     sock.unlink(missing_ok=True)
-    client = Path(args.build).resolve() / ("horizon-client.exe" if sys.platform == "win32" else "horizon-client")
+    client = Path(args.build).resolve() / ("sunrise-client.exe" if sys.platform == "win32" else "sunrise-client")
     command = [str(client), "--resources", str(Path(args.resources).resolve()),
                "--control-socket", str(sock), "--no-pause", "--weather", "clear", "--time", "6000"]
     if (args.width, args.height) != SIZES[0]:
-        # 1280x720 is Horizon's own window; builds before --width open only that one.
+        # 1280x720 is Sunrise's own window; builds before --width open only that one.
         command += ["--width", str(args.width), "--height", str(args.height)]
     if args.offscreen:
         command.append("--offscreen")
     for carry in dev_mods(args):
         command += ["--dev-mod", str(carry)]
-    env = lab.game_env()
+    env = lab.game_env(**extra_env)
     if args.warm:
         # A first start to the title screen builds what later starts reuse (the content-mod
         # root, the block behaviour snapshot). It is not measured: players see it once.
-        with (WORK / f"horizon-rd{distance}-warm.log").open("w") as log:
+        with (WORK / f"sunrise-rd{distance}-warm.log").open("w") as log:
             proc = subprocess.Popen(command, cwd=game_dir, env=env, stdout=log, stderr=subprocess.STDOUT)
             try:
                 poll(Control(sock), lambda s: s.get("screen") == "title", 600)
@@ -625,7 +719,7 @@ def run_horizon(args, distance):
             finally:
                 stop(proc)
                 sock.unlink(missing_ok=True)
-    log = (WORK / f"horizon-rd{distance}.log").open("w")
+    log = (WORK / f"sunrise-rd{distance}.log").open("w")
     started = time.time()
     proc = subprocess.Popen(command, cwd=game_dir, env=env, stdout=log, stderr=subprocess.STDOUT)
     sampler = Sampler(proc.pid)
@@ -658,7 +752,7 @@ def run_horizon(args, distance):
             control(f"look {yaw(start, end):.3f} {pitch}")
             near = lambda p: sum((a - b) ** 2 for a, b in zip(p, start)) < 4.0
             scene = {"load_s": wait_loaded(control, near, args.timeout, view_chunks(distance)) - tp}
-            # Section meshes built while loading and while flying (Horizon only).
+            # Section meshes built while loading and while flying (Sunrise only).
             loaded_meshes = control("status")["meshed_sections"]
             scene["meshes_load"] = loaded_meshes - meshed
             if name in stress_scenes.NAMES:
@@ -667,8 +761,14 @@ def run_horizon(args, distance):
             time.sleep(settle_seconds(args, name))
             before = control("status")
             loaded_meshes = before["meshed_sections"]
+            # The integrated server's ticks while flying; a joined server's aren't ours to read.
+            server_scene = not args.server and name != MENU_HOLD[0]
+            time_before = game_time(control) if server_scene else None
             begin = time.time()
-            summary = control("fly {} {} {} {} {} {} {} {} raw".format(*start, *end, args.seconds, pitch))
+            if name == MENU_HOLD[0]:
+                summary = menu_hold(control, args.seconds)
+            else:
+                summary = control("fly {} {} {} {} {} {} {} {} raw".format(*start, *end, args.seconds, pitch))
             windows.append((begin, time.time()))
             scene_windows[name] = windows[-1]
             scene.update({k: summary.get(k) or [] for k in ("frame_ms", "cpu_ms", "gpu_ms")})
@@ -679,6 +779,8 @@ def run_horizon(args, distance):
             if ticks > 0 and tick_phase is not None:
                 scene["client_tick_ms"] = tick_phase * summary.get("frames", 0) / ticks
             scene["entities"] = {"mobs": status.get("mobs"), "block_entities": status.get("block_entities")}
+            if server_scene:
+                scene["server_tick"] = server_ticks(control, game_time(control) - time_before)
             if name in stress_scenes.NAMES:
                 for line in stress_scenes.cleanup(name):
                     control("command " + line)
@@ -698,30 +800,30 @@ def run_horizon(args, distance):
     result["memory"] = sampler.summary(windows)
     for name, mb in scene_rss(sampler, scene_windows).items():
         result["scenes"][name]["rss_mb"] = mb
-    args.release = release_version(WORK / f"horizon-rd{distance}.log")
+    args.release = release_version(WORK / f"sunrise-rd{distance}.log")
     return result
 
 
 def release_version(log):
-    """A release's or nightly's version, from the first line it logs ("Horizon v0.2.97"); None for a dev build
-    ("Horizon 0.1.0", or "Horizon v0.2.97 (client 0.1.0)" in a release's folder)."""
+    """A release's or nightly's version, from the first line it logs ("Sunrise v0.2.97"); None for a dev build
+    ("Sunrise 0.1.0", or "Sunrise v0.2.97 (client 0.1.0)" in a release's folder)."""
     first = log.read_text(errors="replace").partition("\n")[0].strip() if log.exists() else ""
-    m = re.fullmatch(r"Horizon ((?:v\d|nightly-)\S*)", first)
+    m = re.fullmatch(r"Sunrise ((?:v\d|nightly-)\S*)", first)
     return m and m.group(1)
 
 
 def dev_mods(args):
-    """The carried-over mods of a horizon-port-pack work folder (docs/modpacks.md), loaded as dev mods."""
+    """The carried-over mods of a sunrise-port-pack work folder (docs/modpacks.md), loaded as dev mods."""
     if not args.port_work:
         return []
-    return sorted(p for p in (Path(args.port_work) / "mods").glob("*/carry") if (p / "horizon-mod.toml").exists())
+    return sorted(p for p in (Path(args.port_work) / "mods").glob("*/carry") if (p / "sunrise-mod.toml").exists())
 
 
 # Vanilla -------------------------------------------------------------------
 
 def vanilla_manifest():
     if not (VANILLA / "manifest.json").exists():
-        sys.exit(f"{VANILLA} missing: prepare Horizon first (tools/prepare_native_client.py)")
+        sys.exit(f"{VANILLA} missing: prepare Sunrise first (tools/prepare_native_client.py)")
     return json.loads((VANILLA / "manifest.json").read_text())
 
 
@@ -755,7 +857,7 @@ def extract_natives(jars, target):
 
 def build_bench_mod(jars):
     """Compiles the dev-only driver mod against your own client.jar."""
-    source = ROOT / "mods/horizon/src/bench"
+    source = ROOT / "mods/sunrise/src/bench"
     build = WORK / "mod"
     classes = build / "classes"
     shutil.rmtree(classes, ignore_errors=True)
@@ -764,7 +866,7 @@ def build_bench_mod(jars):
     javac = Path(os.environ["JAVA_HOME"]) / "bin/javac" if os.environ.get("JAVA_HOME") else "javac"
     subprocess.run([str(javac), "--release", "25", "-proc:none", "-encoding", "UTF-8", "-d", str(classes),
                     "-classpath", os.pathsep.join(map(str, jars)), *sources], check=True)
-    output = build / "horizon-bench.jar"
+    output = build / "sunrise-bench.jar"
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(classes.rglob("*.class")):
             archive.write(path, path.relative_to(classes).as_posix())
@@ -806,7 +908,7 @@ def run_vanilla(args, distance):
     mods = game_dir / "mods"
     mods.mkdir()
     shutil.copy(mod, mods)
-    loaded_mods = ["horizon-bench"]
+    loaded_mods = ["sunrise-bench"]
     if args.game == "vanilla-mods":
         for jar in perf_mod_jars():
             shutil.copy(jar, mods)
@@ -828,8 +930,8 @@ def run_vanilla(args, distance):
                *runtime.conditional_client_jvm_options(manifest), *manifest_jvm_flags(manifest),
                "--enable-native-access=ALL-UNNAMED",
                f"-Djava.library.path={natives}", f"-Dorg.lwjgl.system.SharedLibraryExtractPath={natives}",
-               f"-Dhorizon.bench.script={script}", f"-Dhorizon.bench.out={events}",
-               *([f"-Dhorizon.bench.trace={TRACE}"] if TRACE else []),
+               f"-Dsunrise.bench.script={script}", f"-Dsunrise.bench.out={events}",
+               *([f"-Dsunrise.bench.trace={TRACE}"] if TRACE else []),
                "-Dfabric.log.disableAnsi=true",
                "-cp", os.pathsep.join(map(str, game_jars + fabric)),
                "net.fabricmc.loader.impl.launch.knot.KnotClient",
@@ -917,7 +1019,7 @@ def driven(args, distance, command, game_dir, env, log, events, options, loaded_
 def run_neoforge(args, distance):
     """A NeoForge 1.21.1 client (dev-only, tools/neoforge_oracle.py) with the driver mod and --mod-jars:
     the mods a ported pack replaces, on the loader the pack runs on."""
-    import neoforge_oracle
+    from tools import neoforge_oracle
     home = neoforge_oracle.client()[0]
     mod = neoforge_oracle.build_bench(home)
     game_dir = WORK / args.game
@@ -926,7 +1028,7 @@ def run_neoforge(args, distance):
     mods = game_dir / "mods"
     mods.mkdir()
     shutil.copy(mod, mods)
-    loaded_mods = ["horizon-bench"]
+    loaded_mods = ["sunrise-bench"]
     for folder in filter(None, (args.mod_jars, args.deps)):
         for jar in sorted(Path(folder).glob("*.jar")):
             shutil.copy(jar, mods)
@@ -945,7 +1047,7 @@ def run_neoforge(args, distance):
     java = Path(os.environ["JAVA_HOME"]) / "bin/java" if os.environ.get("JAVA_HOME") else "java"
     _, command = neoforge_oracle.client_command(
         java, args.heap, game_dir, natives, assets,
-        jvm=[*LAUNCHER_JVM, f"-Dhorizon.bench.script={script}", f"-Dhorizon.bench.out={events}"],
+        jvm=[*LAUNCHER_JVM, f"-Dsunrise.bench.script={script}", f"-Dsunrise.bench.out={events}"],
         game=["--width", str(args.width), "--height", str(args.height)])
     natives.mkdir(parents=True, exist_ok=True)
     extract_natives(neoforge_oracle.client()[3], natives)
@@ -983,7 +1085,7 @@ def print_scene(game, distance, name, scene):
 # Report --------------------------------------------------------------------
 
 def hardware():
-    """horizon_bench::Hardware::detect: the machine, without its name."""
+    """sunrise_bench::Hardware::detect: the machine, without its name."""
     info = {"os": {"darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform),
             "arch": {"arm64": "aarch64", "AMD64": "x86_64"}.get(platform.machine(), platform.machine()),
             "cpu_threads": os.cpu_count()}
@@ -992,7 +1094,7 @@ def hardware():
         info.update(os_version=q("sw_vers", "-productVersion"), cpu=q("sysctl", "-n", "machdep.cpu.brand_string"),
                     ram_mb=int(q("sysctl", "-n", "hw.memsize") or 0) >> 20)
     elif sys.platform == "win32":
-        info.update(os_version=windows_version(), cpu=windows_cpu(), ram_mb=windows_ram_bytes() >> 20)
+        info.update(os_version=windows_version(), cpu=windows_cpu(), ram_mb=cargo_jobs.physical_memory() >> 20)
     else:
         release = dict(l.split("=", 1) for l in Path("/etc/os-release").read_text().splitlines() if "=" in l)
         info["os_version"] = f"{release.get('PRETTY_NAME', '').strip(chr(34))} (kernel {platform.release()})"
@@ -1000,12 +1102,12 @@ def hardware():
             if line.startswith("model name"):
                 info["cpu"] = line.split(":", 1)[1].strip()
                 break
-        info["ram_mb"] = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >> 20
+        info["ram_mb"] = cargo_jobs.physical_memory() >> 20
     return info
 
 
 def windows_version():
-    """"Microsoft Windows [Version 10.0.26200.8037]", as horizon_bench reports it (`ver`)."""
+    """"Microsoft Windows [Version 10.0.26200.8037]", as sunrise_bench reports it (`ver`)."""
     # `cmd` answers in the console's OEM code page, not UTF-8: a reader thread that decodes the
     # other way fails and leaves `stdout` None, which is what `pr_ready` (it sets PYTHONUTF8=1
     # for the tests) used to get.
@@ -1024,19 +1126,6 @@ def windows_cpu():
         return platform.processor()
 
 
-def windows_ram_bytes():
-    import ctypes
-
-    class Status(ctypes.Structure):  # MEMORYSTATUSEX
-        _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32)] + [
-            (name, ctypes.c_uint64) for name in ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile",
-                                                 "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual",
-                                                 "ullAvailExtendedVirtual")]
-
-    status = Status(dwLength=ctypes.sizeof(Status))
-    return status.ullTotalPhys if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else 0
-
-
 def report(args, distance, runs, app):
     """One v1 report for a game at a render distance, over its repeats."""
     first = runs[0]
@@ -1052,6 +1141,11 @@ def report(args, distance, runs, app):
                   "offscreen": bool(args.offscreen), "repeats": len(runs), "warmup_s": args.settle}
     if getattr(args, "server", None):
         conditions["server"] = args.server
+    for key, value in (("graphics", getattr(args, "graphics", None)),
+                       ("resource_packs", [Path(p).name for p in getattr(args, "resource_pack", None) or ()]),
+                       ("shader_pack", getattr(args, "shader_pack", None) and Path(args.shader_pack).name)):
+        if value:
+            conditions[key] = value
     if first["load_before"] is not None:
         conditions["load_avg_1m"] = rnd(first["load_before"])
     if size:
@@ -1076,6 +1170,8 @@ def report(args, distance, runs, app):
         metric(f"memory.{name}.gpu_mb", [s.get("gpu_mb") for s in scenes])
         metric(f"memory.{name}.rss_mb", [s.get("rss_mb") for s in scenes])
         metric(f"tick.{name}.client_ms", [s.get("client_tick_ms") for s in scenes])
+        for key in ("p50_ms", "p99_ms"):
+            metric(f"tick.{name}.server_{key}", [(s.get("server_tick") or {}).get(key) for s in scenes])
         metric(f"cpu.{name}.p50_ms", [f.get("cpu_p50_ms") for f in flights if f])
     metric("memory.rss_peak_mb", [r["memory"].get("rss_peak_mb") for r in runs])
     metric("memory.rss_steady_mb", [r["memory"].get("rss_steady_mb") for r in runs])
@@ -1085,6 +1181,178 @@ def report(args, distance, runs, app):
             "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "app": app, "hardware": hw, "conditions": conditions, "metrics": metrics, "frames": entries,
             "label": args.label}
+
+
+# Comparing two builds (--compare) -------------------------------------------
+
+# Gated by --budget: frame time and the server thread's tick time. Reported: where a cost sits.
+GATED = ("p50_ms", "p99_ms", "server_tick_p50_ms", "server_tick_p99_ms")
+REPORTED = ("cpu_p50_ms", "gpu_p50_ms")
+# Options may pause the integrated server, so menu_hold gates frame time only.
+GATED_BY_SCENE = {MENU_HOLD[0]: ("p50_ms", "p99_ms")}
+# How far rounding can move a figure before pairing: half of /tick query's 0.1 ms display step.
+ROUNDING_MS = {"server_tick_p50_ms": TICK_STEP_MS / 2, "server_tick_p99_ms": TICK_STEP_MS / 2}
+# Game i runs build ARMS[i % 4]: B A A B counterbalances the order within each block of four games.
+ARMS = "BAAB"
+
+
+def median(values):
+    v = sorted(values)
+    n = len(v)
+    return 0.0 if n == 0 else v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def round4(v):
+    return math.copysign(math.floor(abs(v) * 10000 + 0.5), v) / 10000
+
+
+def wilcoxon_interval(n, walsh):
+    """sunrise_bench::compare::interval: the exact signed-rank 95% interval of sorted Walsh averages, and its confidence."""
+    m = len(walsh)
+    p = [1.0] + [0.0] * m
+    for r in range(1, n + 1):
+        for t in range(m, -1, -1):
+            p[t] = (p[t] + (p[t - r] if t >= r else 0.0)) / 2
+    k, tail, best = 0, 0.0, 0.0
+    while k < m:
+        tail += p[k]
+        if tail > 0.025:
+            break
+        k += 1
+        best = tail
+    return ([walsh[k - 1], walsh[m - k]], 1 - 2 * best) if k >= 1 else None
+
+
+def paired_raw(pairs):
+    """sunrise_bench::compare::paired over (a, b) per pair, unrounded: (a, b, diff, interval or None, verdict)."""
+    n = len(pairs)
+    a, b = median([x for x, _ in pairs]), median([y for _, y in pairs])
+    d = [y - x for x, y in pairs]
+    walsh = sorted((d[i] + d[j]) / 2 for i in range(n) for j in range(i, n))
+    diff = median(walsh)
+    iv = wilcoxon_interval(n, walsh)
+    if iv is None:
+        verdict = "too_few_pairs"
+    elif iv[0][0] <= 0 <= iv[0][1]:
+        verdict = "within_noise"
+    elif abs(diff) < max(0.05, 0.02 * a):
+        verdict = "negligible"
+    else:
+        verdict = "slower" if iv[0][0] > 0 else "faster"
+    return a, b, diff, iv, verdict
+
+
+def paired(pairs):
+    """paired_raw rounded as sunrise_bench reports it."""
+    a, b, diff, iv, verdict = paired_raw(pairs)
+    return {"pairs": len(pairs), "a": rnd(a) + 0.0, "b": rnd(b) + 0.0, "diff": rnd(diff) + 0.0,
+            "diff_pct": rnd(100 * diff / a) + 0.0 if a else None,
+            "ci95": [rnd(iv[0][0]) + 0.0, rnd(iv[0][1]) + 0.0] if iv else None,
+            "confidence": round4(iv[1]) if iv else None, "verdict": verdict}
+
+
+def percentile(values, p):
+    """frames()' nearest-rank percentile, unrounded; None for no values."""
+    v = sorted(t for t in values if math.isfinite(t))
+    return v[min(len(v), max(1, math.ceil(len(v) * p))) - 1] if v else None
+
+
+def game_figures(result):
+    """{scene: {figure: unrounded value}} of one game, from run_sunrise's result; a figure it lacks is left out."""
+    out = {}
+    for name, scene in result["scenes"].items():
+        figures = {"p50_ms": percentile(scene["frame_ms"], 0.5), "p99_ms": percentile(scene["frame_ms"], 0.99),
+                   "cpu_p50_ms": percentile(scene.get("cpu_ms") or (), 0.5),
+                   "gpu_p50_ms": percentile(scene.get("gpu_ms") or (), 0.5)}
+        tick = scene.get("server_tick") or {}
+        figures.update({f"server_tick_{k}": tick.get(k) for k in ("p50_ms", "p99_ms")})
+        out[name] = {k: v for k, v in figures.items() if v is not None}
+    return out
+
+
+def judge(games, budget_pct, scenes):
+    """Gate each scene's figures: the unrounded point estimate plus rounding within budget_pct of BEFORE; missing fails."""
+    pairs = len(games) // 2
+    rows = []
+    for scene in scenes:
+        gated = GATED_BY_SCENE.get(scene, GATED)
+        for figure in GATED + REPORTED:
+            values = [g.get(scene, {}).get(figure) for g in games[:2 * pairs]]
+            if not values or any(v is None for v in values):
+                if figure in gated:
+                    rows.append({"scene": scene, "figure": figure, "gated": True, "below_resolution": False,
+                                 "passed": False, "pairs": pairs,
+                                 "a": None, "b": None, "diff": None, "diff_pct": None, "ci95": None,
+                                 "confidence": None, "verdict": "missing"})
+                continue
+            by_arm = [(values[i], values[i + 1]) if ARMS[i % 4] == "A" else (values[i + 1], values[i])
+                      for i in range(0, 2 * pairs, 2)]
+            a, _, diff, iv, _ = paired_raw(by_arm)
+            budget = budget_pct / 100 * a
+            margin = ROUNDING_MS.get(figure, 0.0)
+            # Rounding alone can exceed a budget this small: shown, but no regression signal either way.
+            below_resolution = figure in gated and margin > budget
+            judged = figure in gated and not below_resolution
+            passed = bool(iv) and diff + margin <= budget
+            rows.append({"scene": scene, "figure": figure, "gated": judged, "below_resolution": below_resolution,
+                         "passed": passed if judged else None,
+                         "interval_within_budget": bool(iv) and iv[0][1] + margin <= budget, **paired(by_arm)})
+    return rows
+
+
+def print_judgement(rows, budget_pct):
+    print(f"| scene | figure | before | after | diff | ci95 | verdict | ci95 within {budget_pct:g}% | gate |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for r in rows:
+        if r["verdict"] == "missing":
+            print(f"| {r['scene']} | {r['figure']} | – | – | – | – | missing | – | FAIL |")
+            continue
+        pct = f" ({r['diff_pct']:+.1f}%)" if r["diff_pct"] is not None else ""
+        ci = "–" if r["ci95"] is None else f"{r['ci95'][0]:+.3f} to {r['ci95'][1]:+.3f}"
+        gate = ("below resolution: not gated" if r["below_resolution"] else "reported" if not r["gated"]
+                else "pass" if r["passed"] else "FAIL")
+        within = "yes" if r["interval_within_budget"] else "no"
+        print(f"| {r['scene']} | {r['figure']} | {r['a']:.3f} | {r['b']:.3f} | {r['diff']:+.3f}{pct} | {ci} | {r['verdict']} | {within} | {gate} |")
+
+
+def ungated_ticks(rows):
+    """`scene figure` of every server tick figure left ungated because the budget is finer than its resolution."""
+    return [f"{r['scene']} {r['figure']}" for r in rows if r["below_resolution"] and r["figure"].startswith("server_tick")]
+
+
+def compare(args):
+    """--compare BEFORE AFTER: games of the two builds alternating, judged per render distance and window size."""
+    before, after = (str(Path(b).resolve()) for b in args.compare)
+    scenes = [s[0] for s in scene_list(args)]
+    workload = {"scenes": scenes, "seconds": args.seconds, "settle_s": args.settle, "offscreen": bool(args.offscreen),
+                "graphics": args.graphics or [], "resource_packs": [Path(p).name for p in args.resource_pack or ()],
+                "shader_pack": args.shader_pack and Path(args.shader_pack).name}
+    label, failed = args.label, False
+    for args.width, args.height in parse_sizes(args.sizes):
+        args.label = size_label(label, args.width, args.height)
+        for d in [int(x) for x in args.distances.split(",")]:
+            games, played = [], []
+            for i in range(2 * args.repeats):
+                build = "before" if ARMS[i % 4] == "A" else "after"
+                args.build = before if build == "before" else after
+                print(f"rd {d} game {i + 1} of {2 * args.repeats}: {build}", flush=True)
+                started = time.time()
+                games.append(game_figures(run_sunrise(args, d)))
+                played.append({"build": build, "started": started, "ended": time.time(), "scenes": games[-1]})
+            rows = judge(games, args.budget, scenes)
+            print_judgement(rows, args.budget)
+            if unchecked := ungated_ticks(rows):
+                print(f"Not gated: server tick times under {TICK_STEP_MS / 2 * 100 / args.budget:.2f} ms ({', '.join(unchecked)}): "
+                      f"/tick query reads {TICK_STEP_MS} ms steps, so the tick half of the budget is unchecked there.")
+            failed |= any(r["gated"] and not r["passed"] for r in rows)
+            out = ROOT / "benchmarks/perf" / f"{args.label}-compare-rd{d}.json"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps({"before": before, "after": after, "budget_pct": args.budget,
+                                       "render_distance": d, "window": [args.width, args.height],
+                                       "workload": workload, "hardware": hardware(), "games": played,
+                                       "results": rows, "ungated_ticks": unchecked}, indent=1) + "\n")
+            print(out)
+    return 1 if failed else 0
 
 
 def table(labels):
@@ -1164,7 +1432,7 @@ def table(labels):
 def main():
     global SEED
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--game", choices=["horizon", "vanilla", "vanilla-mods", "neoforge"], default="horizon")
+    p.add_argument("--game", choices=["sunrise", "vanilla", "vanilla-mods", "neoforge"], default="sunrise")
     p.add_argument("--label", help="result name (default <game>-<host>)")
     p.add_argument("--distances", default="8,16,32")
     p.add_argument("--scenes", help="comma-separated subset of " + ",".join(s[0] for s in SCENES))
@@ -1175,27 +1443,48 @@ def main():
                    help="window sizes, each a set of reports (default 1280x720 and 1920x1080)")
     p.add_argument("--heap", default="2G", help="vanilla -Xmx (the official launcher's default is 2G)")
     p.add_argument("--offscreen", action="store_true",
-                   help="Horizon renders into a texture and does not wait for the window (locked macOS sessions)")
+                   help="Sunrise renders into a texture and does not wait for the window (locked macOS sessions)")
     p.add_argument("--resources", default=str(lab.RESOURCES))
     p.add_argument("--build", default=str(ROOT / "target/release"))
     p.add_argument("--repeats", type=int, default=3, help="games per render distance; the report gives means and 95%% CIs")
     p.add_argument("--seed", type=int, default=SEED,
                    help="the world seed (default %(default)s; the stress scenes are laid out for that one). The world a game saves is compared with tools/world_compare.py")
-    p.add_argument("--port-work", help="horizon: also load the mods carried over in this horizon-port-pack work folder")
+    p.add_argument("--port-work", help="sunrise: also load the mods carried over in this sunrise-port-pack work folder")
     p.add_argument("--warm", action="store_true",
-                   help="horizon: measure a later start, after one start to the title screen built the caches")
+                   help="sunrise: measure a later start, after one start to the title screen built the caches")
     p.add_argument("--mod-jars", help="neoforge: the mod jars to load (the user's own; never committed)")
     p.add_argument("--deps", help="neoforge: their required libraries")
-    p.add_argument("--server", choices=["horizon", "vanilla"],
-                   help="join a local dedicated server (Horizon's, or your own 26.3 server.jar) instead of creating "
+    p.add_argument("--server", choices=["sunrise", "vanilla"],
+                   help="join a local dedicated server (Sunrise's, or your own 26.3 server.jar) instead of creating "
                         "a world: startup.join_ms is connect to loaded")
-    p.add_argument("--server-build", help="--server horizon: the server's binary folder (default --build)")
+    p.add_argument("--server-build", help="--server sunrise: the server's binary folder (default --build)")
     p.add_argument("--server-bots", type=int, default=0,
-                   help="--server: this many horizon-bots walk around the spawn, and a 'crowd' scene flies over them")
-    p.add_argument("--bots-build", help="--server-bots: horizon-bots' folder (default --build)")
+                   help="--server: this many sunrise-bots walk around the spawn, and a 'crowd' scene flies over them")
+    p.add_argument("--bots-build", help="--server-bots: sunrise-bots' folder (default --build)")
     p.add_argument("--table", nargs="+", metavar="LABEL", help="compare saved runs with matching recorded conditions, and exit")
+    p.add_argument("--graphics", action="append", metavar="KEY:VALUE", help="sunrise: a line of sunrise-graphics.txt (repeatable)")
+    p.add_argument("--resource-pack", action="append", metavar="PATH", help="sunrise: a resource pack, folder or zip, turned on (repeatable)")
+    p.add_argument("--shader-pack", metavar="PATH", help="sunrise: a shader pack, folder or zip, picked through SUNRISE_SHADER_PACK")
+    p.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"),
+                   help="sunrise: two builds' folders, games alternating; --repeats is the pairs per render distance")
+    p.add_argument("--budget", type=float, default=3.0,
+                   help="--compare: how far, in %% of BEFORE, a gated figure's interval may reach (default 3)")
     args = p.parse_args()
     SEED = args.seed
+    if args.scenes is not None and (unknown := unknown_scenes(args.scenes)):
+        p.error(f"--scenes {args.scenes!r}: no scene named {', '.join(repr(t) for t in unknown)}")
+    sunrise_only = [o for o, v in (("--graphics", args.graphics), ("--resource-pack", args.resource_pack),
+                                   ("--shader-pack", args.shader_pack), ("--compare", args.compare)) if v]
+    if args.game != "sunrise" and (sunrise_only or MENU_HOLD[0] in (args.scenes or "").split(",")):
+        p.error(f"{', '.join(sunrise_only) or 'menu_hold'} needs --game sunrise")
+    if args.compare:
+        if args.server:
+            p.error("--compare runs single player: drop --server")
+        if args.repeats < 6 or args.repeats % 2:
+            p.error("--compare needs an even --repeats of 6 or more: 6 pairs for the interval, whole B A A B blocks")
+        args.label = args.label or f"compare-{platform.node().split('.')[0]}"
+        WORK.mkdir(parents=True, exist_ok=True)
+        sys.exit(compare(args))
     if args.table:
         try:
             table(args.table)
@@ -1204,7 +1493,7 @@ def main():
         return
     args.label = args.label or f"{args.game}-{platform.node().split('.')[0]}"
     WORK.mkdir(parents=True, exist_ok=True)
-    run = {"horizon": run_horizon, "neoforge": run_neoforge}.get(args.game, run_vanilla)
+    run = {"sunrise": run_sunrise, "neoforge": run_neoforge}.get(args.game, run_vanilla)
     label = args.label
     for args.width, args.height in parse_sizes(args.sizes):
         args.label = size_label(label, args.width, args.height)
@@ -1231,18 +1520,18 @@ def main():
 
 
 def app(args):
-    if args.game == "horizon":
+    if args.game == "sunrise":
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
                                 capture_output=True, text=True).stdout.strip() or None
-        manifest = (ROOT / "crates/horizon-client/Cargo.toml").read_text()
+        manifest = (ROOT / "crates/sunrise-client/Cargo.toml").read_text()
         version = next(l.split('"')[1] for l in manifest.splitlines() if l.startswith("version"))
         mods = [{"name": p.parent.name, "version": "carried"} for p in dev_mods(args)]
         if getattr(args, "release", None):
             # A release binary (--build of an installed version) is not this checkout: report its own version.
             version, commit = args.release, None
-        return {"name": "horizon-client", "version": version, "commit": commit, **({"mods": mods} if mods else {})}
+        return {"name": "sunrise-client", "version": version, "commit": commit, **({"mods": mods} if mods else {})}
     if args.game == "neoforge":
-        import neoforge_oracle
+        from tools import neoforge_oracle
         jars = [j.name for f in filter(None, (args.mod_jars, args.deps)) for j in sorted(Path(f).glob("*.jar"))]
         return {"name": "minecraft", "version": "1.21.1",
                 "mods": [{"name": "neoforge", "version": neoforge_oracle.NEOFORGE}] + [{"name": j} for j in jars]}

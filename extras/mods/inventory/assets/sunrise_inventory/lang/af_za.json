@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Muis Tweaks kontroles",
+  "sunrise_inventory.category.sorting": "Sorteer knoppies",
+  "sunrise_inventory.setting.mouse_tweaks": "Muis Tweaks kontroles",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Regs-sleep plaas een per gleuf, links-sleep versamel die gehou item, Shift + links-sleep skuif elke gleuf.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Rolwiel beweeg items",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Af stuur een item van die gleuf na die ander kant, op bring een terug.",
+  "sunrise_inventory.setting.sort": "Sorteer knoppies",
+  "sunrise_inventory.setting.sort.tooltip": "Sorteer die voorraad, kiste, vate, eindkiste en shulkerbokse in kreatiewe oortjievolgorde, en voeg stapels saam.",
+  "sunrise_inventory.setting.sort_key": "Sorteer sleutel",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sorteer die deel onder die wyser. Klik en druk dan 'n sleutel; Ontvlugting ontbind dit."
+}

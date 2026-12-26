@@ -9,13 +9,11 @@ from argparse import Namespace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'tools'))
-import lab
-import perf_bench as bench
-import stress_scenes as stress
+sys.path.insert(0, str(ROOT))
+from tools import perf_bench as bench, stress_scenes as stress
 
 # Keep this run isolated from the normal benchmark workspace.
-bench.WORK = Path('/tmp/horizon-entity-occlusion-release-quick')
+bench.WORK = Path('/tmp/sunrise-entity-occlusion-release-quick')
 shutil.rmtree(bench.WORK, ignore_errors=True)
 bench.WORK.mkdir(parents=True)
 
@@ -87,23 +85,14 @@ original_write_options = bench.write_options
 
 def write_options(game_dir, distance, version=None):
     text = original_write_options(game_dir, distance, version)
-    (game_dir / 'horizon-graphics.txt').write_text(
+    (game_dir / 'sunrise-graphics.txt').write_text(
         f'entityCulling:{CURRENT_MODE}\n'
         'entityCullingPrecheck:64\n'
         'graphicsApi:opengl\n'
-        'overlay:fps\n'
     )
     return text
 
 bench.write_options = write_options
-
-original_game_env = lab.game_env
-
-def game_env(base=None, **extra):
-    extra['HORIZON_OCCLUSION_CULL_COUNTS'] = '1'
-    return original_game_env(base, **extra)
-
-bench.lab.game_env = game_env
 
 original_control_call = bench.Control.__call__
 CURRENT_MODE = 'off'
@@ -117,7 +106,7 @@ def capture(self, line, timeout=600):
         shot_dir.mkdir(parents=True, exist_ok=True)
         scene = SCENE_NAMES[SHOT_INDEX] if SHOT_INDEX < len(SCENE_NAMES) else f'scene-{SHOT_INDEX}'
         shot_path = shot_dir / f'{CURRENT_MODE}-{scene}.png'
-        # The current camera pose is already settled and the graphics file enables the FPS overlay.
+        # The current camera pose is already settled.
         original_control_call(self, f'screenshot {shot_path}')
         print(f'SCREENSHOT {shot_path}', flush=True)
         SHOT_INDEX += 1
@@ -139,8 +128,8 @@ def percentile(values, fraction):
 def args_for():
     return Namespace(
         build=str(ROOT / 'target/release'),
-        game='horizon',
-        resources=str(ROOT / '.local/horizon-client/26.3'),
+        game='sunrise',
+        resources=str(ROOT / '.local/sunrise-client/26.3'),
         width=1280,
         height=720,
         offscreen=True,
@@ -165,7 +154,7 @@ if __name__ == '__main__':
         before = len(RAW)
         SHOT_INDEX = 0
         print(f'=== {mode} (release/OpenGL, 2 s per scene) ===', flush=True)
-        result = bench.run_horizon(args, 8)
+        result = bench.run_sunrise(args, 8)
         mode_raw = [summary for run_mode, summary in RAW[before:] if run_mode == mode]
         mode_out = {}
         for name in SCENE_NAMES:

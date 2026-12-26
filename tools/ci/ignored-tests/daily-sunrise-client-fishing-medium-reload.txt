@@ -1,0 +1,2 @@
+# A fishing medium's loot table is checked when the catch rolls it (#6367).
+sunrise-client cut_layout::game::server_side::fishing::fishing_medium_tests::a_reload_removes_or_adds_the_mediums_table_under_a_floating_bobber lib daily child-process

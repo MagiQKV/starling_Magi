@@ -17,9 +17,10 @@ import subprocess
 import sys
 import time
 
-import anvil_dump as nbt
-import test_locator_bar_parity as net
-from test_disconnect_crafting_parity import generate, offline, uuid_words, wait_new
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import anvil_dump as nbt, test_locator_bar_parity as net
+from tools.test_disconnect_crafting_parity import generate, offline, uuid_words, wait_new
 
 A, B = 'H264Alice', 'H264Bob'
 ROOT, STONE = 'minecraft:story/root', 'minecraft:story/mine_stone'
@@ -130,7 +131,7 @@ def run(label, command, client_command, build, world, ops, packet=True, java_sid
     port=net.server_dir(directory,world)
     if model and clock_file:
         path=directory/'ops.json';entries=json.loads(path.read_text());path.write_text(json.dumps([entry for entry in entries if entry['name']==A],indent=2))
-    audit='HORIZON_DEV_ADVANCEMENT_SELECTOR_AUDIT'
+    audit='SUNRISE_DEV_ADVANCEMENT_SELECTOR_AUDIT'
     previous=os.environ.get(audit)
     if model and not java_side:os.environ[audit]='1'
     try:server=net.Server(command,directory,label)

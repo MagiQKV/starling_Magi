@@ -1,0 +1,3 @@
+# A wire's UP or SIDE beside a block with a dynamic support shape builds a level over the prepared block registry (`world!()`).
+sunrise-world level::tests::redstone::a_wire_beside_an_open_shulker_box_facing_down_connects_to_its_side lib daily resources
+sunrise-world level::tests::redstone::a_wire_climbs_onto_a_block_a_piston_has_finished_moving lib daily resources

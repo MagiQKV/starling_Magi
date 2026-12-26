@@ -10,8 +10,10 @@ from pathlib import Path
 import shutil
 import sys
 
-import test_command_exec_parity as runner
-from loot_mine_pot_components_corpus import cases
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_command_exec_parity as runner
+from tools.loot_mine_pot_components_corpus import cases
 
 def callback(row):
     values = row.get("results")
@@ -68,10 +70,10 @@ def native_from_reference(reference, folder, program):
         shutil.copyfile(reference / name, folder / name)
     scratch = folder / "rust"
     scratch.mkdir(exist_ok=False)
-    env = runner.lab.game_env(HORIZON_PLAYER_NAME="Player",
-                             HORIZON_COMMAND_SCRIPT=folder / "script.jsonl",
-                             HORIZON_COMMAND_OUTPUT=folder / "rust.jsonl",
-                             HORIZON_API_DISCOVERY="http://127.0.0.1:9/")
+    env = runner.lab.game_env(SUNRISE_PLAYER_NAME="Player",
+                             SUNRISE_COMMAND_SCRIPT=folder / "script.jsonl",
+                             SUNRISE_COMMAND_OUTPUT=folder / "rust.jsonl",
+                             SUNRISE_API_DISCOVERY="http://127.0.0.1:9/")
     with (folder / "rust.log").open("w") as log:
         result = runner.run_game([str(binary), "--resources", str(runner.lab.RESOURCES),
                                   "--world", "harness", "--seed", str(runner.SEED), "--radius", "4"],

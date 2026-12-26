@@ -1,88 +1,143 @@
 {
-  "__private/points.rs::OPEN": {
-    "type": "Mutex<Open>",
-    "category": "dispatch table",
-    "reason": "Temporary points exception pending #2697: open injection-listener routing and seal state remain in the unchanged points module."
+  "__private.rs::REQUIRED_BUILTINS": {
+    "type": "std::sync::OnceLock<std::collections::BTreeSet<String>>",
+    "category": "set-once socket",
+    "reason": "Process state, not world or mod state: the IDs of linked built-in mods that startup auto-selected because an enabled mod requires them, set once at startup from the linked built-ins and read by live switch reconciliation to keep them active."
+  },
+  "__private/platform.rs::PLATFORM": {
+    "type": "OnceLock<Platform>",
+    "category": "set-once socket",
+    "reason": "The engine keeps one provider of platform callbacks for registration and profiling; the provider is installed before engine startup."
+  },
+  "block/fluid_capability.rs::BUCKET_IDS": {
+    "type": "std::sync::LazyLock<[crate::Identifier;3]>",
+    "category": "immutable lookup cache",
+    "reason": "Three vanilla bucket identifiers resolved once; no live registration or world state."
+  },
+  "block/item_place.rs::fresh::NEXT": {
+    "type": "AtomicU64",
+    "category": "monotonic counter",
+    "reason": "Names lent scratch slots without reusing an identity after a transaction or host drops; it stores no stacks or world state."
   },
   "block/part_state.rs::EDITING": {
-    "type": "RefCell<Vec<(BlockEntityRef,&'staticstr,&'staticstr)>>",
+    "type": "RefCell<Vec<(AttachmentHolder,&'staticstr,&'staticstr)>>",
     "category": "reentrancy guard",
-    "reason": "Per-thread stack of the block entity Part-state edits open on this thread, so an edit of the same block entity and key from inside its own edit is refused."
+    "reason": "Per-thread stack of the Part-state edits open on this thread, by holder, so an edit of the same holder and key from inside its own edit is refused."
   },
-  "client/arm_pose.rs::TEST_POSES": {
-    "type": "std::cell::Cell<Option<&'static[PoseInfo]>>",
-    "category": "Parts lookup table",
-    "reason": "Thread-local test lookup of installed Parts metadata by engine-issued slot."
+  "callback_owner.rs::CAUGHT": {
+    "type": "RefCell<Option<String>>",
+    "category": "crash owner",
+    "reason": "Per-thread slot holding the attributed diagnostic recorded by the game panic hook during a contained unwind so hostile payload destructors cannot overwrite it."
   },
-  "client/client_reload.rs::first::ID": {
-    "type": "LazyLock<Identifier>",
-    "category": "immutable cache",
-    "reason": "Immutable vanilla reload-boundary identifier, allocated once and shared by anchor declarations."
+  "callback_owner.rs::CONTAINED": {
+    "type": "Cell<u32>",
+    "category": "reentrancy guard",
+    "reason": "Per-thread nesting depth for contain_unwind and CallbackOwner containment so the game panic hook suppresses crash reports and captures diagnostics for contained mod panics."
   },
-  "client/client_reload.rs::last::ID": {
-    "type": "LazyLock<Identifier>",
-    "category": "immutable cache",
-    "reason": "Immutable vanilla reload-boundary identifier, allocated once and shared by anchor declarations."
+  "callback_owner.rs::DELEGATED_ENGINE_PANIC": {
+    "type": "RefCell<Option<Box<dynAny+Send>>>",
+    "category": "reentrancy guard",
+    "reason": "Per-thread handoff for a fatal engine panic raised inside a delegated vanilla HUD body so wrapper containment cannot swallow it before the outermost wrapper exits."
+  },
+  "callback_owner.rs::RETAINED_CALLBACK": {
+    "type": "Cell<bool>",
+    "category": "reentrancy guard",
+    "reason": "Per-thread flag marking that a retained mod callback is currently running under CallbackOwner containment so the panic hook knows the unwind will be caught and reported."
   },
   "client/client_reload.rs::model_manager::ID": {
     "type": "LazyLock<Identifier>",
     "category": "immutable cache",
     "reason": "Immutable vanilla reload-boundary identifier, allocated once and shared by anchor declarations."
   },
-  "client/particle_keys.rs::resolved::EMPTY": {
-    "type": "OnceLock<Particles>",
-    "category": "immutable cache",
-    "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
+  "content/arm_pose.rs::TEST_POSES": {
+    "type": "std::cell::Cell<Option<&'static[PoseInfo]>>",
+    "category": "Parts lookup table",
+    "reason": "Thread-local test lookup of installed Parts metadata by engine-issued slot."
   },
   "content/crash.rs::CURRENT_CRASH_OWNER": {
     "type": "Cell<CrashOwner>",
     "category": "crash owner",
-    "reason": "The one addition to #2587: call and frame ownership stay local to avoid indirect callbacks on every subscribed dispatch."
+    "reason": "Call and frame ownership stay local to avoid indirect callbacks on every subscribed dispatch; the same cell identifies contained attachment callback panics."
   },
   "content/registry_keys.rs::ENCHANTMENTS": {
-    "type": "std::sync::LazyLock<std::sync::RwLock<Option<horizon_mod_runtime::registry_keys::Names>>,>",
-    "category": "Parts lookup table",
-    "reason": "Resolved engine registry identity lookup, replaced on registry reload; it stores installed slot mappings, not authoring requests."
-  },
-  "content/registry_keys.rs::MENUS": {
-    "type": "std::sync::LazyLock<std::sync::RwLock<Option<horizon_mod_runtime::registry_keys::Names>>,>",
+    "type": "std::sync::LazyLock<std::sync::RwLock<Option<sunrise_mod_runtime::registry_keys::Names>>,>",
     "category": "Parts lookup table",
     "reason": "Resolved engine registry identity lookup, replaced on registry reload; it stores installed slot mappings, not authoring requests."
   },
   "content/registry_keys.rs::resolved_block_keys::EMPTY": {
-    "type": "std::sync::OnceLock<horizon_mod_runtime::block_definitions::Blocks>",
+    "type": "std::sync::OnceLock<Arc<sunrise_mod_runtime::block_definitions::Blocks>>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
   "content/registry_keys.rs::resolved_entity_types::EMPTY": {
-    "type": "std::sync::OnceLock<horizon_mod_runtime::registry_keys::Names>",
+    "type": "std::sync::OnceLock<sunrise_mod_runtime::registry_keys::EntityTypes>",
+    "category": "immutable cache",
+    "reason": "Empty or set-once resolved registry lookup with living type metadata when no installed Parts inventory supplies one."
+  },
+  "content/registry_keys.rs::resolved_items::EMPTY": {
+    "type": "std::sync::OnceLock<sunrise_mod_runtime::registry_keys::Names>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
-  "content/registry_keys.rs::resolved_items::EMPTY": {
-    "type": "std::sync::OnceLock<horizon_mod_runtime::registry_keys::Names>",
-    "category": "immutable cache",
-    "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
+  "content/registry_keys.rs::resolved_menus::EMPTY": {
+    "type": "std::sync::RwLock<Option<sunrise_mod_runtime::registry_keys::Names>>",
+    "category": "Parts lookup table",
+    "reason": "Fallback menu identity lookup before Parts are installed. Installed loads own their menu tables, including fixture registration epochs."
+  },
+  "content/registry_keys.rs::share_blocks::SHARED": {
+    "type": "std::sync::Mutex<Vec<Arc<sunrise_mod_runtime::block_definitions::Blocks>>>",
+    "category": "test-support",
+    "reason": "Test installations retain one resolved block table per distinct payload, shared by full equality, so repeated fixtures do not each keep a copy; production builds keep their one install's own table."
+  },
+  "content/registry_keys.rs::share_names::SHARED": {
+    "type": "std::sync::Mutex<Vec<Names>>",
+    "category": "test-support",
+    "reason": "Test installations retain one registry key table per distinct payload, shared by full equality, so repeated fixtures do not each keep a copy; compiled only for tests and the testing feature, so production builds hold no pool."
   },
   "dispatch_scope.rs::BACKEND": {
     "type": "OnceLock<Option<Backend>>",
     "category": "set-once socket",
     "reason": "Set-once platform callback registration; mutable platform storage lives above the engine."
   },
+  "item/item_stack.rs::INSTANCE_IDENTITY_COMPONENTS": {
+    "type": "std::sync::OnceLock<Vec<String>>",
+    "category": "set-once socket",
+    "reason": "Frozen sorted list of custom component IDs registered with per_stack_instance_identity, installed once during register_components so mod_api::ItemStack::split strips them on a partial split."
+  },
+  "parts/attachment_types.rs::attachment_sync_projection::COMPONENTS": {
+    "type": "std::cell::RefCell<[String;2]>",
+    "category": "scratch buffer",
+    "reason": "Per-thread conversion buffers for one attachment's namespace and name while a pairing packet is projected; emptied and refilled on each call, holding no state between calls."
+  },
   "parts/block_entities.rs::resolved_block_entity_types::EMPTY": {
-    "type": "OnceLock<horizon_mod_runtime::registry_keys::Names>",
+    "type": "OnceLock<sunrise_mod_runtime::registry_keys::Names>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
+  "parts/blocks.rs::LISTEN_SCOPE": {
+    "type": "RefCell<Option<ListenScope>>",
+    "category": "Parts lookup table",
+    "reason": "Per-thread listen snapshot a tick phase's worker answers routing questions from, in force only for the phase's work."
+  },
+  "parts/datapack_registries.rs::PROCESS_DECLARATIONS": {
+    "type": "OnceLock<Vec<DatapackRegistryDeclaration>>",
+    "category": "test-support",
+    "reason": "Compiled only under cfg(any(test, feature = \"testing\")), never in a production build. Set once with installed datapack-registry declarations so connection tests on other threads can look them up; holds no live authoring requests."
+  },
   "parts/effects.rs::resolved_effects::EMPTY": {
-    "type": "OnceLock<horizon_mod_runtime::registry_keys::Effects>",
+    "type": "OnceLock<sunrise_mod_runtime::registry_keys::Effects>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
   "parts/fluids.rs::resolved_fluids::EMPTY": {
-    "type": "OnceLock<horizon_mod_runtime::registry_keys::Names>",
+    "type": "OnceLock<sunrise_mod_runtime::registry_keys::Names>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
+  },
+  "parts/registration_access.rs::install_input::EPOCHS": {
+    "type": "std::sync::atomic::AtomicU64",
+    "category": "monotonic counter",
+    "reason": "Names each Parts installation with a number no later installation reuses, so a registry identity never depends on an installation's address."
   },
   "parts/shared.rs::GAME_PARTS": {
     "type": "RefCell<GamePartsLookup>",
@@ -94,6 +149,11 @@
     "category": "Parts lookup table",
     "reason": "Frozen installed Parts inventory used by engine dispatch and registry lookups."
   },
+  "parts/shared.rs::IN_FEATURE": {
+    "type": "Cell<bool>",
+    "category": "Parts lookup table",
+    "reason": "Per-thread flag keeping a running feature's worldgen Part table stable."
+  },
   "parts/shared.rs::NO_PARTS": {
     "type": "LazyLock<Parts>",
     "category": "Parts lookup table",
@@ -104,30 +164,40 @@
     "category": "Parts lookup table",
     "reason": "Per-thread installed lookup inventory for isolated engine tests."
   },
-  "parts/shared.rs::WORLDGEN_PARTS": {
-    "type": "RwLock<(u64,Option<Arc<Parts>>)>",
-    "category": "Parts lookup table",
-    "reason": "Part table the server published for world generation, with its generation, replaced at world open and /reload."
-  },
   "parts/shared.rs::WORLDGEN_GENERATION": {
     "type": "AtomicU64",
     "category": "Parts lookup table",
     "reason": "Generation of the published worldgen Part table, read without its lock."
+  },
+  "parts/shared.rs::WORLDGEN_PARTS": {
+    "type": "RwLock<(u64,Option<Arc<Parts>>)>",
+    "category": "Parts lookup table",
+    "reason": "Part table the server published for world generation, with its generation, replaced at world open and /reload."
   },
   "parts/shared.rs::WORLDGEN_TABLE": {
     "type": "RefCell<Option<(u64,Option<Arc<Parts>>)>>",
     "category": "Parts lookup table",
     "reason": "Per-thread handle on the published worldgen Part table and its generation."
   },
-  "parts/shared.rs::IN_FEATURE": {
-    "type": "Cell<bool>",
-    "category": "Parts lookup table",
-    "reason": "Per-thread flag keeping a running feature's worldgen Part table stable."
-  },
   "parts/shared.rs::requested_keys::EMPTY": {
-    "type": "LazyLock<horizon_mod_runtime::registry_keys::Requests>",
+    "type": "LazyLock<sunrise_mod_runtime::registry_keys::Requests>",
     "category": "immutable cache",
     "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
+  },
+  "runtime.rs::ACTIVE_LISTENERS": {
+    "type": "std::cell::RefCell<Vec<(usize,&'staticstr)>>",
+    "category": "reentrancy guard",
+    "reason": "Per-thread stack of active non-reentrant hook callbacks so reentering the same listener for the same hook is refused."
+  },
+  "runtime.rs::HOOK_DISPATCH_DEPTH": {
+    "type": "std::cell::Cell<u32>",
+    "category": "dispatch table",
+    "reason": "Thread-local depth of active hook panic-containment guards. The crash hook defers only while this call is inside a guarded native dispatch."
+  },
+  "runtime.rs::ISOLATED_FAILURES": {
+    "type": "std::cell::Cell<u64>",
+    "category": "dispatch table",
+    "reason": "Per-thread count of trapped listener failures; owning decide/fire/apply actions compare it to decide whether to abort tentative Host writes."
   },
   "runtime.rs::MODS": {
     "type": "OnceLock<Installed>",
@@ -144,59 +214,69 @@
     "category": "dispatch table",
     "reason": "Thread-local dispatch inventory for isolated engine tests."
   },
-  "wire/mod.rs::RESOURCE_REACHED": {
-    "type": "std::cell::Cell<bool>",
-    "category": "reentrancy guard",
-    "reason": "Per-thread flag set while a Wire layout walk reaches a resource handle's codec, read by the Part state declaration's capability check."
+  "testing/engine_platform.rs::PLATFORM": {
+    "type": "OnceLock<EngineTestPlatform>",
+    "category": "test-support",
+    "reason": "Compiled only under the testing feature, never in a production build. Set once by the platform crate's test support with the callbacks engine test fixtures need (game key registration, the parts fixture, running with installed mods), so engine crates reach them without depending on the platform; holds no live authoring requests."
   },
-  "wire/wire_resources.rs::ACCESS": {
-    "type": "OnceLock<ResourceAccess>",
-    "category": "set-once socket",
-    "reason": "Set-once platform callback registration; mutable platform storage lives above the engine."
+  "world/inside_write.rs::SPARE_SWEEP": {
+    "type": "std::cell::RefCell<Option<Box<SweepScratch>>>",
+    "category": "scratch buffer",
+    "reason": "Per-thread reusable inside-block collector storage, lent exclusively to one sweep and returned empty; a nested sweep takes its own, and no callback runs under the borrow."
   },
-  "wire/wire_resources.rs::shared::MARKER": {
-    "type": "std::sync::OnceLock<std::sync::Arc<Unsupported>>",
+  "world/particle_keys.rs::resolved::EMPTY": {
+    "type": "OnceLock<Particles>",
     "category": "immutable cache",
-    "reason": "Shared immutable unsupported-resource marker with no writable payload."
+    "reason": "Empty or set-once resolved registry lookup returned when no installed Parts inventory supplies one."
   },
-  "world/server_reload.rs::first::ID": {
+  "world/scheduler.rs::allocate::NEXT_ID": {
+    "type": "AtomicU64",
+    "category": "monotonic counter",
+    "reason": "Monotonic generator for TaskId cancellation handles so scheduled task IDs are unique across worlds and never reused."
+  },
+  "world/server_reload.rs::functions_ref::ID": {
     "type": "LazyLock<Identifier>",
     "category": "immutable cache",
     "reason": "Immutable vanilla reload-boundary identifier, allocated once and shared by anchor declarations."
   },
-  "world/server_reload.rs::functions::ID": {
-    "type": "LazyLock<Identifier>",
-    "category": "immutable cache",
-    "reason": "Immutable vanilla reload-boundary identifier, allocated once and shared by anchor declarations."
+  "world/startup_progress.rs::SCREEN": {
+    "type": "OnceLock<Arc<dynStartupScreen>>",
+    "category": "dispatch table",
+    "reason": "One engine-installed startup-screen service; registration contexts carry this same resource to mods, and retained progress handles use it after registration."
   },
-  "world/server_reload.rs::last::ID": {
-    "type": "LazyLock<Identifier>",
-    "category": "immutable cache",
-    "reason": "Immutable vanilla reload-boundary identifier, allocated once and shared by anchor declarations."
+  "world/startup_progress.rs::TEST_SCREEN": {
+    "type": "std::cell::RefCell<Option<Arc<dynStartupScreen>>>",
+    "category": "dispatch table",
+    "reason": "Thread-local startup screen override lent to registration fixtures and restored on scope exit."
+  },
+  "world/ticket_controller.rs::NEXT_TOKEN": {
+    "type": "AtomicU64",
+    "category": "monotonic counter",
+    "reason": "Monotonic sequence counter mixed into opaque TicketController registration tokens so no handle identity is reused."
   },
   "world/ticket_controller.rs::TEST_CONTROLLERS": {
     "type": "std::cell::Cell<Option<&'static[ControllerInfo]>>",
     "category": "Parts lookup table",
     "reason": "Thread-local test lookup of installed Parts metadata by engine-issued slot."
   },
-  "block/fluid_capability.rs::BUCKET_IDS": {
-    "type": "std::sync::LazyLock<[crate::Identifier;3]>",
+  "world/ticket_controller.rs::issue_token::SALT": {
+    "type": "OnceLock<u64>",
+    "category": "immutable cache",
+    "reason": "Per-process random salt mixed into opaque TicketController registration tokens; initialized once and immutable."
+  },
+  "world/ticket_controller.rs::take_for_startup::CLAIMED": {
+    "type": "OnceLock<()>",
+    "category": "set-once socket",
+    "reason": "One-shot latch ensuring installed TicketActivation startup authority can only be claimed once before native mods load."
+  },
+  "client/widgets_label.rs::LAYOUT_CACHE": {
+    "type": "RefCell<Vec<LayoutEntry>>",
+    "category": "bounded layout cache",
+    "reason": "Per-thread cache of the last split label layouts keyed by message, width and row budget, so a steady frame reuses the styled lines and their measured widths instead of re-splitting; it holds no live registration or world state."
+  },
+  "client/widgets_label.rs::default_font::FONT": {
+    "type": "OnceLock<Option<Identifier>>",
     "category": "immutable lookup cache",
-    "reason": "Three vanilla bucket identifiers resolved once; no live registration or world state."
-  },
-  "parts/datapack_registries.rs::PROCESS_DECLARATIONS": {
-    "type": "OnceLock<Vec<DatapackRegistryDeclaration>>",
-    "category": "test-support",
-    "reason": "Compiled only under cfg(any(test, feature = \"testing\")), never in a production build. Set once with installed datapack-registry declarations so connection tests on other threads can look them up; holds no live authoring requests."
-  },
-  "@generated/wire_generated.rs::WIRE_LAYOUT": {
-    "type": "::std::sync::LazyLock<u64>",
-    "category": "immutable ABI layout fingerprint",
-    "reason": "Hash of the build-fixed Wire layouts; the generator validates its sole declaration and type before writing output."
-  },
-  "world/startup_progress.rs::SCREEN": {
-    "type": "OnceLock<Arc<dynStartupScreen>>",
-    "category": "dispatch table",
-    "reason": "One engine-installed startup-screen service; registration contexts carry this same resource to native and wasm mods, and retained progress handles use it after registration."
+    "reason": "The default GUI font identifier parsed once on first use; it never changes after initialization."
   }
 }

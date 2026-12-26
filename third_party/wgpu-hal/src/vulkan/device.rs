@@ -15,7 +15,19 @@ use parking_lot::{Mutex, RwLock};
 use super::{RawTlasInstance, conv, descriptor::DescriptorCounts};
 use crate::TlasInstance;
 
+/// Held while a driver with `Workarounds::SERIAL_PIPELINE_COMPILES` compiles a pipeline: one lock
+/// for every device, since the compiler that crashes is the process's.
+static COMPILING: Mutex<()> = Mutex::new(());
+
 impl super::DeviceShared {
+    /// Sunrise: taken around a pipeline's creation, so that a driver whose compiler crashes when
+    /// several threads use it compiles one at a time. Nothing on the others.
+    fn compiling(&self) -> Option<parking_lot::MutexGuard<'static, ()>> {
+        self.workarounds
+            .contains(super::Workarounds::SERIAL_PIPELINE_COMPILES)
+            .then(|| COMPILING.lock())
+    }
+
     /// Set the name of `object` to `name`.
     ///
     /// If `name` contains an interior null byte, then the name set will be truncated to that byte.
@@ -2197,6 +2209,7 @@ impl crate::Device for super::Device {
 
         let mut raw_vec = {
             profiling::scope!("vkCreateGraphicsPipelines");
+            let _compiling = self.shared.compiling();
             unsafe {
                 self.shared
                     .raw
@@ -2280,6 +2293,7 @@ impl crate::Device for super::Device {
 
         let mut raw_vec = {
             profiling::scope!("vkCreateComputePipelines");
+            let _compiling = self.shared.compiling();
             unsafe {
                 self.shared
                     .raw

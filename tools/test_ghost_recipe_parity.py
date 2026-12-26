@@ -11,7 +11,7 @@ it fills: the menu slot, whether it is the result and the stacks the slot
 cycles through (PlaceRecipeHelper's centred placement of shaped recipes, the
 first slots for shapeless ones, every fuel for an empty fuel slot);
 examples/probe/ghost_recipe_fixture prints the same from
-horizon_client::recipe_book::Book::ghost, which the game fills its ghost
+sunrise_client::recipe_book::Book::ghost, which the game fills its ghost
 slots from. The lines must agree.
 """
 import argparse
@@ -20,12 +20,11 @@ import os
 import random
 import subprocess
 import sys
-try:
-    from . import interaction_lab as lib, test_model_baking_parity as baking, test_rust_parity as base
-except ImportError:
-    import interaction_lab as lib
-    import test_model_baking_parity as baking
-    import test_rust_parity as base
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import interaction_lab as lib, test_model_baking_parity as baking, test_rust_parity as base
 
 CRAFTING = ('minecraft:crafting_shaped', 'minecraft:crafting_shapeless', 'minecraft:crafting_transmute',
             'minecraft:crafting_dye', 'minecraft:crafting_imbue')
@@ -61,12 +60,12 @@ def main():
                 cases.append({'menu': COOKING[kind], 'recipe': recipe, 'fuel': fuel})
     rng.shuffle(cases)
     (work / 'cases.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in cases))
-    run = subprocess.run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + deps, 'dev.horizonlab.parity.VanillaGhostRecipeOracle',
+    run = subprocess.run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + deps, 'dev.sunriselab.parity.VanillaGhostRecipeOracle',
                           str(work / 'cases.jsonl'), str(work / 'native.txt')], capture_output=True, text=True)
     if run.returncode:
         print(run.stderr[-4000:])
         sys.exit('oracle failed')
-    lib.cargo_example('horizon-client', 'ghost_recipe_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'rust.txt')
+    lib.cargo_example('sunrise-client', 'ghost_recipe_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'rust.txt')
     bad = lib.compare(cases, work / 'native.txt', work / 'rust.txt',
                       lambda case, line: case['menu'] if not line.startswith('error') else 'oracle error',
                       describe=json.dumps, limit=args.limit)

@@ -1,0 +1,18 @@
+ids = [
+    "type:HolderSetError",
+    "trait:HolderSetLookup",
+    "trait:HolderSetKind",
+    "handle:Registrar::register_holder_set_type",
+]
+why = """
+Add mod-registered custom holder set kinds (`neoforge:holder_set_type`, sunrise#5141).
+Mods register a `HolderSetKind` once during `Hooks::register` via
+`Registrar::register_holder_set_type`, decode fields from `DatapackValue` into a
+`Wire`-deriving `Config`, and resolve member IDs via `HolderSetLookup`
+(distinguishing missing tags from defined empty tags).
+"""
+migrate = """
+No migration required for existing mods. To add a custom holder set kind, implement
+`HolderSetKind` (with `type Config: Wire + Send + Sync + 'static`) and call
+`registrar.register_holder_set_type(&id, kind)` inside `Hooks::register`.
+"""

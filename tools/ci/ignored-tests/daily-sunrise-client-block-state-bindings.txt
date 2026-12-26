@@ -1,0 +1,2 @@
+sunrise-client-gameplay game::client_side::native_block_entity_draw::tests::block_state_bindings_cover_weighted_multipart_tinted_special_and_empty_states lib daily resources
+sunrise-client-gameplay game::client_side::native_block_entity_draw::tests::block_state_handles_handle_reload_stale_and_restitch lib daily resources

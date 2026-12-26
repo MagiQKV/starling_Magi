@@ -1,0 +1,21 @@
+# The daily tests of cargo-sunrise-mod: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
+# where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
+cargo-sunrise-mod an_unknown_command_is_an_error test:help daily child-process
+cargo-sunrise-mod bounded_catalog_commands test:bounded_reads daily slow
+cargo-sunrise-mod bounded_manifest_commands test:bounded_reads daily child-process
+cargo-sunrise-mod bounded_special_manifests test:bounded_reads daily child-process
+cargo-sunrise-mod build_invalidates_a_previous_package_only_after_validating_the_invocation test:bounded_reads daily child-process
+cargo-sunrise-mod git_project_build_checks_only_the_files_it_packages test:content_project daily child-process
+cargo-sunrise-mod help_lists_the_everyday_commands_and_each_command_says_its_usage test:help daily child-process
+cargo-sunrise-mod internals::tests::add_replaces_a_symlinked_manifest_at_its_real_path_and_keeps_its_permissions bin:cargo-sunrise-mod daily child-process
+cargo-sunrise-mod internals_add_refuses_missing_gated_and_shape_only_paths_without_partial_edits test:internals daily child-process
+cargo-sunrise-mod internals_add_requires_kind_for_ambiguous_paths_and_pin_keeps_it test:internals daily child-process
+cargo-sunrise-mod internals_add_writes_pinned_hashes_and_preserves_the_rest_of_the_manifest test:internals daily child-process
+cargo-sunrise-mod native_sync_refuses_repo test:internals daily child-process
+cargo-sunrise-mod pin_diffs_signatures_refreshes_present_hashes_and_keeps_missing_declarations test:internals daily child-process
+cargo-sunrise-mod pin_refuses_a_malformed_mixins_revision_and_changes_no_file test:internals daily child-process
+cargo-sunrise-mod registry_source::tests::a_live_release_verifies_against_the_live_index_and_its_attestation bin:cargo-sunrise-mod daily network
+cargo-sunrise-mod run_of_a_native_mod_without_resources_says_how_to_make_them_before_building test:run daily child-process
+cargo-sunrise-mod table_declarations_keep_their_format_when_adding_and_refreshing test:internals daily child-process
+cargo-sunrise-mod unreadable_new_catalog_does_not_move_either_pin_or_hashes test:internals daily child-process
+cargo-sunrise-mod use_jar_records_exact_metadata_hash_and_order_without_copying_the_jar test:use_jar daily child-process

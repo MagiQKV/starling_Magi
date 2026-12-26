@@ -1,0 +1,1 @@
+sunrise-client cut_layout::game::server_side::native_item_places::tests::crafted_by_packet_refusal_returns_commit_refused_and_drops_map_and_stat test:it daily child-process # boots the game guest fixture in a fresh child process

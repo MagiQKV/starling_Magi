@@ -1,0 +1,5 @@
+sunrise-client cut_layout::game::server_side::commands::peaceful_tests::summon_checks_the_mod_type_instead_of_its_template lib daily resources
+sunrise-client cut_layout::game::server_side::commands_server::peaceful_tests::a_persisted_mod_type_despawns_when_difficulty_switches_to_peaceful lib daily resources
+sunrise-client cut_layout::game::server_side::dispenser::tests::a_dispenser_drops_an_egg_without_prototype_entity_data lib daily resources
+sunrise-gameplay game::server_side::creatures_server::a_hand_egg_checks_and_spawns_the_type_named_by_its_component lib daily resources
+sunrise-gameplay game::server_side::dispenser::tests::a_dispenser_keeps_the_egg_if_its_type_cannot_spawn_in_peaceful lib daily resources

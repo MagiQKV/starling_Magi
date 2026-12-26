@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Тычкан караклары",
+  "sunrise_inventory.category.sorting": "Кнопкаларны тәртипкә китерегез",
+  "sunrise_inventory.setting.mouse_tweaks": "Тычкан караклары",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Уңга тарту урыны өчен берсен урнаштыра, сул-тарту тотылган әйберне җыя, Shift + сул-тарту һәр уяны хәрәкәт итә.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Әйләнү тәгәрмәче әйберләрне хәрәкәт итә",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Түбән уяның бер пунктын икенче якка җибәрә, өскә кире кайтара.",
+  "sunrise_inventory.setting.sort": "Кнопкаларны тәртипкә китерегез",
+  "sunrise_inventory.setting.sort.tooltip": "Инвентаризацияне, сандыкларны, челтәрләрне, эндер сандыкларын һәм шулкер тартмаларын иҗади кыстыргыч тәртибендә тәртипкә китерә, сенажны берләштерә.",
+  "sunrise_inventory.setting.sort_key": "Ачкыч сортлау",
+  "sunrise_inventory.setting.sort_key.tooltip": "Курсор астындагы өлешне тәртипкә китерә. Бас, аннары төймәгә басыгыз; Качу аны бәйли."
+}

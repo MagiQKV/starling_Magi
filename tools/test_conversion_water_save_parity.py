@@ -13,15 +13,13 @@ import shutil
 import subprocess
 import time
 
-try:
-    from . import lab, test_rust_parity as base
-    from .test_dedicated_server_parity import Server, free_port, game_time
-    from .test_server_world_gen_parity import escape
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    from test_dedicated_server_parity import Server, free_port, game_time
-    from test_server_world_gen_parity import escape
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
+from tools.test_dedicated_server_parity import Server, free_port, game_time
+from tools.test_server_world_gen_parity import escape
 
 CASES = [('primary', 'zombie', scene) for scene in ('dry', 'feet', 'submerged', 'removed')]
 CASES += [('family', kind, 'dry') for kind in ('husk', 'drowned', 'zombie_villager', 'zombified_piglin')]
@@ -134,29 +132,29 @@ def validate_reference(records):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--binary', type=Path, help='prebuilt Horizon server (otherwise build fast)')
+    parser.add_argument('--binary', type=Path, help='prebuilt Sunrise server (otherwise build fast)')
     parser.add_argument('--out', type=Path, default=lab.LOCAL / 'conversion-water-save-parity')
     args = parser.parse_args()
     lock, jars, libraries = base.verify_artifacts()
     if args.binary:
         binary = args.binary.resolve(strict=True)
     else:
-        subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-game',
-                        '--bin', 'horizon-client'], cwd=lab.ROOT, check=True)
+        subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game',
+                        '--bin', 'sunrise-client', *lab.VANILLA_GAME], cwd=lab.ROOT, check=True)
         metadata = json.loads(subprocess.check_output(
             ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
         binary = Path(metadata['target_directory']) / 'fast' / (
-            'horizon-client.exe' if os.name == 'nt' else 'horizon-client')
+            'sunrise-client.exe' if os.name == 'nt' else 'sunrise-client')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     cp = os.pathsep.join(map(str, [jars['server'], *libraries]))
     commands = {'vanilla': ['java', '-Xmx2g', '-cp', cp, 'net.minecraft.server.Main', 'nogui'],
-                'horizon': [binary, '--resources', lab.RESOURCES.resolve(), '--dedicated', '--nogui']}
+                'sunrise': [binary, '--resources', lab.RESOURCES.resolve(), '--dedicated', '--nogui']}
     results = {label: run_side(command, out, label) for label, command in commands.items()}
-    expected, actual = results['vanilla'], results['horizon']
+    expected, actual = results['vanilla'], results['sunrise']
     assert len(expected) == len(actual) == 100
     validate_reference(expected)
-    failures = [{'vanilla': v, 'horizon': h} for v, h in zip(expected, actual) if v != h]
+    failures = [{'vanilla': v, 'sunrise': h} for v, h in zip(expected, actual) if v != h]
     groups = {}
     for group in ('primary', 'family'):
         total = sum(row['group'] == group for row in expected)

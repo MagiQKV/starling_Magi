@@ -1,0 +1,13 @@
+# Scoped read-host mob tick access and item lifetime regressions need resources.
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::a_removed_mob_handle_resolves_nothing_in_a_later_callback lib daily resources
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::a_tick_hook_discards_another_mob_nested lib daily resources
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::entity_tick_pre_reads_and_moves_the_ticking_mob lib daily resources
+sunrise-client cut_layout::game::server_side::creatures_server::borrowed_tick::mob_tick_access_tests::item_lifetime_edit_in_the_item_tick_still_lands lib daily resources
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::mob_despawn_handles_resolve_the_ticking_mob_and_its_peers lib daily resources
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::scoped_despawn_view_tracks_peer_turns_and_defers_mid_pass_spawns lib daily resources
+sunrise-client cut_layout::game::server_side::creatures_server::borrowed_tick::mob_tick_access_tests::a_mob_outside_the_entity_tick_list_checks_no_despawn lib daily resources
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::a_named_type_hears_each_entitys_own_pre_and_post lib daily resources
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::an_unnamed_family_hears_one_pre_and_one_post lib daily resources
+sunrise-client cut_layout::game::creatures::borrowed_tick::mob_tick_access_tests::a_named_pre_cannot_clear_an_earlier_turns_cancellation lib daily resources
+sunrise-client cut_layout::game::server_side::creatures_server::borrowed_tick::mob_tick_access_tests::named_projectiles_hear_each_their_own_pre_and_post lib daily resources
+sunrise-client cut_layout::game::server_side::creatures_server::borrowed_tick::mob_tick_access_tests::a_mob_moved_in_one_arrows_post_is_hit_by_the_next_arrow lib daily resources

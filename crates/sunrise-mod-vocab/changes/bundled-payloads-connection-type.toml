@@ -1,0 +1,26 @@
+ids = [
+    "type:ConnectionType",
+    "handle:PlayerRef::connection_type",
+    "method:prelude::PayloadsClientHost::server_connection_type",
+    "method:IPayloadContext::connection_type",
+    "type:PayloadBundle",
+    "handle:PayloadBundle::new",
+    "handle:PayloadBundle::len",
+    "handle:PayloadBundle::is_empty",
+    "handle:PayloadBundle::push",
+    "handle:PayloadBundle::push_raw",
+    "handle:PayloadBundle::send",
+    "handle:PayloadBundle::send_to_all",
+    "handle:PayloadBundle::send_in_level",
+    "handle:PayloadBundle::send_near",
+    "handle:PayloadBundle::send_tracking_chunk",
+    "handle:PayloadBundle::send_tracking_entity",
+    "handle:PlayerRef::send_bundled_payloads",
+    "method:prelude::PayloadsBackendMut::player_send_bundled_payloads",
+    "method:prelude::PayloadsServerHost::send_bundled_payloads",
+    "type:PayloadSendError",
+    "type:PayloadSendError.BundleTooLarge",
+    "type:PayloadSendError.DroppableInBundle",
+]
+why = "Adds ConnectionType and PayloadBundle (#1251), matching NeoForge's ConnectionType / ICommonPacketListener.getConnectionType() and IServerGamePacketListenerExtension.sendBundled / PacketDistributor multi-payload sends. ConnectionType is an exhaustive two-variant enum (Sunrise | Other) reporting whether Sunrise's sunrise:payloads negotiation ran and matched (never inferred from minecraft:brand), exposed on PlayerRef::connection_type, ClientHost::server_connection_type and IPayloadContext::connection_type. PayloadBundle stages typed ToClient and raw play payloads into one reusable builder sent as a single vanilla ClientboundBundlePacket to one player (send / PlayerRef::send_bundled_payloads), an arbitrary player slice (ServerHost::send_bundled_payloads), or any ToClient player group (send_to_all, send_in_level, send_near, send_tracking_chunk, send_tracking_entity). Validation (PAYLOAD_BUNDLE_LIMIT = 4096, DroppableInBundle, StaleToken) runs once at the engine boundary before queuing to any player; empty bundles are allowed, sends outside play return WrongProtocol, and no bundle is sent in part."
+migrate = "Add PayloadSendError::BundleTooLarge { .. } and PayloadSendError::DroppableInBundle(_) arms to exhaustive matches on PayloadSendError. Because PayloadSendError derives Wire, the two added variants also change the Wire schema of any typed payload that contains PayloadSendError; update both peers of such a channel together or wrap your own Wire type. Any test double implementing IPayloadContext adds fn connection_type(&self) -> ConnectionType."

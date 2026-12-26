@@ -1,7 +1,7 @@
 # Allow-list of engine types the scaffold may mirror or wrap. One [[type]] per type.
 #   kind    = "struct" | "enum" (value mirror) | "handle" (an `XRef`, name defaults to <Engine>Ref)
 #   domain  = world | block | item | entity | client | command | text | content | wire
-#   topic   = file stem in crates/horizon-mod-vocab/src/<domain> (an existing file is appended to; lib is refused)
+#   topic   = file stem in crates/sunrise-mod-vocab/src/<domain> (an existing file is appended to; lib is refused)
 #   fields  = ["x: i32", ...] for a struct; variants = [...] for an enum
 #   exhaustive = "reason" keeps a struct exhaustive with public fields; otherwise it is non_exhaustive + new()
 #   engine_read / engine_new = how to read each field off the engine value and build it, when the engine
@@ -9,7 +9,7 @@
 #   methods = [{ name, ret, doc }] for a handle: emitted as a `<Name>Backend` host area
 
 [[type]]
-engine = "horizon_core::geometry::Aabb"
+engine = "sunrise_core::geometry::Aabb"
 kind = "struct"
 domain = "world"
 topic = "aabb"
@@ -17,14 +17,14 @@ doc = "An axis-aligned box of doubles, as vanilla's `AABB`: the corner with the 
 exhaustive = "a box is its two corners, as vanilla's `AABB`"
 fields = ["min_x: f64", "min_y: f64", "min_z: f64", "max_x: f64", "max_y: f64", "max_z: f64"]
 engine_read = [
-  "self.min(horizon_core::geometry::Axis::X)", "self.min(horizon_core::geometry::Axis::Y)",
-  "self.min(horizon_core::geometry::Axis::Z)", "self.max(horizon_core::geometry::Axis::X)",
-  "self.max(horizon_core::geometry::Axis::Y)", "self.max(horizon_core::geometry::Axis::Z)",
+  "self.min(sunrise_core::geometry::Axis::X)", "self.min(sunrise_core::geometry::Axis::Y)",
+  "self.min(sunrise_core::geometry::Axis::Z)", "self.max(sunrise_core::geometry::Axis::X)",
+  "self.max(sunrise_core::geometry::Axis::Y)", "self.max(sunrise_core::geometry::Axis::Z)",
 ]
-engine_new = "horizon_core::geometry::Aabb::new(horizon_core::geometry::Vec3::new({min_x}, {min_y}, {min_z}), horizon_core::geometry::Vec3::new({max_x}, {max_y}, {max_z}))"
+engine_new = "sunrise_core::geometry::Aabb::new(sunrise_core::geometry::Vec3::new({min_x}, {min_y}, {min_z}), sunrise_core::geometry::Vec3::new({max_x}, {max_y}, {max_z}))"
 
 [[type]]
-engine = "horizon_client::game::entities::boats::Boat"
+engine = "sunrise_gameplay_common::game::boats_common::Boat"
 kind = "handle"
 domain = "entity"
 topic = "boat"
@@ -34,7 +34,7 @@ methods = [
 ]
 
 [[type]]
-engine = "horizon_client::game::blocks::maps::MapData"
+engine = "sunrise_gameplay_common::game::maps::MapData"
 kind = "handle"
 domain = "world"
 topic = "map_data"

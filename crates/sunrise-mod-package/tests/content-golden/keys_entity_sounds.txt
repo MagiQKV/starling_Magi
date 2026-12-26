@@ -1,0 +1,134 @@
+manifest:
+Manifest {
+    id: "keys_entity_sounds",
+    name: "Entity sound forms",
+    version: Version {
+        major: 1,
+        minor: 0,
+        patch: 0,
+    },
+    description: "",
+    authors: [],
+    license: "",
+    license_url: None,
+    credits: "",
+    homepage: None,
+    issues: None,
+    api: "0.2",
+    side: Client,
+    capabilities: [
+        Registries,
+    ],
+    namespaces: [],
+    served_by: None,
+    dependencies: {},
+    incompatible: {},
+    discouraged: {},
+    load_before: [],
+    jar: [],
+    native: None,
+    builtin: false,
+    library: false,
+    default_enabled: true,
+    legacy_enabled_from: [],
+    runtime: None,
+    internals: [],
+    properties: {},
+}
+
+icon:
+None
+
+content:
+Content {
+    source: Dir(
+        "tests/content-corpus/keys_entity_sounds",
+    ),
+    files: [
+        "data/keys_entity_sounds/sunrise/entity_type/listener.json",
+        "data/keys_entity_sounds/sunrise/entity_type/walker.json",
+    ],
+    blocks: [],
+    items: [],
+    effects: [],
+    creative_tabs: [],
+    fluids: [],
+    fluid_interactions: [],
+    entity_types: [
+        EntityType {
+            id: "keys_entity_sounds:listener",
+            template: "minecraft:zombie",
+            allowed_in_peaceful: None,
+            shadow_radius: None,
+            shadow_strength: None,
+            item: None,
+            damage: 0.0,
+            attributes: {},
+            passenger_attachments: [],
+            sounds: EntitySounds {
+                ambient: Some(
+                    Mute(
+                        None,
+                    ),
+                ),
+                hurt: Some(
+                    Mute(
+                        None,
+                    ),
+                ),
+                death: Some(
+                    Id(
+                        "keys_entity_sounds:farewell",
+                    ),
+                ),
+                step: Some(
+                    Mute(
+                        None,
+                    ),
+                ),
+                volume: None,
+                voice_pitch: None,
+                ambient_interval: None,
+            },
+        },
+        EntityType {
+            id: "keys_entity_sounds:walker",
+            template: "minecraft:zombie",
+            allowed_in_peaceful: None,
+            shadow_radius: None,
+            shadow_strength: None,
+            item: None,
+            damage: 0.0,
+            attributes: {},
+            passenger_attachments: [],
+            sounds: EntitySounds {
+                ambient: None,
+                hurt: None,
+                death: None,
+                step: Some(
+                    Sound(
+                        StepSound {
+                            sound: "keys_entity_sounds:walker.step",
+                            volume: 1.0,
+                            pitch: 0.9,
+                        },
+                    ),
+                ),
+                volume: Some(
+                    0.6,
+                ),
+                voice_pitch: Some(
+                    0.8,
+                ),
+                ambient_interval: Some(
+                    120,
+                ),
+            },
+        },
+    ],
+    block_entity_types: [],
+    menu_types: [],
+    namespaces: [
+        "keys_entity_sounds",
+    ],
+}

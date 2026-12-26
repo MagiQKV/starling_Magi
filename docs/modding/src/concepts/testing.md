@@ -1,6 +1,6 @@
 # Testing a mod
 
-Enable the `testing` feature on your `horizon-mod-api` test dependency. Then
+Enable the `testing` feature on your `sunrise-mod-api` test dependency. Then
 `testing::with_mods` takes an owned `Mods` list and runs a closure with it installed on the current thread.
 It restores the previous list even if the closure panics. The test allocation is retained because dispatch exposes
 a static slice. Call `dispatch_<hook>(&mut host, args…)` inside the closure to build the event as the game does.
@@ -18,7 +18,7 @@ the fakes. This example moves three items between two containers:
 ```rust,ignore
 use mod_api::testing::FakeHost;
 use mod_api::prelude::ItemsHost;
-use mod_api::{HostTransaction, ITEMS, ItemResource, ItemStack, ServerHost, move_resources};
+use mod_api::{HostTransaction, ITEMS, ItemResource, ItemStack, ServerHost, resource_util::move_resources};
 
 let mut host = FakeHost::new();
 let level = host.level.level();
@@ -33,27 +33,52 @@ let server: &mut dyn ServerHost = &mut host;
 let from = level.capability(server, &ITEMS, [0, 64, 0], None).unwrap();
 let into = level.capability(server, &ITEMS, [1, 64, 0], None).unwrap();
 let moved = server.transaction(|host, tx| {
-    move_resources(host, &from, &into, |_: &ItemResource| true, 3, tx)
+    move_resources(host, &from, &into, |_: &ItemResource| true, 3, Some(tx))
 });
-assert_eq!(moved.ok(), Some(3));
+assert_eq!(moved, Ok(3));
 let into = host.level.block_entity_at([1, 64, 0]).unwrap().items.as_ref().unwrap();
 assert_eq!(into.count("minecraft:stone"), 3);
 ```
 
+To exercise code that checks player authority, configure the `FakePlayer` returned by
+`host.join`: call `set_game_mode`, set `permission_level`, and override `infinite_materials`
+if needed. Use `host.players.get_mut(uuid)` to change those facts later and test the same
+player handle before and after the change.
+
 Sounds and game events a hook plays in the level are kept in `host.sounds` and `host.game_events`, in order and
 outside the journal, as the game sends them at once. Fluids a test uses are resolved with
-`host.registries.resolve_fluids([...])`, and `host.registries.fluid_sounds(fluid, fill, empty)` gives one the
-bucket sounds `fluid_pickup_sound` and `fluid_empty_sound` answer.
+`host.registries.resolve_fluids([...])`, `host.registries.fluid_sounds(fluid, fill, empty)` gives one the
+bucket sounds `FluidKey::pickup_sound` and `FluidKey::empty_sound` answer through `host.block_states()`, and
+`host.registries.fluid_bucket(fluid, item)` the bucket the game registers for it, which `FluidKey::bucket` answers
+and `ItemKey::bucket_fluid` answers back through `host.block_states()`, so the empty bucket's `ITEM_FLUIDS` fills
+to it and the filled one drains.
 
 A fake's constructors do not install or resolve entity types. Declare its entities with
 `host.level.entity(id, kind)`, then call `host.resolve_entity_types().unwrap()` explicitly.
 This freezes the current load's table with requested mod keys, the player type and every kind in
-that fake level. After `host.join(1, 10)` and this explicit setup,
-`host.player(1).unwrap().entity().kind(&host).unwrap().id(&host)` is
-`"minecraft:player"` (with `PlayersHost` in scope). Existing kinds may be instantiated after
-resolution; inserting a new undeclared kind panics at the fake setup boundary. Repeated resolution
-checks the frozen table rather than extending it. A new load requires a new part installation.
+that fake level. After `host.join(1, 10)` and this explicit setup, read the entity type with
+`host.player(1).unwrap().entity().kind(&host).unwrap()` (with `PlayersHost` in scope).
+Assert that `kind.id(&host).as_deref() == Some("minecraft:player")` without copying the name.
+Existing kinds may be instantiated after resolution; inserting a new undeclared kind panics at the
+fake setup boundary. Repeated resolution checks the frozen table rather than extending it. A new
+load requires a new part installation.
 
 An unsupported host method panics with its name, so an unexpected call fails
 loudly. You can write your own double for behavior the fakes do not model,
 implementing the services your hook calls; `testing::FakeJournal` gives such a host the same transaction journal over its own state.
+
+To supply `player.profile(host)` from a custom host, store a `testing::GameProfileFixture` in
+that host. Set it up with the player's UUID, name, and `(String, String, Option<String>)`
+property tuples in login order, or pass `[]` for no properties:
+
+```rust,ignore
+use mod_api::testing::GameProfileFixture;
+
+let profile = GameProfileFixture::new(42, "Alex", [
+    ("textures".into(), "fixture-skin".into(), Some("fixture-signature".into())),
+]);
+```
+
+If the host stores the fixture as `self.profile`, its `PlayerSessionBackend::player_profile`
+returns `Some(self.profile.profile())` for the matching player, borrowing the fixture instead of
+rebuilding `GameProfile<'_>` on each call.

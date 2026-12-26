@@ -1,0 +1,3 @@
+ids = ["handle:Slider::on_release"]
+why = "#7365: Slider::on_release runs a callback once with the final value when the player lets go of a mouse drag (at the moment vanilla's AbstractSliderButton.onRelease runs), so a config screen can commit a setting that is costly to apply (render distance, a resource reload) when the drag ends instead of on every step. on_change is unchanged; a keyboard edit commits through on_change on each step, as in vanilla."
+migrate = "Nothing to change. Add .on_release(|value, host| ...) to commit a slider's value when a drag ends."

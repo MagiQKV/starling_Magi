@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Cuntrol di modifich del rat",
+  "sunrise_inventory.category.sorting": "Buton de urdina",
+  "sunrise_inventory.setting.mouse_tweaks": "Cuntrol di modifich del rat",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Trascinament a destra mett un per fessura, trascinament a sinistra raccògn l’element tegnuu, Maiusc + trascinament a sinistra spusta ogni fessura.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "La rœda de scorriment spusta i element",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down manda un element de la fessura a l’oltra part, su ne purta indrée un.",
+  "sunrise_inventory.setting.sort": "Buton de urdina",
+  "sunrise_inventory.setting.sort.tooltip": "Urdina l’inventari, i scrign, i bòtt, i scrign ender e i scatul shulker en urden de linguett creatif, giontant i pila.",
+  "sunrise_inventory.setting.sort_key": "Ciaf de urdinament",
+  "sunrise_inventory.setting.sort_key.tooltip": "Urdina la part sotta el cursor. Clicca, e dopu preme un tast; La fuga la desliga."
+}

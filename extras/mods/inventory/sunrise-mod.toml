@@ -1,0 +1,13 @@
+id = "sunrise_inventory"
+name = "Sunrise Inventory"
+version = "0.1.0"
+description = "Mouse Tweaks-style inventory dragging, scroll-wheel transfers, and inventory sorting."
+authors = ["The Sunrise contributors"]
+license = "PolyForm Shield 1.0.0"
+side = "client"
+builtin = true
+default_enabled = false
+legacy_enabled_from = [
+    { file = "sunrise-extras.txt", key = "mouseTweaks" },
+    { file = "sunrise-extras.txt", key = "sort" },
+]

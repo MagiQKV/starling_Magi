@@ -8,11 +8,12 @@ import json
 import os
 import subprocess
 
-try:
-    from . import lab, oracle_harness as h
-except ImportError:
-    import lab
-    import oracle_harness as h
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as h
 
 
 def snapshots(output):
@@ -35,11 +36,11 @@ def main():
         lock['minecraft']['java_major'])
     vanilla = subprocess.check_output([
         'java', '-cp', str(classes) + os.pathsep + dependencies,
-        'dev.horizonlab.parity.VanillaEntityLookupOrderOracle'], text=True)
-    rust = subprocess.check_output([
-        'cargo', 'test', '-p', 'horizon-client-lib', '--lib',
-        'lookup_iteration_preserves_insertion_order_not_id_or_family_order',
-        '--', '--nocapture'], cwd=lab.ROOT, text=True)
+        'dev.sunriselab.parity.VanillaEntityLookupOrderOracle'], text=True)
+    rust = h.run_tests([
+        'cargo', 'test', '-p', 'sunrise-sim', '--lib',
+        'join_seq::residency::table::tests::lookup_iteration_preserves_insertion_order_not_id_or_family_order',
+        '--', '--exact', '--nocapture'], build, 'rust')
     expected, actual = snapshots(vanilla), snapshots(rust)
     if len(expected) != 6 or actual != expected:
         raise AssertionError(f'vanilla {expected!r} != engine {actual!r}')

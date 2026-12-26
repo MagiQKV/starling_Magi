@@ -1,0 +1,1 @@
+sunrise-client cut_layout::game::server_side::native_damage_tests::guest_projectile_uses_current_main_hand_or_none_after_departure lib daily resources

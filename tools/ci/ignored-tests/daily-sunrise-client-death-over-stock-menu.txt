@@ -1,0 +1,2 @@
+# #6603: the death screen over a stock chest sends no close, and respawn closes it (prepared client resources).
+sunrise-client cut_layout::game::client_side::remote_client::tests::client_close_tests::death_over_a_stock_chest_sends_no_close_and_respawn_closes_it lib daily resources

@@ -1,5 +1,5 @@
 name: hnmod-compat
-# Whether the website's native mods (.hnmod, horizon-rust.github.io/horizon-mods, written against Horizon's main API)
+# Whether the website's native mods (.hnmod, horizon-rust.github.io/horizon-mods, written against Sunrise's main API)
 # still build on a Starling commit: each mod alone, as a phone's build prepares it, then `cargo ndk check` for
 # arm64-v8a (tools/starling/hnmod_compat.sh), in parallel shards. The summary compares with the mods that built on
 # the last measured Starling (tools/starling/hnmod_compat_baseline.txt) and names every one that no longer does.

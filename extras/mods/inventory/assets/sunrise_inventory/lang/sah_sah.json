@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Мышка хонтуруолларын уларытыыта",
+  "sunrise_inventory.category.sorting": "Сортировка кнопкалара",
+  "sunrise_inventory.setting.mouse_tweaks": "Мышка хонтуруолларын уларытыыта",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Уҥа тардыы биир слотка биирдии туруорар, хаҥас тардыы тутуллубут эбийиэги хомуйар, Shift + хаҥас тардыы хас биирдии слоту хамсатар.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Скролл көлүөһэ эбийиэктэри хамсатар",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Аллараа слот биир пуунун атын өттүгэр ыытар, үөһэ биири төттөрү аҕалар.",
+  "sunrise_inventory.setting.sort": "Сортировка кнопкалара",
+  "sunrise_inventory.setting.sort.tooltip": "Инвентары, сундуктары, бочкалары, эндер сундуктарын уонна шулкер дьааһыктарын айымньылаах вкладка бэрээдэгинэн араарар, стектары холбуур.",
+  "sunrise_inventory.setting.sort_key": "Сортировка тыла",
+  "sunrise_inventory.setting.sort_key.tooltip": "Курсор анныгар баар чааһы сортуур. Баттыҥ, онтон клавишаны баттааҥ; Эскап ону арыйар."
+}

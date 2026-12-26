@@ -7,8 +7,12 @@ from pathlib import Path
 import re
 import time
 
-import test_locator_bar_parity as net
-from test_dedicated_server_parity import Server, game_time
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as net
+from tools.test_dedicated_server_parity import Server, game_time
 
 PLAYER = 'Alice'
 SPAWNER = '00000080-0000-0000-0000-000000000001'
@@ -180,7 +184,7 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--binary',type=Path);p.add_argument('--work-dir',type=Path);p.add_argument('--reference-only',action='store_true');p.add_argument('--reference',type=Path);a=p.parse_args()
     build=(a.work_dir or net.lab.LOCAL/'ominous-warning-sound-parity').resolve();build.mkdir(parents=True,exist_ok=True)
     script=program();(build/'program.json').write_text(json.dumps(script,indent=2)+'\n')
-    name=str(build.relative_to(net.lab.LOCAL));_,_,java,native,client=net.sides(name,a.binary.resolve() if a.binary else None)
+    name=str(build.relative_to(net.lab.LOCAL.resolve()));_,_,java,native,client=net.sides(name,a.binary.resolve() if a.binary else None)
     world=generate(java,build)
     reference=run('java',java,client,build,world,script)
     (build/'reference.json').write_text(json.dumps(reference,indent=2)+'\n')

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Asin Tweaks idari",
+  "sunrise_inventory.category.sorting": "Awọn bọtini lẹsẹsẹ",
+  "sunrise_inventory.setting.mouse_tweaks": "Asin Tweaks idari",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Ọtun-fa aaye ọkan fun Iho, osi-fa kó awọn ti o waye ohun kan, Yi lọ yi bọ + osi-fa gbogbo iho .",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Yi lọ kẹkẹ gbe awọn ohun kan",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Isalẹ rán ohun kan ti awọn Iho si awọn miiran apa, soke mu ọkan pada.",
+  "sunrise_inventory.setting.sort": "Awọn bọtini lẹsẹsẹ",
+  "sunrise_inventory.setting.sort.tooltip": "Tito akojo oja, awọn apoti, awọn agba, awọn apoti ender ati awọn apoti shulker ni aṣẹ taabu ẹda, awọn akopọ idapọmọra.",
+  "sunrise_inventory.setting.sort_key": "Bọtini tootọ",
+  "sunrise_inventory.setting.sort_key.tooltip": "Tito apakan labẹ kọsọ. Tẹ, lẹhinna tẹ bọtini kan; Sa unbinds o."
+}

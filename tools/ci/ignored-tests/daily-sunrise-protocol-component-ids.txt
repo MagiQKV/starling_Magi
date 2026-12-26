@@ -1,0 +1,1 @@
+sunrise-protocol item::component_tests::the_generated_component_ids_are_the_jars lib daily resources

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An arrow that meets a wind charge, on a dedicated server, against vanilla's, seen by a vanilla client.
 
-A vanilla dedicated server and Horizon's (`horizon-client --dedicated --nogui`) each serve a copy of one flat world
+A vanilla dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each serve a copy of one flat world
 vanilla generated first, with Alice an operator in survival. A still wind charge is summoned above her and
 LocatorBarClient (a player made of vanilla's protocol code) fires a loaded crossbow straight up
 (ServerboundUseItemPacket) into it: the charge is `#redirectable_projectile`, so `Projectile.isPickable` and the arrow
@@ -16,10 +16,11 @@ oracle).
 """
 import sys
 
-try:
-    from . import test_locator_bar_parity as locator
-except ImportError:
-    import test_locator_bar_parity as locator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
 
 NAME = 'arrow-wind-charge-parity'
 # server_dir and generate_world write these server.properties.

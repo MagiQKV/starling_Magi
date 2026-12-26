@@ -13,12 +13,17 @@ import platform
 import random
 import subprocess
 
-try:
-    from . import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking, \
-        test_native_client as client
-except ImportError:
-    import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking
-    import test_native_client as client
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import (
+    lab,
+    oracle_harness as harness,
+    test_rust_parity as base,
+    test_model_baking_parity as baking,
+    test_native_client as client,
+)
 
 
 BLOCKS = [
@@ -118,15 +123,16 @@ def main():
     build.mkdir(exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
-    resources = lab.LOCAL / 'horizon-client' / lock['minecraft']['version']
+    resources = lab.LOCAL / 'sunrise-client' / lock['minecraft']['version']
     resources_before = client.resource_fingerprint(resources)
     oracle = 'VanillaAutoJumpOracle'
-    parity = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity'
+    parity = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity'
     sources = [Path(__file__).resolve(), lab.ROOT / 'tools/oracle_harness.py', lab.ROOT / 'tools/lab.py',
                parity / (oracle + '.java'), parity / 'VanillaSceneCollisionOracle.java',
                parity / 'VanillaRegistryCollisionScanOracle.java', lab.ROOT / 'Cargo.lock',
-               lab.ROOT / 'crates/horizon-client/examples/probe/auto_jump_probe.rs',
-               lab.ROOT / 'crates/horizon-client/src/auto_jump.rs', lab.ROOT / 'crates/horizon-client/src/motion.rs']
+               lab.ROOT / 'crates/sunrise-client/examples/probe/auto_jump_probe.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/auto_jump.rs', lab.ROOT / 'crates/sunrise-sim/src/motion.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/motion/integrate.rs']
     tested = base.source_hashes(sources)
     fixtures = list(cases(random.Random(0x4155544f)))
     inputs = build / 'cases.jsonl'

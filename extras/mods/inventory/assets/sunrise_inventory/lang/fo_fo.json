@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mús Tweaks stýringar",
+  "sunrise_inventory.category.sorting": "Sortera knappar",
+  "sunrise_inventory.setting.mouse_tweaks": "Mús Tweaks stýringar",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Høgra-drag setur eitt per slot, vinstra-drag savnar tann hilda lutin, Shift + vinstra-drag flytur hvørt slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Rulluhjólið flytur lutir",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Niður sendir ein lutur av slitinum til hina síðuna, upp fær ein aftur.",
+  "sunrise_inventory.setting.sort": "Sortera knappar",
+  "sunrise_inventory.setting.sort.tooltip": "Sorterar goymsluna, kistur, tunnur, ender kistur og shulker kassar í kreativari flipa raðfylgju, letur saman stakkar.",
+  "sunrise_inventory.setting.sort_key": "Sortera lykil",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sorterar partin undir markørinum. Trýst, trýst síðani á ein knøtt; Flýggjan loysir tað."
+}

@@ -1,0 +1,4 @@
+# A block entity's native terrain quads (a mod's fluids and terrain models) under a shaders/ pack (#5090): the block
+# program's extra bind groups dropped on a resize. Asset-free. The fixture of what final shows of the block programs'
+# buffer and of the shadow map draws flat: its row is in daily-sunrise-client-render-pack-flat-draws.txt.
+sunrise-client-render gfx::pack_post::block_atlas_group_tests::a_resize_drops_the_portal_and_block_atlas_groups lib daily gpu

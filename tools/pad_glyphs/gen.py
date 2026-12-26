@@ -8,12 +8,12 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-import glyphlib as G
-from glyphlib import bowl, clip, minus, rect, rrect, seg, union
-from pngio import write_png
+sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
+from tools.pad_glyphs import glyphlib as G
+from tools.pad_glyphs.glyphlib import bowl, clip, minus, rect, rrect, seg, union
+from tools.pad_glyphs.pngio import write_png
 
-TEXTURES = os.path.join(HERE, '..', '..', 'crates', 'horizon-client', 'assets', 'horizon',
+TEXTURES = os.path.join(HERE, '..', '..', 'crates', 'sunrise-client', 'assets', 'sunrise',
                         'textures', 'gui', 'controller')
 OUT = sys.argv[1] if len(sys.argv) > 1 else TEXTURES
 SW = 1.50  # measured stem width: a full pixel and half the next

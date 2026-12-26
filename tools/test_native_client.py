@@ -12,16 +12,13 @@ from pathlib import Path
 import subprocess
 import sys
 
-try:
-    from . import lab, test_rust_parity as base, test_model_baking_parity as baking
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import test_model_baking_parity as baking
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_model_baking_parity as baking
 
 
 def resource_fingerprint(root):
-    files = [root / 'facts.json', root / 'model-states.json', root / 'render-definitions.json', root / 'occlusion.nbt', root / 'cached-collision.nbt', root / 'movement-properties.nbt', root / 'attributes.json', root / 'landing-definitions.json', root / 'damage-types.json', root / 'damage-tags.json', root / 'damage-catalog.json', root / 'player-float-ids.json', root / 'block-tags.json', root / 'horizon-resources.json',
+    files = [root / 'facts.json', root / 'model-states.json', root / 'render-definitions.json', root / 'occlusion.nbt', root / 'cached-collision.nbt', root / 'movement-properties.nbt', root / 'attributes.json', root / 'landing-definitions.json', root / 'damage-types.json', root / 'damage-tags.json', root / 'damage-catalog.json', root / 'player-float-ids.json', root / 'block-tags.json', root / 'sunrise-resources.json',
              *sorted(path for path in (root / 'assets').rglob('*') if path.is_file())]
     digest = hashlib.sha256()
     for path in files:
@@ -39,22 +36,22 @@ def main():
     if args.prepare:
         subprocess.run([sys.executable, str(lab.ROOT / 'tools/prepare_native_client.py'),
                         '--prepare'], cwd=lab.ROOT, check=True)
-    root = lab.LOCAL / 'horizon-client'
+    root = lab.LOCAL / 'sunrise-client'
     root.mkdir(parents=True, exist_ok=True)
     report = root / 'startup-smoke.json'
     report.unlink(missing_ok=True)
     resources = resource_fingerprint(root / lab.VERSION)
     sources = [lab.ROOT / 'Cargo.toml', lab.ROOT / 'Cargo.lock', Path(__file__).resolve(),
-               lab.ROOT / 'crates/horizon-client/Cargo.toml', lab.ROOT / 'crates/horizon-assets/Cargo.toml',
-               *sorted((lab.ROOT / 'crates/horizon-client/src').rglob('*')),
-               lab.ROOT / 'crates/horizon-client-render/Cargo.toml',
-               *sorted((lab.ROOT / 'crates/horizon-client-render/src').rglob('*')),
-               *sorted((lab.ROOT / 'crates/horizon-assets/src').rglob('*.rs'))]
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaGallerySelectionOracle.java'
+               lab.ROOT / 'crates/sunrise-client/Cargo.toml', lab.ROOT / 'crates/sunrise-assets/Cargo.toml',
+               *sorted((lab.ROOT / 'crates/sunrise-client/src').rglob('*')),
+               lab.ROOT / 'crates/sunrise-client-render/Cargo.toml',
+               *sorted((lab.ROOT / 'crates/sunrise-client-render/src').rglob('*')),
+               *sorted((lab.ROOT / 'crates/sunrise-assets/src').rglob('*.rs'))]
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaGallerySelectionOracle.java'
     helper = oracle.with_name('VanillaCuboidModelOracle.java')
     heightmap = oracle.with_name('VanillaHeightmapOracle.java')
     sources += [oracle, helper, heightmap, lab.ROOT/'tools/test_model_baking_parity.py', lab.ROOT/'tools/test_rust_parity.py', lab.ROOT/'tools/lab.py', lab.ROOT/'tools/prepare_native_client.py']
-    for crate in ['horizon-core', 'horizon-world']:
+    for crate in ['sunrise-core', 'sunrise-world']:
         sources += [lab.ROOT/'crates'/crate/'Cargo.toml', *sorted((lab.ROOT/'crates'/crate/'src').rglob('*.rs'))]
     tested_sources = {
         str(path.relative_to(lab.ROOT)): lab.digest(path, 'sha256')
@@ -62,13 +59,13 @@ def main():
         if path.is_file()
     }
     environment = dict(os.environ, RUSTUP_TOOLCHAIN=(lab.ROOT / 'tools/ci/rust-version').read_text().strip())
-    subprocess.run(['cargo', 'build', '--locked', '-p', 'horizon-game'],
+    subprocess.run(['cargo', 'build', '--locked', '-p', 'sunrise-game'],
                    cwd=lab.ROOT, env=environment, check=True, timeout=3600)
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'],
         cwd=lab.ROOT, env=environment))
     executable = Path(metadata['target_directory']) / 'debug' / (
-        'horizon-client.exe' if os.name == 'nt' else 'horizon-client')
+        'sunrise-client.exe' if os.name == 'nt' else 'sunrise-client')
     command = (['vscreen', 'run'] if args.vscreen else []) + [
         str(executable), '--radius', '1', '--frames', '30',
         '--smoke-report', str(report), '--timeout-seconds', '60']
@@ -93,7 +90,7 @@ def main():
                         '-d', str(classes), str(oracle), str(helper), str(heightmap)], cwd=lab.ROOT, check=True,
                        stdout=log, stderr=subprocess.STDOUT, timeout=3600)
         subprocess.run(['java', '-Xmx512M', '-cp', str(classes)+os.pathsep+dependencies,
-                        'dev.horizonlab.parity.VanillaGallerySelectionOracle', str(report), str(native), str(root / lab.VERSION)],
+                        'dev.sunriselab.parity.VanillaGallerySelectionOracle', str(report), str(native), str(root / lab.VERSION)],
                        cwd=lab.ROOT, check=True, stdout=log, stderr=subprocess.STDOUT, timeout=3600)
     native_result = json.loads(native.read_text())
     selections = native_result['gallery']
@@ -110,7 +107,7 @@ def main():
     result['resource_files'] = resources
     result['executable_sha256'] = lab.digest(executable, 'sha256')
     result['resource_manifest_sha256'] = lab.digest(
-        root / lab.VERSION / 'horizon-resources.json', 'sha256')
+        root / lab.VERSION / 'sunrise-resources.json', 'sha256')
     actual_sources = {str(path.relative_to(lab.ROOT)): lab.digest(path, 'sha256') for path in sources if path.is_file()}
     if actual_sources != tested_sources:
         raise RuntimeError('Sources changed during native client verification')

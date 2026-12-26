@@ -1,0 +1,1 @@
+sunrise-client cut_layout::game::server_side::native_item_places::tests::player_slot_extract_matches_resident_damage_without_max_damage test:it daily resources

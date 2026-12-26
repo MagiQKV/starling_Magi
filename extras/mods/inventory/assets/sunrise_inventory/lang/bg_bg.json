@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks контроли",
+  "sunrise_inventory.category.sorting": "Бутони за сортиране",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks контроли",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Плъзгане с десен бутон поставя по един на слот, плъзгане с ляво събира задържания елемент, Shift + плъзгане наляво премества всеки слот.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Колелото за превъртане премества елементи",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Надолу изпраща един елемент от слота от другата страна, нагоре връща един обратно.",
+  "sunrise_inventory.setting.sort": "Бутони за сортиране",
+  "sunrise_inventory.setting.sort.tooltip": "Сортира инвентара, сандъците, бъчвите, сандъците за ендер и кутиите за шулкери в творчески ред на раздели, сливайки стекове.",
+  "sunrise_inventory.setting.sort_key": "Ключ за сортиране",
+  "sunrise_inventory.setting.sort_key.tooltip": "Сортира частта под курсора. Щракнете, след това натиснете клавиш; Escape го развързва."
+}

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Στοιχεία ελέγχου Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Κουμπιά ταξινόμησης",
+  "sunrise_inventory.setting.mouse_tweaks": "Στοιχεία ελέγχου Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Δεξιά σύρετε ένα ανά υποδοχή, σύρετε αριστερά συγκεντρώνετε το στοιχείο που κρατάτε, Shift + σύρετε αριστερά μετακινείτε κάθε υποδοχή.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Ο τροχός κύλισης μετακινεί στοιχεία",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Το Down στέλνει ένα στοιχείο της υποδοχής στην άλλη πλευρά, το επάνω φέρνει ένα πίσω.",
+  "sunrise_inventory.setting.sort": "Κουμπιά ταξινόμησης",
+  "sunrise_inventory.setting.sort.tooltip": "Ταξινομεί το απόθεμα, τα κιβώτια, τα βαρέλια, τα κιβώτια τελικής επεξεργασίας και τα κουτιά shulker κατά σειρά δημιουργικών καρτελών, συγχωνεύοντας στοίβες.",
+  "sunrise_inventory.setting.sort_key": "Πλήκτρο ταξινόμησης",
+  "sunrise_inventory.setting.sort_key.tooltip": "Ταξινομεί το τμήμα κάτω από τον κέρσορα. Κάντε κλικ και μετά πατήστε ένα πλήκτρο. Η απόδραση το λύνει."
+}

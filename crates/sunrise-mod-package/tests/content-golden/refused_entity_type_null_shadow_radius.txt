@@ -1,0 +1,43 @@
+manifest:
+Manifest {
+    id: "refused_entity_type_null_shadow_radius",
+    name: "refused_entity_type_null_shadow_radius",
+    version: Version {
+        major: 1,
+        minor: 2,
+        patch: 3,
+    },
+    description: "",
+    authors: [],
+    license: "",
+    license_url: None,
+    credits: "",
+    homepage: None,
+    issues: None,
+    api: "0.2",
+    side: Client,
+    capabilities: [
+        Registries,
+    ],
+    namespaces: [],
+    served_by: None,
+    dependencies: {},
+    incompatible: {},
+    discouraged: {},
+    load_before: [],
+    jar: [],
+    native: None,
+    builtin: false,
+    library: false,
+    default_enabled: true,
+    legacy_enabled_from: [],
+    runtime: None,
+    internals: [],
+    properties: {},
+}
+
+icon:
+None
+
+content:
+refused: data/refused_entity_type_null_shadow_radius/sunrise/entity_type/zombie.json: invalid type: null, expected f32 at line 1 column 51

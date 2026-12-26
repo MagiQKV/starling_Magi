@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Sortier-Schaltflächen",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Mit Rechtsklick ziehen legt je einen pro Feld ab, mit Linksklick ziehen sammelt den gehaltenen Gegenstand, Umschalt + Linksklick ziehen verschiebt jedes Feld.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Mausrad-Verschieben",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Nach unten schickt einen Gegenstand des Feldes auf die andere Seite, nach oben holt einen zurück.",
+  "sunrise_inventory.setting.sort": "Sortier-Schaltflächen",
+  "sunrise_inventory.setting.sort.tooltip": "Sortiert Inventar, Truhen, Fässer, Endertruhen und Shulker-Kisten in der Reihenfolge der Kreativ-Tabs und fasst Stapel zusammen.",
+  "sunrise_inventory.setting.sort_key": "Sortiertaste",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sortiert den Bereich unter dem Mauszeiger. Klicke, dann drücke eine Taste; Esc hebt die Belegung auf."
+}

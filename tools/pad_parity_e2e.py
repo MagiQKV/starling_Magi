@@ -4,7 +4,7 @@
     python3 tools/pad_parity_e2e.py                 # every case
     python3 tools/pad_parity_e2e.py --only drop_stack
 
-Each case starts its own isolated integrated-server game through horizon-ctl (fresh scratch homes from
+Each case starts its own isolated integrated-server game through sunrise-ctl (fresh scratch homes from
 `lab.game_env`), does one thing with the keyboard and the same thing with the virtual pad, and compares
 what the player can observe (item counts, files written). The keyboard result is the reference; a case
 whose keyboard side fails is reported as such, not as a controller failure.
@@ -16,8 +16,8 @@ Cases:
 - gameplay_drop: Q in play throws one and Ctrl+Q the rest; the pad's drop button tapped and held must too.
 - screenshot: key.screenshot bound to the pad takes a screenshot as F2 does.
 
-Needs built fast binaries (`cargo build --profile fast -p horizon-game -p horizon-client-lib --bins`)
-and prepared resources in .local/horizon-client/26.3. Exit status 0 when every case matches.
+Needs built fast binaries (`cargo build --profile fast -p sunrise-game -p sunrise-client-lib --bins`)
+and prepared resources in .local/sunrise-client/26.3. Exit status 0 when every case matches.
 """
 import argparse
 import json
@@ -29,10 +29,10 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab  # noqa: E402
+
 EXE = '.exe' if os.name == 'nt' else ''
 
 
@@ -40,24 +40,39 @@ class Game:
     def __init__(self, args, name, controller=''):
         self.args = args
         self.home = Path(tempfile.mkdtemp(prefix=f'pad-parity-{name}-'))
-        homes = {key: self.home / key for key in ('HORIZON_HOME', 'HORIZON_LAUNCHER_HOME', 'XDG_DATA_HOME',
+        homes = {key: self.home / key for key in ('SUNRISE_HOME', 'SUNRISE_LAUNCHER_HOME', 'XDG_DATA_HOME',
                                                     'XDG_CONFIG_HOME')}
         for folder in homes.values():
             folder.mkdir()
         if controller:
-            (homes['HORIZON_HOME'] / 'horizon-controller.txt').write_text(controller)
-        self.game_home = homes['HORIZON_HOME']
+            (homes['SUNRISE_HOME'] / 'sunrise-controller.txt').write_text(controller)
+        self.game_home = homes['SUNRISE_HOME']
         self.env = lab.game_env(**homes)
         self.socket = self.home / 'ctl.json'
         self.ctl('launch', '--game', args.game, '--world', 'Parity', '--creative', '--offscreen', '--no-pause',
                  '--wait', '--render-distance', 2, '--resources', args.resources, timeout=500)
 
     def ctl(self, *words, timeout=60):
-        r = subprocess.run([str(self.args.ctl), '--socket', str(self.socket), *map(str, words)],
+        words = list(map(str, words))
+        pad_reply = False
+        if words[:2] == ['pad', 'focus']:
+            words = ['window-focus', *words[2:]]
+        elif words[:1] == ['pad']:
+            words = ['chat', '/pad ' + ' '.join(words[1:])]
+            pad_reply = True
+        r = subprocess.run([str(self.args.ctl), '--socket', str(self.socket), *words],
                            cwd=self.game_home, env=self.env, capture_output=True, text=True, timeout=timeout)
         data = json.loads(r.stdout or '{}')
         if r.returncode or data.get('error'):
             raise RuntimeError(f'{words}: {data}; {r.stderr}')
+        if pad_reply:
+            chat = data.get('chat') or []
+            if not chat:
+                raise RuntimeError(f'{words}: empty chat reply: {data}')
+            parsed = json.loads(chat[0])
+            if isinstance(parsed, dict) and parsed.get('error'):
+                raise RuntimeError(f'{words}: {parsed}')
+            return parsed
         return data
 
     def quit(self):
@@ -183,9 +198,9 @@ CASES = {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--game', type=Path, default=lab.cargo_target() / f'fast/horizon-client{EXE}')
-    parser.add_argument('--ctl', type=Path, default=lab.cargo_target() / f'fast/horizon-ctl{EXE}')
-    parser.add_argument('--resources', type=Path, default=ROOT / '.local/horizon-client/26.3')
+    parser.add_argument('--game', type=Path, default=lab.cargo_target() / f'fast/sunrise-official{EXE}')
+    parser.add_argument('--ctl', type=Path, default=lab.cargo_target() / f'fast/sunrise-ctl{EXE}')
+    parser.add_argument('--resources', type=Path, default=ROOT / '.local/sunrise-client/26.3')
     parser.add_argument('--only', nargs='*', choices=sorted(CASES), help='run only these cases')
     args = parser.parse_args()
     args.game, args.ctl, args.resources = args.game.resolve(), args.ctl.resolve(), args.resources.resolve()

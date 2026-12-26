@@ -66,19 +66,28 @@ impl Player {
     }
 }
 impl Accounts {
+    /// The profiles this build plays with: in the online build only Microsoft accounts, and no
+    /// offline name (`crate::OFFLINE`).
     pub fn players(&self) -> Vec<Player> {
         self.accounts
             .iter()
+            .filter(|a| crate::allowed(a))
             .cloned()
             .map(Player::Account)
-            .chain(self.offline.iter().cloned().map(Player::Offline))
+            .chain(
+                self.offline
+                    .iter()
+                    .filter(|_| crate::OFFLINE)
+                    .cloned()
+                    .map(Player::Offline),
+            )
             .collect()
     }
     pub fn player(&self) -> Option<Player> {
         self.selected().cloned().map(Player::Account).or_else(|| {
             self.offline_selected
                 .as_ref()
-                .filter(|n| self.offline.contains(n))
+                .filter(|n| crate::OFFLINE && self.offline.contains(n))
                 .cloned()
                 .map(Player::Offline)
         })
@@ -91,6 +100,9 @@ pub fn add_offline(dir: &Path, name: &str) -> Result<(), String> {
     add_offline_if(dir, name, &|| false)
 }
 pub fn add_offline_if(dir: &Path, name: &str, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if !crate::OFFLINE {
+        return Err(crate::ONLINE_ONLY.into());
+    }
     let name = name.trim();
     if !valid_offline_name(name) {
         return Err("starling.account.error.name_error".into());

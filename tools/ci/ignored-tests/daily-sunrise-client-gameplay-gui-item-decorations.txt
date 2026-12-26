@@ -1,0 +1,1 @@
+sunrise-client-gameplay game::client_side::inventory_slots_client::plain_stack_decorations_tests::plain_stack_decorations_fast_path_skips_only_plain_and_keeps_count_damage_cooldown lib daily child-process

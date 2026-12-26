@@ -6,11 +6,12 @@ import itertools
 import json
 import random
 
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab
-    import oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 CAMPFIRES = ['campfire', 'soul_campfire']
 FACINGS = ['north', 'south', 'west', 'east']
@@ -275,7 +276,7 @@ def main():
         'tag the stalactite branch needs) are bound from the pinned client jar the way a datapack load '
         'binds them, where a bare bootstrap leaves every tag empty.',
         sources=[lab.ROOT / 'tools/test_marker_particles_parity.py',
-                 lab.ROOT / 'crates/horizon-client/src/animate_tick.rs'], expected_lines=462960)
+                 lab.ROOT / 'crates/sunrise-client/src/animate_tick.rs'], expected_lines=462960)
 
 
 if __name__ == '__main__':

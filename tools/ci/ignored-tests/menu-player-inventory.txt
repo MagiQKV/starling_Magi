@@ -1,0 +1,5 @@
+sunrise-client cut_layout::game::server_side::native_menu_inventory_tests::menu_player_inventory_after_world_save_reload lib daily game-boot
+sunrise-client cut_layout::game::server_side::native_menu_inventory_tests::menu_player_inventory_transactions lib daily game-boot
+sunrise-client cut_layout::game::server_side::native_menu_inventory_tests::owner::a_hook_in_another_level_leaves_the_owners_inventory_and_drops_alone lib daily game-boot
+sunrise-client cut_layout::game::server_side::native_menu_inventory_tests::owner::a_non_owner_guest_in_another_level_keeps_their_stack_through_an_abort lib daily child-process
+sunrise-client cut_layout::game::server_side::native_menu_inventory_tests::owner::menu_clicked_moves_the_owners_hotbar_slot_and_cursor lib daily game-boot

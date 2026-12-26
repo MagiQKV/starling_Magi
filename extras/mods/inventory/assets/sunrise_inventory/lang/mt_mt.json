@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Kontrolli tat-tweaks tal-ġurdien",
+  "sunrise_inventory.category.sorting": "Issortja buttuni",
+  "sunrise_inventory.setting.mouse_tweaks": "Kontrolli tat-tweaks tal-ġurdien",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Id-drag bil-lemin tpoġġi waħda għal kull slot, id-drag tax-xellug jiġbor l-oġġett miżmuma, Shift + id-drag tax-xellug iċċaqlaq kull slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Scroll wheel iċċaqlaq oġġetti",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down jibgħat oġġett wieħed tal-islott fuq in-naħa l-oħra, up iġib wieħed lura.",
+  "sunrise_inventory.setting.sort": "Issortja buttuni",
+  "sunrise_inventory.setting.sort.tooltip": "Issortja l-inventarju, sniedaq, btieti, sniedaq ender u kaxxi shulker f'ordni ta 'tab kreattiv, għaqda munzelli.",
+  "sunrise_inventory.setting.sort_key": "Ċavetta Sort",
+  "sunrise_inventory.setting.sort_key.tooltip": "Issortja l-parti taħt il-cursor. Ikklikkja, imbagħad agħfas ċavetta; Il-ħarba tħollha."
+}

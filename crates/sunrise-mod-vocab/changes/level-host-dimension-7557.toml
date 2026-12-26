@@ -1,0 +1,3 @@
+ids = ["method:LevelHost::dimension"]
+why = "#7557: a level host now names the dimension of the level it belongs to, so a hook whose event carries no dimension (such as pre_remove_side_effects) can tell which dimension the call is in. GameLevel, LevelTicks, LevelView, FireOddsLevel, ReadLevel, SurvivalReadLevel and JournalLevelWrite answer Some(DimensionKey); a view with no dimension in scope (the friction and hit hooks) keeps None."
+migrate = "Nothing breaks: the method defaults to None. Where a level host belongs to one level, call level.dimension() for Option<DimensionKey> (comparable directly or via dim.id(host) when a Host is in scope); handle None for hooks whose view has no dimension."

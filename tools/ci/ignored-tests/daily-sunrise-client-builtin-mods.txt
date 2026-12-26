@@ -1,0 +1,1 @@
+sunrise-client-gameplay game::native_hooks::mod_settings_tests::start_mods_lists_builtin_mod_row_with_settings_and_config_screen lib daily child-process

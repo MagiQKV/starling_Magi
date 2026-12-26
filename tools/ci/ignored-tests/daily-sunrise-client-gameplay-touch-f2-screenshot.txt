@@ -1,0 +1,2 @@
+# An injected F2 (touch keyboard) queues a screenshot like a window F2 does, even with chat open.
+sunrise-client-gameplay game::client_side::native_client_input::tests::injected_f2_queues_a_screenshot_with_chat_open lib daily resources

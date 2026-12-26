@@ -3,7 +3,7 @@
 
 Java (VanillaTradingOracle) runs vanilla's villagers, wandering traders and
 MerchantMenu on a real flat server level; Rust (trading_fixture) runs
-horizon_client::merchant and the merchant kind of horizon_client::menu on the
+sunrise_client::merchant and the merchant kind of sunrise_client::menu on the
 same cases:
 
 - gen: offers of every profession at every level and villager type, and of
@@ -31,11 +31,11 @@ from pathlib import Path
 import platform
 import random
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 PROFESSIONS = ['armorer', 'butcher', 'cartographer', 'cleric', 'farmer', 'fisherman', 'fletcher', 'leatherworker',
                'librarian', 'mason', 'shepherd', 'toolsmith', 'weaponsmith']
@@ -183,6 +183,46 @@ def corpus(wants):
     cases.append('price b3 seed=5 v=fisherman:plains:1 gossip=major_positive:100 hero=4')
     cases.append('price b4 seed=5 v=shepherd:plains:1 gossip=major_positive:100 gossip=major_positive:100 '
                  'hero=1 uses=0:3 uses=1:3')
+    # A restock while the trading screen is open (the offers the screen shows are the live ones), before and
+    # after the screen closes: exhausted offers, the second restock of a day, a new day's demand catch-up,
+    # trades made in the screen first, and reputation / Hero of the Village prices refreshed by the restock.
+    pay = 'inv=0:minecraft:emerald*64,1:minecraft:paper*64,2:minecraft:wheat*64,3:minecraft:coal*64'
+    for k in range(int(os.environ.get('TRADING_RESTOCK_OPEN', '60'))):
+        m = spec(rng, rng.choice([1, 2, 3]))
+        trades = ','.join(f'select:{i},click:2:0:quick_move' for i in range(rng.randint(0, 3)))
+        times = [rng.choice([2000, 2401, 2600, 6000, 12001, 13000, 30000]) for _ in range(rng.randint(1, 3))]
+        steps = [trades] if trades else []
+        closed = rng.random() < 0.5
+        for i, t in enumerate(times):
+            if closed and i == 1:
+                steps.append('close')
+            steps.append(f'restock:{t}:{t // 24000 + rng.choice([0, 0, 1])}')
+            if rng.random() < 0.5:
+                steps.append('tick')
+        steps.append('close' if not closed else 'tick')
+        kv = [f'seed={rng.randrange(-2**63, 2**63)}', f'vseed={rng.randrange(-2**47, 2**47)}', f'v={m}', pay,
+              f'steps={",".join(steps)}', f'uses=0:{rng.randint(1, 12)}', f'uses=1:{rng.randint(1, 12)}',
+              f'demand=0:{rng.randint(-5, 20)}']
+        if rng.random() < 0.6:
+            kv.append(f'gossip={rng.choice(GOSSIP)}:{rng.randint(1, 100)}')
+        if rng.random() < 0.4:
+            kv.append(f'hero={rng.randrange(3)}')
+        if rng.random() < 0.5:
+            kv.append(f'lastrestock={rng.randrange(0, 40000)}')
+            kv.append(f'restocks={rng.randrange(3)}')
+        cases.append(f'trade o{k} ' + ' '.join(kv))
+    cases.append('trade o_a seed=3 vseed=1 v=farmer:plains:1 inv=0:minecraft:emerald*64 uses=0:12 uses=1:12 '
+                 'gossip=major_positive:100 hero=1 steps=restock:2000:0,close,restock:5000:0,tick')
+    # Signed Java int extremes, both price limits, and finite floats whose product overflows.
+    lo, hi = -(2**31), 2**31 - 1
+    for i, (base, uses, cap, demand, multiplier, special, delta, xp, start) in enumerate([
+        (3, hi, lo, hi, 1, hi, 1, hi, 1),
+        (1, lo, hi, lo, -1, lo, -1, lo, -1),
+        (7, hi, hi, lo, 3.4028235e38, 100, lo, hi, hi),
+        (12, 5, 3, hi, 1, 0, -hi, lo, lo),
+    ]):
+        cases.append(f'offer_int i{i} base={base} uses={uses} max={cap} demand={demand} '
+                     f'multiplier={multiplier} special={special} delta={delta} xp={xp} start={start}')
     return cases
 
 
@@ -197,9 +237,9 @@ def main():
         lab.prepare()
     lock, jars, libraries = base.verify_artifacts()
     resources = lab.RESOURCES
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaTradingOracle.java'
-    sources = [oracle, Path(__file__), lab.ROOT / 'crates/horizon-client/examples/probe/trading_fixture.rs',
-               lab.ROOT / 'crates/horizon-client/src/merchant.rs', lab.ROOT / 'crates/horizon-client/src/menu.rs']
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaTradingOracle.java'
+    sources = [oracle, Path(__file__), lab.ROOT / 'crates/sunrise-client/examples/probe/trading_fixture.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/merchant.rs', lab.ROOT / 'crates/sunrise-sim/src/menu.rs']
     tested = base.source_hashes([s for s in sources if s.exists()])
     inputs = build / 'inputs.txt'
     cases = corpus(wanted(resources))
@@ -216,7 +256,7 @@ def main():
             except subprocess.CalledProcessError:
                 log.flush()
                 raise SystemExit(f'{name} failed:\n' + path.read_text(errors='replace')[-4000:])
-    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/horizon/src/test/java'),
+    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/sunrise/src/test/java'),
          '-cp', str(jars['server']) + os.pathsep + deps, '-d', classes, oracle], 'compile-java')
     universe = build / 'universe'
     stamp = build / 'server.inputs'
@@ -224,7 +264,7 @@ def main():
              and stamp.read_text() == inputs.read_text())
     if not reuse:
         run(['java', '-Xmx2G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
-             'dev.horizonlab.parity.VanillaTradingOracle', inputs, build / 'server.txt', universe], 'server')
+             'dev.sunriselab.parity.VanillaTradingOracle', inputs, build / 'server.txt', universe], 'server')
         stamp.write_text(inputs.read_text())
     vanilla = (build / 'server.txt').read_text().splitlines()
     errors = [l for l in vanilla if ' error ' in l]
@@ -233,7 +273,7 @@ def main():
     if args.java_only:
         print(f'{len(vanilla)} oracle lines')
         return
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-client-lib', '--example', 'client_probe'], 'compile-rust')
     binary = lab.cargo_target() / 'fast/examples/client_probe'
     run([binary, 'trading_fixture', resources, inputs, build / 'server.txt', build / 'rust.txt'], 'rust')
     rust = (build / 'rust.txt').read_text().splitlines()

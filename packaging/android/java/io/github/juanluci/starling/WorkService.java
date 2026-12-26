@@ -14,7 +14,8 @@ import java.util.Map;
 
 /**
  * Keeps the game's process in the foreground, with a notification, while it waits for something
- * that happens outside it: the Microsoft sign-in in the browser, the game files downloading.
+ * that happens outside it: the Microsoft sign-in in the browser, the game files downloading or
+ * being prepared.
  * Many phones cut a background app's internet, or end it (battery and data savers, the maker's
  * own rules: a sign-in stopped with "Could not reach Microsoft"); a foreground service is spared
  * both. It runs while one reason holds it (StarlingActivity.keepWorking, from the game).

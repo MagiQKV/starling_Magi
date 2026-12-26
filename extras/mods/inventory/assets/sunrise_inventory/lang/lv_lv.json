@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks vadīklas",
+  "sunrise_inventory.category.sorting": "Kārtošanas pogas",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks vadīklas",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Ar peles labo pogu velciet vienu katrā slotā, velkot ar kreiso taustiņu, tiek apkopots aizturētais vienums, un Shift + vilkšana pa kreisi pārvieto katru slotu.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Ritināšanas ritenis pārvieto vienumus",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Uz leju nosūta vienu slota vienumu uz otru pusi, bet uz augšu - vienu atpakaļ.",
+  "sunrise_inventory.setting.sort": "Kārtošanas pogas",
+  "sunrise_inventory.setting.sort.tooltip": "Sakārto inventāru, lādes, mucas, ender lādes un shulker kastes radošā ciļņu secībā, apvienojot skursteņus.",
+  "sunrise_inventory.setting.sort_key": "Kārtošanas atslēga",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sakārto daļu zem kursora. Noklikšķiniet, pēc tam nospiediet taustiņu; Bēgšana to atraisa."
+}

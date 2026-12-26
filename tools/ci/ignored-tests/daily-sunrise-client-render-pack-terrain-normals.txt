@@ -1,0 +1,5 @@
+# Asset-free pixel assertions of a shaders/ pack's terrain normal on a renderer without flat draws as
+# packs load and unload, run on the daily GPU hosts under with_xvfb.py; the test re-runs itself in a
+# child process with throwaway homes. The case with flat section draws on and off is in
+# daily-sunrise-client-render-pack-flat-draws.txt.
+sunrise-client-render pack_terrain_normals_without_flat_draws test:pack_terrain_normals daily child-process

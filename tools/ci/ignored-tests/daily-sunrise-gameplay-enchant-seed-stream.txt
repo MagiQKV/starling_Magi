@@ -1,0 +1,3 @@
+# Daily row for #6705: an enchant draws the next seed from the player's own random.
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-gameplay game::server_side::lan_stations::enchant_turn_tests::an_enchant_draws_the_next_seed_from_the_players_own_random lib daily child-process

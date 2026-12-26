@@ -1,0 +1,3 @@
+sunrise-gameplay game::server_side::lan_actions_server::packets::stop_out_of_range_dig_tests::issue_7119_a_guest_turned_creative_keeps_its_dig_and_breaks_nothing_on_the_tick lib daily child-process
+sunrise-gameplay game::server_side::lan_actions_server::packets::stop_out_of_range_dig_tests::issue_7119_an_instant_start_arms_no_dig lib daily child-process
+sunrise-gameplay game::server_side::lan_actions_server::packets::stop_out_of_range_dig_tests::issue_7119_an_instant_start_keeps_an_earlier_dig lib daily child-process

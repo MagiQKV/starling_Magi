@@ -1,0 +1,9 @@
+ids = [
+    "fn:java_math::mth_sin",
+    "fn:java_math::mth_cos",
+]
+why = "Vanilla 26.3 net.minecraft.util.Mth.sin and Mth.cos read the 65,536-entry float sine table, and Mth.atan2 reads the 257-entry ASIN_TAB and COS_TAB tables. mod_api::mth now exposes them (sin, cos, atan2, DEG_TO_RAD, RAD_TO_DEG) over the shared sunrise_core::geometry::trig tables, so the two java_math re-exports of the same functions are removed instead of kept beside them."
+migrate = '''
+- Replace `mod_api::java_math::mth_sin` with `mod_api::mth::sin` and `mod_api::java_math::mth_cos` with `mod_api::mth::cos`. The arguments and results are the same.
+- Rebuild with the new SDK and refresh the native package's surface usage list.
+'''

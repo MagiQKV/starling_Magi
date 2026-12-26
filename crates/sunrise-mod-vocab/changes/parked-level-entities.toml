@@ -1,0 +1,8 @@
+ids = [
+    "handle:LevelRef::visit_entities_in_parked",
+    "handle:EntityRef::teleport_to_level",
+    "handle:EntityRef::discard",
+    "handle:EntityRef::remove",
+]
+why = "A mod can find and move the entities of a parked level in the same tick as its block writes there, as Applied Energistics 2's spatial storage does when it swaps a region with a plot of its `ae2:spatial_storage` level (`SpatialStorageHelper.swapRegions`, `CachedPlane`: `getEntitiesOfClass`, then a teleport per entity) (#6121). `LevelRef::visit_entities_in_parked(host, min, max, visit)` is vanilla 26.3's `server.getLevel(key).getEntities(...)` on any open server level, in place or parked: the entities `visit_entities_in` finds there, in its order, each with its position (`Entity.position`), the level put in place for the visit as `/execute in` does. `EntityRef::teleport_to_level`, `discard` and `remove` now take the handle of a parked level's entity and act in that level, as `EntityRef::kill` already did: a moved entity keeps its data and UUID (`Entity.teleportCrossDimension`). Outside a Host transaction only; inside one they refuse as before."
+migrate = "Nothing to change. A mod that waited for a parked level's own tick to move its entities can call `level.visit_entities_in_parked(host, min, max, &mut |entity, pos| ...)` to collect them, then `entity.teleport_to_level(host, dimension, pos, rotation)` or `entity.discard(host)` for each, outside a transaction. A parked entity's `discard` and `remove`, which answered false, now remove it."

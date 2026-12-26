@@ -1,11 +1,11 @@
 # The release
 
 Every SDK is the release `sdk-<build id>` of this repository, at
-`https://github.com/arismoko/horizon/releases/download/sdk-<build id>/<file>`. Its files:
+`https://github.com/sunrise-org/sunrise/releases/download/sdk-<build id>/<file>`. Its files:
 
 {{#sdk-assets}}
 
-The compiled slices exist once per [host](06-hosts.md); a file named `…-server.tar.xz` is the dedicated server's.
+The compiled slices exist once per [host](#hosts); a file named `…-server.tar.xz` is the dedicated server's.
 Everything else exists once per build. `.tar.xz` files are tar archives compressed with xz; `surface.json` is the
 file itself.
 
@@ -34,9 +34,9 @@ number, removing or redefining one changes it.
 | `build.game` | The vanilla version the build implements (`26.3`). |
 | `build.date` | The commit's date, `YYYY-MM-DD`, UTC. |
 | `build.nightly` | The Nightly name that ships this build, when one does. |
-| `package_format` | The prebuilt package's layout number. A reader takes only the number it was made for. |
+| `package_format` | The prebuilt package's layout number. Readers of compiled packages require a match. The [offline registry fit check](../registry-index.md#fit-on-stable-and-nightly) does not open compiled packages and does not need a match. |
 | `toolchain.rust` | The Rust release everything in the SDK was compiled with. |
-| `content_api` | The content manifest's version: the `api` key of `horizon-mod.toml`. |
+| `content_api` | The content manifest's version: the `api` key of `sunrise-mod.toml`. |
 | `surface.hash` | `surface.json`'s own hash: equal hashes, equal surface. |
 | `surface.previous` | The build id of the SDK published before this one, which it is compared with. Absent on the first. |
 | `surface.source` | That comparison in one word, its worst change: `identical`, `additive`, `conditional` or `breaking` ([classes](02-surface.md#what-a-change-is)). |
@@ -51,13 +51,46 @@ number, removing or redefining one changes it.
 The mod tool and the launcher check an SDK the same way, whatever the [base](03-in-a-project.md#mirrors-and-offline-use)
 it came from, and refuse it by name at the first step that fails:
 
-1. `SHA256SUMS` carries Horizon's signature for the tag `sdk-<build id>`. That signature never passes for a game
+1. `SHA256SUMS` carries Sunrise's signature for the tag `sdk-<build id>`. That signature never passes for a game
    release, and a game release's never passes for an SDK.
-2. `sdk.json` is the file those sums list, names this build, has a schema and package format the reader knows, and
-   lists only assets of known kinds and codecs under plain file names.
+2. `sdk.json` is the file those sums list, names this build, and has a schema and package format the reader knows.
+   Every asset names its kind once. For an asset of a known kind, the reader checks that its file name says what
+   the entry claims and that it knows its codec. An asset of a kind the reader doesn't know (a newer SDK's) is
+   left out unread, and a route that needs one is refused by name only when it is used.
 3. Every other file has the size and SHA-256 `sdk.json` gives, checked before it is decoded. An archive unpacks into
    a temporary folder, renamed into place only when every entry unpacked, and is refused past an unpacked size
    limit or for any entry that is not a plain file or folder inside it.
 
 An SDK newer than the launcher reads (its schema, package format or Rust) asks for a launcher update; one made with
 an older Rust than the launcher compiles with asks for a newer game build.
+
+## Hosts
+
+The compiled slices are built for these computers, the game's and, where listed, the dedicated server's:
+
+{{#sdk-hosts}}
+
+Building a native mod requires a matching prebuilt game slice. Sunrise does not publish game or SDK builds for
+Intel Macs, Windows on ARM or musl Linux. Dedicated server slices are available only for Linux x86-64.
+
+Authoring a mod can use the API source in `.sunrise/sdk/` on any host where Cargo runs. Running native
+`cargo sunrise-mod check` or `cargo sunrise-mod build` requires matching compiled SDK slices for the target host.
+
+## Retention
+
+An SDK release is never deleted whole. Pruning deletes only the assets whose `kind` in the release's signed
+`sdk.json` is `runtime`, `api` or `engine`. A pruned build keeps `sdk.json`, `surface.json`, `build-data.tar.xz`,
+`api-source.tar.xz`, `SHA256SUMS` and `SHA256SUMS.sig`, so for it:
+
+- `cargo sunrise-mod sdk diff` and `check --build`, and the launcher's fit test, keep working;
+- a mod project pinned to it still fetches its `.sunrise/sdk/`;
+- building a mod against it on a player's computer needs its compiled slices, which are gone.
+
+The set kept whole is every build a current or dated Nightly ships, and the ten newest other SDKs. Automatic pruning
+is not switched on yet: until it is, every published SDK stays whole. The policy, with how the kept set is computed,
+is in the release flow's
+[retention design](https://github.com/sunrise-org/sunrise/blob/main/docs/release-flow.md#prebuilt-sdk-retention-design-3011).
+Releases of the older `prebuilt-<sha>` form are outside it and removed by hand.
+
+The launcher keeps its own copies under its own rules ([Cache and disk](../../how-to/native-mods/04-what-the-launcher-does.md#cache-and-disk)):
+a build's small files are kept, so a mod's fit is told offline, and its compiled slices are evicted with the build.

@@ -1,4 +1,7 @@
 from pathlib import Path
+import argparse
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -10,6 +13,7 @@ import unittest
 from unittest import mock
 
 from tools import parity, parity_shard
+from tools.ci import parity_shards, parity_verdict
 
 
 class ParityRunnerTests(unittest.TestCase):
@@ -26,62 +30,100 @@ class ParityRunnerTests(unittest.TestCase):
                          [["example", "c", "fast", [], True]])
         self.assertEqual(parity.artifacts_of(["cargo", "build", "--example", "d"]), [["example", "d", "dev", [], True]])
 
+    def test_the_test_profile_builds_into_devs_folder(self):
+        # lab.parity_fixtures() builds sunrise-parity-fixtures with --profile test: its dep-info is under debug/.
+        self.assertEqual(parity.artifact_path("bin", "sunrise-parity-fixtures", "test"),
+                         parity.TARGET / "debug" / "sunrise-parity-fixtures")
+        self.assertEqual(parity.artifact_path("example", "probe", "fast"), parity.TARGET / "fast" / "examples" / "probe")
+
     def test_artifacts_keep_the_package_and_feature_selection(self):
         self.assertEqual(parity.artifacts_of(["cargo", "build", "--locked", "--profile=fast", "-j", "4", "--package",
-                                              "horizon-client", "--bins", "-F", "x"]),
-                         [["bins", "", "fast", ["-p", "horizon-client", "--features", "x"], False]])
-        self.assertEqual(parity.artifacts_of(["cargo", "build", "--release", "-p", "horizon-world", "--bin=horizon-world"]),
-                         [["bin", "horizon-world", "release", ["-p", "horizon-world"], False]])
+                                              "sunrise-client", "--bins", "-F", "x"]),
+                         [["bins", "", "fast", ["-p", "sunrise-client", "--features", "x"], False]])
+        self.assertEqual(parity.artifacts_of(["cargo", "build", "--release", "-p", "sunrise-world", "--bin=sunrise-world"]),
+                         [["bin", "sunrise-world", "release", ["-p", "sunrise-world"], False]])
+
+    def test_a_build_into_another_target_folder_is_rebuilt_there(self):
+        # lab.extras_game: a harness that tests an Extra builds the game with its extras into a folder of its own.
+        command = ["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-game", "-p", "sunrise-client-lib",
+                   "--bins", "--target-dir", ".local/parity-target/extras"]
+        artifacts = parity.artifacts_of(command)
+        self.assertEqual(artifacts, [["bins", "", "fast", ["-p", "sunrise-game", "-p", "sunrise-client-lib", "--target-dir",
+                                                           ".local/parity-target/extras"], False]])
+        self.assertEqual(parity.prebuild_commands(artifacts), [
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-game", "-p", "sunrise-client-lib",
+             "--target-dir", ".local/parity-target/extras", "--bins"]])
+
+    def test_a_game_build_recorded_without_its_variant_is_not_prebuilt(self):
+        # From before the harnesses named the vanilla build or the extras' folder: it would put the game with its
+        # extras where the vanilla harnesses run theirs.
+        old = parity.artifacts_of(["cargo", "build", "--profile", "fast", "-p", "sunrise-game", "--bin", "sunrise-client"])
+        vanilla = parity.artifacts_of(["cargo", "build", "--profile", "fast", "-p", "sunrise-game", "--bin", "sunrise-client",
+                                       "--no-default-features", "--features", "audio"])
+        official = parity.artifacts_of(["cargo", "build", "--profile", "fast", "-p", "sunrise-official", "--bins"])
+        world = parity.artifacts_of(["cargo", "build", "--release", "-p", "sunrise-world", "--bin", "sunrise-world"])
+        self.assertEqual(parity.prebuild_commands(old + official + vanilla + world), [
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-game", "--no-default-features", "--features",
+             "audio", "--bin", "sunrise-client"],
+            ["cargo", "build", "--locked", "--profile", "release", "-p", "sunrise-world", "--bin", "sunrise-world"],
+        ])
+
+    def test_a_build_into_another_checkouts_folder_is_not_prebuilt(self):
+        # frame_identity's base revision, built in a worktree of its own with the folder relative to it: from the
+        # repository root the same command would build this checkout's sources.
+        base = parity.artifacts_of(["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-game", "--bin",
+                                    "sunrise-client", "--target-dir", "../target-base"])
+        self.assertEqual(parity.prebuild_commands(base), [])
 
     def test_prebuild_follows_a_moved_target_without_losing_features(self):
-        selection = ["-p", "horizon-client", "--no-default-features", "--features", "horizon-client/rng-trace"]
+        selection = ["-p", "sunrise-client", "--no-default-features", "--features", "sunrise-client/rng-trace"]
         artifacts = [["example", "client_probe", "fast", selection, True],
-                     ["bin", "horizon-ctl", "fast", selection, False]]
-        packages = {("example", "client_probe"): "horizon-client-lib", ("bin", "horizon-ctl"): "horizon-client-lib"}
+                     ["bin", "sunrise-ctl", "fast", selection, False]]
+        packages = {("example", "client_probe"): "sunrise-client-lib", ("bin", "sunrise-ctl"): "sunrise-client-lib"}
         commands = parity.prebuild_commands(artifacts, packages)
         self.assertEqual(len(commands), 2)
         for command in commands:
             self.assertEqual(command[:5], ["cargo", "build", "--locked", "--profile", "fast"])
             self.assertEqual(command[5:5 + len(selection)], selection)
-            self.assertEqual(command[5 + len(selection):7 + len(selection)], ["-p", "horizon-client-lib"])
+            self.assertEqual(command[5 + len(selection):7 + len(selection)], ["-p", "sunrise-client-lib"])
         self.assertEqual(artifacts[0][3], selection)
 
     def test_old_broad_client_selections_include_the_moved_targets(self):
-        packages = {("bin", "horizon-client"): "horizon-client", ("bin", "horizon-ctl"): "horizon-client-lib",
-                    ("example", "client_probe"): "horizon-client-lib"}
+        packages = {("bin", "sunrise-client"): "sunrise-client", ("bin", "sunrise-ctl"): "sunrise-client-lib",
+                    ("example", "client_probe"): "sunrise-client-lib"}
         for flag in ["--bins", "--examples"]:
-            command = ["cargo", "build", "-p", "horizon-client", "--no-default-features", flag]
+            command = ["cargo", "build", "-p", "sunrise-client", "--no-default-features", flag]
             artifacts = parity.artifacts_of(command)
             before = [list(artifact[3]) for artifact in artifacts]
             self.assertEqual(parity.prebuild_commands(artifacts, packages),
-                             [["cargo", "build", "--locked", "--profile", "dev", "-p", "horizon-client",
-                               "--no-default-features", "-p", "horizon-client-lib", flag]])
+                             [["cargo", "build", "--locked", "--profile", "dev", "-p", "sunrise-client",
+                               "--no-default-features", "-p", "sunrise-client-lib", flag]])
             self.assertEqual([artifact[3] for artifact in artifacts], before)
 
     def test_prebuild_repeats_each_harness_selection(self):
         artifacts = [
-            *parity.artifacts_of(["cargo", "build", "--release", "-p", "horizon-world", "--example", "a"]),
-            *parity.artifacts_of(["cargo", "build", "--release", "-p", "horizon-world", "--example", "b"]),
-            *parity.artifacts_of(["cargo", "build", "--release", "-p", "horizon-world", "--bin", "horizon-world"]),
-            *parity.artifacts_of(["cargo", "build", "--release", "--bin", "horizon-world"]),
-            *parity.artifacts_of(["cargo", "run", "--profile", "fast", "-p", "horizon-client", "--example", "c"]),
-            *parity.artifacts_of(["cargo", "build", "--release", "-p", "horizon-world", "--example", "renamed"]),
+            *parity.artifacts_of(["cargo", "build", "--release", "-p", "sunrise-world", "--example", "a"]),
+            *parity.artifacts_of(["cargo", "build", "--release", "-p", "sunrise-world", "--example", "b"]),
+            *parity.artifacts_of(["cargo", "build", "--release", "-p", "sunrise-world", "--bin", "sunrise-world"]),
+            *parity.artifacts_of(["cargo", "build", "--release", "--bin", "sunrise-world"]),
+            *parity.artifacts_of(["cargo", "run", "--profile", "fast", "-p", "sunrise-client", "--example", "c"]),
+            *parity.artifacts_of(["cargo", "build", "--release", "-p", "sunrise-world", "--example", "renamed"]),
             ["example", "old", "release"],  # recorded before selections were kept: its own crate's -p
             ["example", "unknown", "release"],  # no longer in the workspace: left to its harness
         ]
-        packages = {("example", "a"): "horizon-world", ("example", "b"): "horizon-world", ("example", "c"): "horizon-client",
-                    ("bin", "horizon-world"): "horizon-world", ("example", "old"): "horizon-world"}
+        packages = {("example", "a"): "sunrise-world", ("example", "b"): "sunrise-world", ("example", "c"): "sunrise-client",
+                    ("bin", "sunrise-world"): "sunrise-world", ("example", "old"): "sunrise-world"}
         self.assertEqual(parity.prebuild_commands(artifacts, packages), [
-            ["cargo", "build", "--locked", "--profile", "fast", "-p", "horizon-client", "--example", "c"],
-            ["cargo", "build", "--locked", "--profile", "release", "--bin", "horizon-world"],
-            ["cargo", "build", "--locked", "--profile", "release", "-p", "horizon-world", "--bin", "horizon-world"],
-            ["cargo", "build", "--locked", "--profile", "release", "-p", "horizon-world", "--example", "a", "--example", "b",
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "sunrise-client", "--example", "c"],
+            ["cargo", "build", "--locked", "--profile", "release", "--bin", "sunrise-world"],
+            ["cargo", "build", "--locked", "--profile", "release", "-p", "sunrise-world", "--bin", "sunrise-world"],
+            ["cargo", "build", "--locked", "--profile", "release", "-p", "sunrise-world", "--example", "a", "--example", "b",
              "--example", "old"],
         ])
 
     def test_a_probe_binary_depends_only_on_the_probes_it_ran(self):
         commands = [["/t/release/examples/world_probe", "a_fixture", "/dir"],
-                    ["cargo", "run", "-p", "horizon-client", "--example", "client_probe", "--", "b_fixture"]]
+                    ["cargo", "run", "-p", "sunrise-client", "--example", "client_probe", "--", "b_fixture"]]
         self.assertEqual(parity.probes_run(commands), {"a_fixture", "b_fixture"})
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)):
             probe = Path(temp, "crates/w/examples/probe")
@@ -110,24 +152,24 @@ class ParityRunnerTests(unittest.TestCase):
         ]), {"a_fixture", "b_fixture"})
 
     def test_records_of_the_shared_probe_name_build_their_crates_probe(self):
-        record = {"dependencies": ["crates/horizon-world/examples/probe/a_fixture.rs", "crates/horizon-world/src/lib.rs"],
-                  "artifacts": [["example", "probe", "release", ["-p", "horizon-client"], True],
+        record = {"dependencies": ["crates/sunrise-world/examples/probe/a_fixture.rs", "crates/sunrise-world/src/lib.rs"],
+                  "artifacts": [["example", "probe", "release", ["-p", "sunrise-client"], True],
                                 ["example", "probe", "release"],  # no selection: the crate of its probe sources
-                                ["example", "probe", "release", ["-p", "horizon-core", "-p", "horizon-world"], True],
-                                ["bin", "horizon-world", "release", ["-p", "horizon-world"], False]]}
+                                ["example", "probe", "release", ["-p", "sunrise-core", "-p", "sunrise-world"], True],
+                                ["bin", "sunrise-world", "release", ["-p", "sunrise-world"], False]]}
         artifacts = parity.recorded_artifacts(record)
-        self.assertEqual(artifacts, [["example", "client_probe", "release", ["-p", "horizon-client"], True],
+        self.assertEqual(artifacts, [["example", "client_probe", "release", ["-p", "sunrise-client"], True],
                                      ["example", "world_probe", "release"],
-                                     ["example", "world_probe", "release", ["-p", "horizon-core", "-p", "horizon-world"], True],
-                                     ["bin", "horizon-world", "release", ["-p", "horizon-world"], False]])
-        packages = {("example", "client_probe"): "horizon-client", ("example", "world_probe"): "horizon-world",
-                    ("bin", "horizon-world"): "horizon-world"}
+                                     ["example", "world_probe", "release", ["-p", "sunrise-core", "-p", "sunrise-world"], True],
+                                     ["bin", "sunrise-world", "release", ["-p", "sunrise-world"], False]])
+        packages = {("example", "client_probe"): "sunrise-client", ("example", "world_probe"): "sunrise-world",
+                    ("bin", "sunrise-world"): "sunrise-world"}
         self.assertEqual(parity.prebuild_commands(artifacts, packages), [
-            ["cargo", "build", "--locked", "--profile", "release", "-p", "horizon-client", "--example", "client_probe"],
-            ["cargo", "build", "--locked", "--profile", "release", "-p", "horizon-core", "-p", "horizon-world",
+            ["cargo", "build", "--locked", "--profile", "release", "-p", "sunrise-client", "--example", "client_probe"],
+            ["cargo", "build", "--locked", "--profile", "release", "-p", "sunrise-core", "-p", "sunrise-world",
              "--example", "world_probe"],
-            ["cargo", "build", "--locked", "--profile", "release", "-p", "horizon-world", "--bin", "horizon-world"],
-            ["cargo", "build", "--locked", "--profile", "release", "-p", "horizon-world", "--example", "world_probe"],
+            ["cargo", "build", "--locked", "--profile", "release", "-p", "sunrise-world", "--bin", "sunrise-world"],
+            ["cargo", "build", "--locked", "--profile", "release", "-p", "sunrise-world", "--example", "world_probe"],
         ])
         self.assertEqual(parity.recorded_artifacts({"artifacts": [["example", "probe", "release"]]}),
                          [["example", "probe", "release"]])  # no crate to tell: left to its harness
@@ -148,7 +190,7 @@ class ParityRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)):
             source = Path(temp, "a.rs")
             source.write_text("one")
-            state = {"harnesses": {"x": {"status": "pass", "dependencies": ["a.rs"]}}, "hashes": {}}
+            state = {"harnesses": {"x": {"record_version": parity.RECORD_VERSION, "status": "pass", "dependencies": ["a.rs"]}}, "hashes": {}}
             hasher = parity.Hasher(state["hashes"])
             state["harnesses"]["x"]["key"] = parity.key(state["harnesses"]["x"], hasher, "env")
             self.assertFalse(parity.stale("x", state, hasher, "env"))
@@ -156,12 +198,31 @@ class ParityRunnerTests(unittest.TestCase):
             source.write_text("two!")
             self.assertTrue(parity.stale("x", state, hasher, "env"))
 
+    def test_an_unreadable_trace_is_an_error_and_a_missing_one_is_an_unkeyed_pass(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)):
+            script = Path(temp, "tools", "test_x_parity.py")
+            missing = parity.outcome("x", script, True, 1.0, Path(temp, "none.json"))
+            self.assertEqual((missing["status"], missing["dependencies"], missing["artifacts"]), ("pass", [], []))
+            cut = Path(temp, "cut.json")
+            cut.write_text('{"modules": [', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parity.outcome("x", script, True, 1.0, cut)
+
+    def test_a_damaged_reach_cache_is_an_error(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)), \
+                mock.patch.object(parity, "SHARED", Path(temp, "shared")):
+            Path(temp, "shared").mkdir()
+            Path(temp, "shared", "reach-cache.json").write_text("{not json", encoding="utf-8")
+            found = {"food": Path(temp, "tools", "test_food_parity.py")}
+            with self.assertRaises(ValueError):
+                parity.affected_harnesses(found, {"food": {"dependencies": ["crates/a.rs"]}}, {"crates/a.rs"})
+
     def test_a_change_affects_the_harnesses_that_depend_on_it(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)), \
                 mock.patch.object(parity, "SHARED", Path(temp, "shared")):
             found = {name: Path(temp, "tools", f"test_{name}_parity.py") for name in ("food", "light", "new")}
-            records = {"food": {"dependencies": ["crates/a.rs", "tools/lab.py"]},
-                       "light": {"dependencies": ["crates/lib.rs#keep:light"]}}
+            records = {"food": {"record_version": parity.RECORD_VERSION, "dependencies": ["crates/a.rs", "tools/lab.py"]},
+                       "light": {"record_version": parity.RECORD_VERSION, "dependencies": ["crates/lib.rs#keep:light"]}}
             self.assertEqual(parity.affected_harnesses(found, records, {"crates/a.rs"}), {"food", "new"})
             self.assertEqual(parity.affected_harnesses(found, records, {"crates/lib.rs"}), {"light", "new"})
             self.assertEqual(parity.affected_harnesses(found, records, {"tools/test_light_parity.py"}), {"light", "new"})
@@ -210,9 +271,9 @@ class ParityRunnerTests(unittest.TestCase):
         executor._log.assert_called_once()
 
     def test_a_hosts_excludes_are_skipped_when_it_runs_parity_itself(self):
-        config = {"hosts": {"playhorizon": {"exclude": {"remote_fireworks": "starved"}}, "macmini": {"exclude": {}}}}
+        config = {"hosts": {"playsunrise": {"exclude": {"remote_fireworks": "starved"}}, "macmini": {"exclude": {}}}}
         with mock.patch.object(parity.sys, "platform", "linux"):
-            self.assertEqual(parity.platform_skips(config, "playhorizon"), {"remote_fireworks": "starved"})
+            self.assertEqual(parity.platform_skips(config, "playsunrise"), {"remote_fireworks": "starved"})
             self.assertEqual(parity.platform_skips(config, "macmini"), {})
             self.assertEqual(parity.platform_skips(config, "elsewhere"), {})
 
@@ -220,6 +281,94 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(parity.named_only({"named_only": {"lan_integration": "slow"}}), {"lan_integration": "slow"})
         self.assertEqual(parity.named_only({}), {})
         self.assertIn("lan_integration", parity.named_only(parity.host_config()))
+
+    def test_the_daily_set_is_every_harness_except_named_only_and_their_shards(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(parity, "load_state", return_value={"hashes": {}, "harnesses": {}}), \
+                mock.patch.object(parity, "save_state"), mock.patch.object(parity, "exit_on_termination"), \
+                mock.patch.object(parity, "environment_key", return_value="test"), \
+                mock.patch.object(parity, "platform_skips", return_value={}), mock.patch("builtins.print"):
+            manifest = Path(temp, "selection.json")
+            found = parity.harnesses()
+            names = parity.named_only(parity.host_config())
+            self.assertLessEqual({"frame_identity", "command_exec"}, names.keys())
+            # Every row holds back a harness an automatic run would select: not a PARITY_MANUAL proof, which no run
+            # selects, nor a name that no longer exists.
+            self.assertLessEqual(names.keys(), {parity.base_name(name) for name in found})
+            expected = {name for name in found if parity.base_name(name) not in names}
+            for args, selected in ((["--all", "--skip-named-only"], expected), (["--all"], set(found)),
+                                   (["frame_identity"], {"frame_identity"})):
+                with self.subTest(args=args), mock.patch.object(
+                        sys, "argv", ["parity.py", *args, "--list", "--selection-file", str(manifest)]):
+                    self.assertEqual(parity.main(), 0)
+                    self.assertEqual(set(json.loads(manifest.read_text())), selected)
+
+    def test_the_planner_splits_sorted_labels_round_robin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            selection = Path(temp, "input.json")
+            selection.write_text(json.dumps(["wolf", "chest#2", "boat", "chest#1", "zombie"]))
+            out = Path(temp, "plan")
+            self.assertEqual(parity_shards.write_selection(selection, out, count=2), 2)
+            self.assertEqual(json.loads((out / "selection.json").read_text()),
+                             ["boat", "chest#1", "chest#2", "wolf", "zombie"])
+            self.assertEqual(json.loads((out / "bucket-0.json").read_text()), ["boat", "chest#2", "zombie"])
+            self.assertEqual(json.loads((out / "bucket-1.json").read_text()), ["chest#1", "wolf"])
+
+    def test_a_planned_share_runs_exactly_the_harnesses_it_names(self):
+        planned = ["boat", "chest#2", "wolf"]
+        found = dict.fromkeys([*planned, "chest#1", "zombie"])
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(parity, "harnesses", return_value=found), \
+                mock.patch.object(parity, "load_state", return_value={"hashes": {}, "harnesses": {}}), \
+                mock.patch.object(parity, "save_state"), mock.patch.object(parity, "exit_on_termination"), \
+                mock.patch.object(parity, "environment_key", return_value="test"), \
+                mock.patch.object(parity, "platform_skips", return_value={"chest": "worker exclusion"}), \
+                mock.patch.object(parity, "named_only", return_value={"wolf": "worker named-only"}), \
+                mock.patch.object(parity, "changed_harnesses", return_value={"zombie"}), mock.patch("builtins.print"):
+            manifest = Path(temp, "selection.json")
+            share = Path(temp, "bucket-0.json")
+            share.write_text(json.dumps(planned))
+            with mock.patch.object(sys, "argv", [
+                    "parity.py", "--all", "--skip-named-only", "--exclude", "boat", "--flake-check", "main",
+                    "--harness-file", str(share), "--list", "--selection-file", str(manifest)]):
+                self.assertEqual(parity.main(), 0)
+            self.assertEqual(json.loads(manifest.read_text()), planned)
+
+    def test_a_share_naming_a_harness_this_tree_lacks_is_refused(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(parity, "load_state", return_value={"hashes": {}, "harnesses": {}}), \
+                mock.patch.object(parity, "save_state"), mock.patch.object(parity, "exit_on_termination"), \
+                mock.patch.object(parity, "environment_key", return_value="test"), \
+                mock.patch.object(parity, "platform_skips", return_value={}), mock.patch("builtins.print"):
+            share = Path(temp, "bucket-0.json")
+            share.write_text(json.dumps(["food", "no_such_harness_in_this_tree"]))
+            with mock.patch.object(sys, "argv", ["parity.py", "--all", "--harness-file", str(share), "--list"]), \
+                    mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit):
+                    parity.main()
+
+    def test_only_a_whole_run_marks_the_run_finished(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(parity, "load_state", return_value={"hashes": {}, "harnesses": {}}), \
+                mock.patch.object(parity, "save_state"), mock.patch.object(parity, "exit_on_termination"), \
+                mock.patch.object(parity, "environment_key", return_value="test"), \
+                mock.patch.object(parity, "stale", return_value=False), \
+                mock.patch.object(parity, "platform_skips", return_value={}), mock.patch("builtins.print"):
+            marker = Path(temp, "last-run.json")
+            empty = Path(temp, "bucket-0.json")
+            empty.write_text("[]")
+            # Nothing to do: a whole run still records one for tools/gate.py.
+            with mock.patch.object(parity, "STATE_DIR", Path(temp)):
+                with mock.patch.dict(os.environ, PARITY_RUN_ID="whole"), \
+                        mock.patch.object(sys, "argv", ["parity.py"]):
+                    self.assertEqual(parity.main(), 0)
+                previous = marker.read_bytes()
+                self.assertEqual(json.loads(previous), {"run": "whole", "failed": []})
+                # A share must not overwrite the marker with its own run ID.
+                with mock.patch.dict(os.environ, PARITY_RUN_ID="share"), \
+                        mock.patch.object(sys, "argv", ["parity.py", "--harness-file", str(empty)]):
+                    self.assertEqual(parity.main(), 0)
+                self.assertEqual(marker.read_bytes(), previous)
 
     def test_a_pass_from_another_worktree_counts_only_for_the_same_content(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -229,7 +378,7 @@ class ParityRunnerTests(unittest.TestCase):
                 (root / "x.rs").write_text("same")
             with mock.patch.object(parity, "SHARED", shared):
                 with mock.patch.object(parity, "ROOT", elsewhere):
-                    record = {"status": "pass", "dependencies": ["x.rs"], "artifacts": []}
+                    record = {"record_version": parity.RECORD_VERSION, "status": "pass", "dependencies": ["x.rs"], "artifacts": []}
                     record["key"] = parity.key(record, parity.Hasher({}), "env")
                     parity.publish("x", record)
                 with mock.patch.object(parity, "ROOT", here):
@@ -253,6 +402,22 @@ class TraceTests(unittest.TestCase):
             commands = json.loads(trace.read_text(encoding="utf-8"))["commands"]
         self.assertIn(arguments, commands)
 
+    def test_a_cargo_run_in_another_checkout_is_not_recorded(self):
+        """frame_identity builds its base revision in a worktree of its own, with paths relative to it: the trace keeps
+        only the cargo runs made from the repository root, which the probe prebuild can repeat."""
+        here = ["/nonexistent/cargo", "build", "--target-dir", "here"]
+        there = ["/nonexistent/cargo", "build", "--target-dir", "../there"]
+        with tempfile.TemporaryDirectory() as tmp:
+            script, trace = Path(tmp) / "harness.py", Path(tmp) / "trace.json"
+            script.write_text("import subprocess\n"
+                              f"for arguments, cwd in (({here!r}, {str(parity.ROOT)!r}), ({there!r}, {tmp!r})):\n"
+                              "    try:\n        subprocess.run(arguments, cwd=cwd)\n"
+                              "    except OSError:\n        pass\n", encoding="utf-8")
+            subprocess.run([sys.executable, str(Path(parity.__file__)), "--trace", str(trace), str(script)], check=True)
+            commands = json.loads(trace.read_text(encoding="utf-8"))["commands"]
+        self.assertIn(here, commands)
+        self.assertNotIn(there, commands)
+
     @unittest.skipUnless(os.name == "nt", "Windows command lines")
     def test_a_windows_command_line_splits_into_its_arguments(self):
         for arguments in (["cargo", "build", "--profile", "fast"],
@@ -274,14 +439,103 @@ class DependencyPathTests(unittest.TestCase):
             trace = {"modules": [str(source)], "read": [], "commands": []}
             self.assertEqual(parity.dependencies(trace), (["crates/w/src/lib.rs"], []))
 
+    def test_a_rust_edit_selects_a_harness_that_ran_lib_tests(self):
+        # Cargo runs a `cargo test` binary itself, out of the trace's sight, and a crate's dep-info names only that
+        # crate's own files. An edit of the tested crate, or of a crate below it, must still select the harness, with
+        # narrowing on, also when the harness builds a probe that can't reach the test file.
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp).resolve()), \
+                mock.patch.object(parity, "TARGET", Path(temp).resolve() / "target-dir"), \
+                mock.patch.object(parity, "SHARED", Path(temp).resolve() / "shared"), \
+                mock.patch.object(parity, "STATE_DIR", Path(temp).resolve() / "state"):
+            root = Path(temp).resolve()
+            files = {
+                "crates/sunrise-sim/Cargo.toml": '[package]\nname = "sunrise-sim"\n[dependencies]\n'
+                                                 'sunrise-core = { path = "../sunrise-core" }\n',
+                "crates/sunrise-sim/src/lib.rs": "mod mobs;\n#[cfg(test)]\nmod mobs_tests;\n",
+                "crates/sunrise-sim/src/mobs.rs": "pub fn turn() {}\n",
+                "crates/sunrise-sim/src/mobs_tests.rs": "#[test]\nfn it_turns() { crate::mobs::turn(); }\n",
+                "crates/sunrise-core/Cargo.toml": '[package]\nname = "sunrise-core"\n',
+                "crates/sunrise-core/src/lib.rs": "pub fn core() {}\n",
+                "crates/probes/Cargo.toml": '[package]\nname = "probes"\n',
+                "crates/probes/src/lib.rs": "pub fn probe() {}\n",
+                "crates/probes/examples/probe_x.rs": "fn main() { probes::probe(); }\n",
+                "crates/other/Cargo.toml": '[package]\nname = "other"\n',
+                "crates/other/src/lib.rs": "pub fn other() {}\n",
+                "crates/sunrise-client-lib/Cargo.toml": '[package]\nname = "sunrise-client-lib"\n[lib]\n'
+                                                        'path = "../sunrise-client/src/client_lib.rs"\n',
+                "crates/sunrise-client/Cargo.toml": '[package]\nname = "sunrise-client"\n[dependencies]\n'
+                                                    'sunrise-core = { path = "../sunrise-core" }\n',
+                "crates/sunrise-client/src/client_lib.rs": "mod net;\n",
+                "crates/sunrise-client/src/net.rs": "pub fn login() {}\n",
+                "crates/sunrise-client/tests/fixtures/cases.json": "[]\n",
+                "tools/test_libtest_parity.py": "", "tools/test_mixed_parity.py": "", "tools/test_clientlib_parity.py": "",
+            }
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            deps = parity.TARGET / "debug" / "deps"
+            deps.mkdir(parents=True)
+            # A test's include_str! of a data file in another crate's folder names it, not that crate's code.
+            sim = [root / "crates/sunrise-sim/src" / name for name in ("lib.rs", "mobs.rs", "mobs_tests.rs")] + [
+                root / "crates/sunrise-client/tests/fixtures/cases.json"]
+            (deps / "sunrise_sim-0123abcd.d").write_text(f"{deps}/sunrise_sim-0123abcd: {' '.join(map(str, sim))}\n")
+            examples = parity.TARGET / "debug" / "examples"
+            examples.mkdir(parents=True)
+            (examples / "probe_x.d").write_text(f"{examples}/probe_x: {root}/crates/probes/examples/probe_x.rs "
+                                                f"{root}/crates/probes/src/lib.rs\n")
+            libtest = ["cargo", "test", "--locked", "-p", "sunrise-sim", "--lib", "--", "mobs_tests::it_turns", "--exact"]
+            traces = {"libtest": [libtest],
+                      "mixed": [["cargo", "build", "-p", "probes", "--example", "probe_x"],
+                                [str(examples / "probe_x")], libtest],
+                      # A library whose sources sit in another package's folder, and no dep-info of its own yet.
+                      "clientlib": [["cargo", "test", "-p", "sunrise-client-lib", "--lib", "--", "net::tests::x"]]}
+            crates = {"libtest": ["sunrise-core", "sunrise-sim"], "mixed": ["sunrise-core", "sunrise-sim"],
+                      "clientlib": ["sunrise-client", "sunrise-client-lib", "sunrise-core"]}
+            found, records = {}, {}
+            for name, commands in traces.items():
+                found[name] = root / f"tools/test_{name}_parity.py"
+                trace = root / f"{name}.trace.json"
+                trace.write_text(json.dumps({"modules": [], "read": [], "commands": commands}))
+                warnings = io.StringIO()
+                with contextlib.redirect_stderr(warnings):
+                    records[name] = parity.outcome(name, found[name], False, 1.0, trace)  # its record, not its outputs
+                self.assertEqual(records[name]["libtest_crates"], crates[name])
+                self.assertIn("crates/sunrise-core/src/lib.rs", records[name]["dependencies"])
+                self.assertEqual("no dep-info for sunrise-client-lib" in warnings.getvalue(), name == "clientlib")
+            for changed, selected in (("crates/sunrise-sim/src/mobs_tests.rs", {"libtest", "mixed"}),
+                                      ("crates/sunrise-core/src/lib.rs", {"libtest", "mixed", "clientlib"}),
+                                      ("crates/sunrise-client/src/net.rs", {"clientlib"}),
+                                      ("crates/sunrise-client/tests/fixtures/cases.json", {"libtest", "mixed", "clientlib"}),
+                                      ("crates/other/src/lib.rs", set())):
+                with self.subTest(changed):
+                    self.assertEqual(parity.affected_harnesses(found, records, {changed}), selected)
+
+    def test_a_record_of_another_version_is_no_pass_and_selects_its_harness(self):
+        # A pass recorded before lib-test harnesses listed their crates must run again once, not stay current.
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp).resolve()), \
+                mock.patch.object(parity, "SHARED", Path(temp).resolve() / "shared"):
+            root = Path(temp).resolve()
+            (root / "a.rs").write_text("")
+            for version, stale in ((None, True), (parity.RECORD_VERSION - 1, True), (parity.RECORD_VERSION, False)):
+                with self.subTest(version):
+                    record = {"status": "pass", "dependencies": ["a.rs"], "artifacts": []}
+                    if version is not None:
+                        record["record_version"] = version
+                    hasher = parity.Hasher({})
+                    record["key"] = parity.key(record, hasher, "env")
+                    state = {"harnesses": {"x": record}, "hashes": {}}
+                    self.assertEqual(parity.stale("x", state, hasher, "env"), stale)
+                    self.assertEqual(parity.affected_harnesses({"x": root / "tools/test_x_parity.py"}, {"x": record},
+                                                               {"unrelated.txt"}, reach=False), {"x"} if stale else set())
+
     def test_legacy_local_and_shared_paths_select_without_rewriting_records(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)), \
                 mock.patch.object(parity, "SHARED", Path(temp, "shared")):
             root = Path(temp)
             found = {name: root / "tools" / f"test_{name}_parity.py" for name in ("local", "shared", "empty")}
-            record = {"dependencies": [r"crates\w\src\lib.rs#keep:used"], "key": "recorded-content-key"}
+            record = {"record_version": parity.RECORD_VERSION, "dependencies": [r"crates\w\src\lib.rs#keep:used"], "key": "recorded-content-key"}
             local = root / "state.json"
-            local.write_text(json.dumps({"local": record, "empty": {"dependencies": []}}), encoding="utf-8")
+            local.write_text(json.dumps({"local": record, "empty": {"record_version": parity.RECORD_VERSION, "dependencies": []}}), encoding="utf-8")
             shared = parity.SHARED / "dependencies/shared.json"
             shared.parent.mkdir(parents=True)
             shared.write_text(json.dumps(record), encoding="utf-8")
@@ -290,14 +544,72 @@ class DependencyPathTests(unittest.TestCase):
             self.assertEqual(parity.affected_harnesses(found, records, {"crates/w/src/lib.rs"}, reach=False),
                              {"local", "shared"})
             self.assertEqual(parity.affected_harnesses(found, records, {"crates/w/src/other.rs"}, reach=False), set())
-            self.assertEqual(records, {"local": record, "empty": {"dependencies": []}})
+            self.assertEqual(records, {"local": record, "empty": {"record_version": parity.RECORD_VERSION, "dependencies": []}})
             self.assertEqual((local.read_bytes(), shared.read_bytes()), before)
+
+    def test_fixture_fallback_selects_and_runs_past_old_and_incomplete_passes(self):
+        # Two variants of the fixtures program, each with its own owners: the client one, and a second one with
+        # fewer, as a variant the mapping may name.
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)), \
+                mock.patch.object(parity, "SHARED", Path(temp, "shared")), \
+                mock.patch.object(parity, "STATE_DIR", Path(temp, "state")), \
+                mock.patch.dict(parity.FIXTURE_VARIANTS, {f"{parity.FIXTURE_BINARY}-no-default-features": "lean"}):
+            root = Path(temp)
+            marker = root / "crates/sunrise-mod-api-gen/source-layout"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("split")
+            owners = ["fixture-common", "fixture-server", "fixture-client"]
+            paths = {owner: f"crates/{owner}/src/lib.rs" for owner in owners}
+            dispatcher = "crates/sunrise-parity-fixtures/src/main.rs"
+            for path in (*paths.values(), dispatcher):
+                (root / path).parent.mkdir(parents=True)
+                (root / path).write_text("fn run() {}")
+            mapping = root / parity.FIXTURE_ROOTS
+            mapping.parent.mkdir(parents=True)
+            roles = {
+                "lean": {"packages": owners[:2], "dispatcher": dispatcher, "inputs": [],
+                         "fixtures": {"legacy::serve": paths["fixture-server"]}},
+                "client": {"packages": owners, "dispatcher": dispatcher, "inputs": [],
+                           "fixtures": {"legacy::render": paths["fixture-client"]}},
+            }
+            mapping.write_text(json.dumps({"version": parity.FIXTURE_RECORD_VERSION, "variants": roles}))
+            found = {name: root / f"tools/test_{name}.py" for name in roles}
+            hasher = lambda path: path.read_text() if path.is_file() else "missing"
+            records = {}
+            for variant, suffix, selector in (("lean", "no-default-features", "legacy::serve"),
+                                              ("client", "client", "legacy::render")):
+                record = {"record_version": parity.RECORD_VERSION, "status": "pass", "fixture_record_version": parity.FIXTURE_RECORD_VERSION,
+                          "fixture_ownership": True, "fixture_runs": parity.fixture_runs([
+                              [f"sunrise-parity-fixtures-{suffix}", selector, "--exact"],
+                          ]), "dependencies": [], "artifacts": []}
+                coverage = parity.fixture_coverage(record, roles)
+                self.assertIn(roles[variant]["fixtures"][selector], coverage[1])
+                record["dependencies"] = sorted(parity.fixture_inputs(coverage))
+                record["key"] = parity.key(record, hasher, "fixture")
+                records[variant] = record
+                self.assertFalse(parity.stale(variant, {"harnesses": records}, hasher, "fixture"))
+
+            added = "crates/fixture-common/src/new_mount.rs"
+            (root / added).write_text("pub fn reached_indirectly() {}")
+            self.assertEqual(parity.affected_harnesses(found, records, {added}, reach=False), set(found))
+            for variant in found:
+                self.assertTrue(parity.stale(variant, {"harnesses": records}, hasher, "fixture"))
+
+            old = {"record_version": parity.RECORD_VERSION, "status": "pass", "dependencies": [paths["fixture-common"]], "artifacts": []}
+            old["key"] = parity.key(old, hasher, "fixture")
+            parity.publish("lean", old)
+            self.assertTrue(parity.stale("lean", {"harnesses": {}}, hasher, "fixture"))
+            records["lean"] = old
+            self.assertEqual(parity.affected_harnesses(found, records, {added}, reach=False), set(found))
+            client_change = {paths["fixture-client"]}
+            self.assertEqual(parity.affected_harnesses(found, records, client_change, reach=False),
+                             {"client", "lean"})
 
     def test_changed_probes_and_oracles_accept_legacy_separators(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)):
             found = {"probe": Path(temp, "tools/test_probe_parity.py")}
             for path in ("crates/w/examples/probe.rs", "crates/w/src/bin/probe.rs",
-                         "mods/horizon/src/test/java/Oracle.java"):
+                         "mods/sunrise/src/test/java/Oracle.java"):
                 with self.subTest(path=path), mock.patch.object(parity, "changed_files", return_value={path}):
                     records = {"probe": {"dependencies": [path.replace("/", "\\")]}}
                     self.assertEqual(parity.changed_harnesses(found, records, "main"), {"probe"})
@@ -311,12 +623,12 @@ class DependencyPathTests(unittest.TestCase):
                 mock.patch.object(parity, "STATE_DIR", Path(temp, "state")):
             root = Path(temp)
             files = {
-                "crates/horizon-world/Cargo.toml": '[package]\nname = "horizon-world"\n'
+                "crates/sunrise-world/Cargo.toml": '[package]\nname = "sunrise-world"\n'
                                                    '\n[[example]]\nname = "world_probe"\npath = "examples/probe.rs"\n',
-                "crates/horizon-world/src/lib.rs": "pub mod used;\npub mod unused;\n",
-                "crates/horizon-world/src/used.rs": "pub fn f() {}\n",
-                "crates/horizon-world/src/unused.rs": "pub fn f() {}\n",
-                "crates/horizon-world/examples/probe.rs": "fn main() { horizon_world::used::f(); }\n",
+                "crates/sunrise-world/src/lib.rs": "pub mod used;\npub mod unused;\n",
+                "crates/sunrise-world/src/used.rs": "pub fn f() {}\n",
+                "crates/sunrise-world/src/unused.rs": "pub fn f() {}\n",
+                "crates/sunrise-world/examples/probe.rs": "fn main() { sunrise_world::used::f(); }\n",
             }
             for path, text in files.items():
                 target = root / path
@@ -324,10 +636,10 @@ class DependencyPathTests(unittest.TestCase):
                 target.write_text(text, encoding="utf-8")
             dependencies = [path.replace("/", "\\") for path in files]
             dependencies[1] += "#keep:used"
-            record = {"dependencies": dependencies, "artifacts": [["example", "probe", "release"]]}
+            record = {"record_version": parity.RECORD_VERSION, "dependencies": dependencies, "artifacts": [["example", "probe", "release"]]}
             found = {"probe": root / "tools/test_probe_parity.py"}
-            for path, expected in (("crates/horizon-world/src/used.rs", {"probe"}),
-                                   ("crates/horizon-world/src/unused.rs", set())):
+            for path, expected in (("crates/sunrise-world/src/used.rs", {"probe"}),
+                                   ("crates/sunrise-world/src/unused.rs", set())):
                 with self.subTest(path=path):
                     self.assertEqual(parity.affected_harnesses(found, {"probe": record}, {path}), expected)
             self.assertEqual(record["dependencies"], dependencies)
@@ -441,13 +753,18 @@ class OracleReuseTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.bin, self.shim = root / "bin", root / "shim"
         self.bin.mkdir(); self.shim.mkdir()
-        # A fake oracle: copies its input to its output and counts its runs.
+        # A fake oracle: copies its input (or the JDK release marker) to its output and counts its runs.
         fake = self.bin / "java"
         fake.write_text(f"#!{sys.executable}\nimport sys, pathlib\n"
                         "runs = pathlib.Path(sys.argv[1]).parent / 'runs'\n"
                         "runs.write_text(str(int(runs.read_text() or 0) + 1) if runs.exists() else '1')\n"
-                        "pathlib.Path(sys.argv[2]).write_text(pathlib.Path(sys.argv[1]).read_text())\nprint('done')\n")
+                        "source = pathlib.Path(sys.argv[1])\n"
+                        "if '--emit-release' in sys.argv[3:]:\n"
+                        "    source = pathlib.Path(__file__).resolve().parent.parent / 'release'\n"
+                        "pathlib.Path(sys.argv[2]).write_bytes(source.read_bytes())\nprint('done')\n")
         fake.chmod(0o755)
+        # bin's parent is the fake launcher's JDK home (JAVA_HOME below); an update in place changes its release file.
+        (root / "release").write_text('JAVA_VERSION="25.0.1"\n')
         (self.shim / "java").symlink_to(Path(parity.__file__).with_name("parity_shim.py"))
         self.input, self.output = root / "work" / "in.txt", root / "work" / "out.txt"
         self.input.parent.mkdir()
@@ -459,17 +776,56 @@ class OracleReuseTests(unittest.TestCase):
         (python / "python3").symlink_to(sys.executable)
         self.python = sys.executable
         self.env = dict(os.environ, PATH=f"{self.shim}:{self.bin}:{python}", PARITY_SHIM_REAL_PATH=str(self.bin),
-                        PARITY_SHIM_CACHE=str(root / "cache"))
+                        PARITY_SHIM_CACHE=str(root / "cache"), JAVA_HOME=str(root))
         self.subprocess = subprocess
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def oracle(self):
-        result = self.subprocess.run(["java", str(self.input), str(self.output)], env=self.env, capture_output=True, text=True,
-                                     stdin=self.subprocess.DEVNULL, check=True)
+    def oracle(self, *options):
+        result = self.subprocess.run(["java", str(self.input), str(self.output), *options], env=self.env,
+                                     capture_output=True, text=True, stdin=self.subprocess.DEVNULL, check=True)
         self.assertEqual(result.stdout, "done\n")
         return int((self.input.parent / "runs").read_text())
+
+    def test_cold_cache_setup_holds_the_setup_lock(self):
+        import hashlib
+        import sqlite3
+        from tools import file_lock, parity_shim
+
+        cache = Path(self.env["PARITY_SHIM_CACHE"])
+
+        def held():
+            # A second open file description conflicts with the shim's flock even in this process.
+            with (cache / "hashes.lock").open("a+b") as other:
+                return not file_lock.lock(other, wait=False)
+
+        during = []
+
+        class Probed:
+            def __init__(self, db):
+                self.db = db
+
+            def execute(self, *args):
+                during.append(held())
+                return self.db.execute(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.db, name)
+
+        connect = sqlite3.connect
+
+        def probed_connect(*args, **kwargs):
+            during.append(held())
+            return Probed(connect(*args, **kwargs))
+
+        with mock.patch.object(parity_shim, "CACHE", cache), mock.patch.object(sqlite3, "connect", probed_connect):
+            hashes = parity_shim.Hashes()
+        # The connect, the switch to WAL and the create table all run under the lock.
+        self.assertEqual(during, [True, True, True])
+        self.assertFalse(held())
+        with contextlib.closing(hashes.db.db):
+            self.assertEqual(hashes.file(str(self.input)), hashlib.sha256(b"a").hexdigest())
 
     def test_reuses_until_an_input_or_output_changes(self):
         self.assertEqual(self.oracle(), 1)
@@ -483,10 +839,101 @@ class OracleReuseTests(unittest.TestCase):
         self.assertEqual(self.oracle(), 3)
         self.assertEqual(self.output.read_text(), "b")
 
+    def test_a_new_checkout_replays_a_run_from_the_keep(self):
+        import shutil
+        keep = self.bin.parent / "keep"
+        self.env["PARITY_ORACLE_KEEP"] = str(keep)
+        self.assertEqual(self.oracle(), 1)
+        # A new checkout: no record of its own, no outputs.
+        shutil.rmtree(self.env["PARITY_SHIM_CACHE"])
+        self.output.unlink()
+        self.input.write_text("a")
+        self.assertEqual(self.oracle(), 1)  # replayed from the keep, stdout included
+        self.assertEqual(self.output.read_text(), "a")
+        self.assertEqual(self.oracle(), 1)  # and then from its own record
+        shutil.rmtree(self.env["PARITY_SHIM_CACHE"])
+        self.output.unlink()
+        self.input.write_text("b")
+        self.assertEqual(self.oracle(), 2)
+        self.assertEqual(self.output.read_text(), "b")
+        self.assertEqual(len([entry for entry in keep.glob("??/*") if not entry.name.startswith(".")]), 2)
+
+    def new_checkout(self):
+        import shutil
+        shutil.rmtree(self.env["PARITY_SHIM_CACHE"], ignore_errors=True)
+        self.output.unlink()
+
+    def test_a_kept_run_is_not_replayed_for_another_jdk_or_jvm_options(self):
+        keep = self.bin.parent / "keep"
+        self.env["PARITY_ORACLE_KEEP"] = str(keep)
+        # The fake launcher's JDK home is bin's parent; an update in place changes its release file.
+        release = self.bin.parent / "release"
+        release.write_text('JAVA_VERSION="25.0.1"\n')
+        self.assertEqual(self.oracle(), 1)
+        self.new_checkout()
+        release.write_text('JAVA_VERSION="25.0.2"\n')
+        self.assertEqual(self.oracle(), 2)
+        self.new_checkout()
+        self.env["JAVA_TOOL_OPTIONS"] = "-Dsunrise.seed=2"
+        self.assertEqual(self.oracle(), 3)
+        self.new_checkout()
+        self.assertEqual(self.oracle(), 3)  # the same JDK and options as the last run: replayed
+
+    def test_with_a_keep_an_update_of_the_jdk_in_place_replays_nothing_from_the_checkout_either(self):
+        self.env["PARITY_ORACLE_KEEP"] = str(self.bin.parent / "keep")
+        self.assertEqual(self.oracle("--emit-release"), 1)
+        self.assertEqual(self.oracle("--emit-release"), 1)
+        self.assertEqual(self.output.read_bytes(), b'JAVA_VERSION="25.0.1"\n')
+        updated = b'JAVA_VERSION="25.0.10"\n'
+        (self.bin.parent / "release").write_bytes(updated)
+        self.assertEqual(self.oracle("--emit-release"), 2)  # warm: the checkout's own record was of the old JDK
+        self.assertEqual(self.output.read_bytes(), updated)
+
+    def test_with_a_keep_a_launcher_linked_out_of_the_jdk_is_never_reused(self):
+        import os
+        from tools import parity_shim
+        home = self.bin.parent / "jdk"
+        (home / "bin").mkdir(parents=True)
+        (home / "bin" / "java").symlink_to(self.bin / "java")  # resolves outside $JAVA_HOME/bin
+        with mock.patch.dict(os.environ, JAVA_HOME=str(home)):
+            self.assertFalse(parity_shim.direct_jdk(str(home / "bin" / "java"), "java"))
+        with mock.patch.dict(os.environ, JAVA_HOME=str(self.bin.parent)):
+            self.assertTrue(parity_shim.direct_jdk(str(self.bin / "java"), "java"))
+
+    def test_a_file_named_through_an_oracle_variable_is_an_input(self):
+        keep = self.bin.parent / "keep"
+        self.env["PARITY_ORACLE_KEEP"] = str(keep)
+        order = self.bin.parent / "order.txt"
+        order.write_text("first")
+        self.env["SUNRISE_ORDER"] = str(order)
+        self.assertEqual(self.oracle(), 1)
+        self.assertEqual(self.oracle(), 1)
+        # The same argv, other bytes behind the variable: neither tier replays.
+        order.write_text("second")
+        self.assertEqual(self.oracle(), 2)
+        self.new_checkout()
+        order.write_text("first")
+        self.assertEqual(self.oracle(), 2)  # the first run's bytes again: replayed from the keep
+        self.new_checkout()
+        order.write_text("third")
+        self.assertEqual(self.oracle(), 3)
+
+    def test_a_damaged_kept_run_runs_the_oracle_and_writes_nothing_of_it(self):
+        keep = self.bin.parent / "keep"
+        self.env["PARITY_ORACLE_KEEP"] = str(keep)
+        self.assertEqual(self.oracle(), 1)
+        entry = next(entry for entry in keep.glob("??/*") if not entry.name.startswith("."))
+        (entry / "stdout").unlink()
+        (entry / "files" / "0").write_text("kept output")
+        self.new_checkout()
+        self.assertEqual(self.oracle(), 2)
+        self.assertEqual(self.output.read_text(), "a")
+        self.assertEqual([path.name for path in self.output.parent.iterdir() if "restore" in path.name], [])
+
     def wrapper(self, folder, put_the_shim_back=False):
         """A `java` that runs the first other `java` on PATH, as JDK selectors and build wrappers do. It stops
         itself after a few rounds, so a shim that loops fails this test instead of filling the machine."""
-        folder.mkdir()
+        folder.mkdir(parents=True)
         path = f"os.environ['PATH'] = {str(self.shim)!r} + os.pathsep + os.environ['PATH']\n" if put_the_shim_back else ""
         (folder / "java").write_text(
             f"#!{self.python}\nimport os, sys, shutil\nfrom pathlib import Path\n"
@@ -507,6 +954,26 @@ class OracleReuseTests(unittest.TestCase):
         self.assertEqual(self.oracle(), 1)
         self.assertEqual(self.oracle(), 1)
 
+    def test_with_a_keep_a_run_through_a_wrapper_is_never_reused(self):
+        # A JDK selector in front of $JAVA_HOME's JDK: the JDK behind it changes while the wrapper's file stays the same.
+        keep = self.bin.parent / "keep"
+        wrapper = self.bin.parent / "selector" / "bin"
+        self.wrapper(wrapper)
+        (wrapper.parent / "release").write_text('JAVA_VERSION="selector"\n')
+        self.env["PATH"] = f"{self.shim}:{wrapper}:{self.bin}:{self.bin.parent / 'python'}"
+        self.env["PARITY_SHIM_REAL_PATH"] = f"{wrapper}:{self.bin}"
+        self.env.pop("PARITY_ORACLE_KEEP", None)
+        self.assertEqual(self.oracle(), 1)
+        self.assertEqual(self.oracle(), 1)  # the selector populated the checkout's cache without the keep
+        self.env["PARITY_ORACLE_KEEP"] = str(keep)
+        (self.bin.parent / "release").write_text('JAVA_VERSION="25.0.2"\n')
+        self.assertEqual(self.oracle(), 2)  # warm: the checkout's own record replays nothing either
+        self.new_checkout()
+        (self.bin.parent / "release").write_text('JAVA_VERSION="25.0.3"\n')
+        self.assertEqual(self.oracle(), 3)  # cold: nothing of the earlier JDKs replayed from the keep
+        self.assertEqual(self.output.read_text(), "a")
+        self.assertEqual(list(keep.glob("??/*")), [])
+
     def test_a_wrapper_that_puts_the_shim_back_stops_with_a_reason(self):
         wrapper = self.bin.parent / "wrapper"
         self.wrapper(wrapper, put_the_shim_back=True)
@@ -521,6 +988,151 @@ class OracleReuseTests(unittest.TestCase):
         from tools import parity_shim
         with mock.patch.dict(os.environ, PARITY_SHIM_REAL_PATH=f"{self.shim}:{self.bin}"):
             self.assertEqual(Path(parity_shim.real("java")), self.bin / "java")
+
+
+class OracleKeepTests(unittest.TestCase):
+    def test_pruning_drops_old_runs_then_the_least_recently_used(self):
+        import os, time
+        with tempfile.TemporaryDirectory() as tmp:
+            keep, now = Path(tmp), time.time()
+            def entry(name, age, size):
+                (keep / "ab" / name).mkdir(parents=True)
+                (keep / "ab" / name / "stdout").write_bytes(b"x" * size)
+                os.utime(keep / "ab" / name, (now - age, now - age))
+            entry("old", 15 * 86400, 1)
+            entry(".killed-writer.tmp", 2 * 86400, 1)
+            entry(".being-written.tmp", 60, 1)
+            entry("used-long-ago", 3600, 8)
+            entry("used-lately", 60, 8)
+            # Within the budget, only age decides.
+            with mock.patch.object(parity, "ORACLE_KEEP_BUDGET", 100):
+                parity.prune_oracle_keep(keep)
+            self.assertEqual(sorted(path.name for path in (keep / "ab").iterdir()),
+                             [".being-written.tmp", "used-lately", "used-long-ago"])
+            # Over it, the least recently used go first.
+            with mock.patch.object(parity, "ORACLE_KEEP_BUDGET", 10):
+                parity.prune_oracle_keep(keep)
+            self.assertEqual(sorted(path.name for path in (keep / "ab").iterdir()), [".being-written.tmp", "used-lately"])
+
+    def test_only_a_fresh_pass_after_a_reuse_failure_is_remembered_and_only_for_a_while(self):
+        import json, time
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = Path(tmp)
+            long_ago = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 40 * 86400))
+            lately = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 5 * 86400))
+            (keep / "fresh-only.json").write_text(json.dumps({"expired": long_ago, "inherited": lately}))
+            parity.remember_fresh_only(keep, {
+                "loot": {"status": "fail", "retried": "reused oracle results", "fresh_rerun": "pass",
+                         "oracle_reuse": False},
+                "inherited": {"status": "pass", "oracle_reuse": False},
+                "failed": {"status": "fail", "retried": "reused oracle results", "fresh_rerun": "fail",
+                           "oracle_reuse": True},
+                "light": {"status": "pass", "oracle_reuse": True}})
+            self.assertEqual(parity.fresh_only(keep), {"loot": time.strftime("%Y-%m-%d", time.gmtime()),
+                                                       "inherited": lately})
+            # Two shares of one daily on one host, each adding its own: the second keeps the first's.
+            parity.remember_fresh_only(keep, {"sculk": {"status": "fail", "retried": "reused oracle results",
+                                                        "fresh_rerun": "pass"}})
+            self.assertEqual(set(parity.fresh_only(keep)), {"loot", "inherited", "sculk"})
+            # A share with nothing to add doesn't write: a peer's list written meanwhile stays as it is.
+            (keep / "fresh-only.json").write_text(json.dumps({"peer": lately}))
+            parity.remember_fresh_only(keep, {"light": {"status": "pass", "oracle_reuse": True}})
+            self.assertEqual(parity.fresh_only(keep), {"peer": lately})
+
+    def test_a_fresh_only_list_of_the_wrong_shape_is_an_error(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = Path(tmp)
+            for text in ("[1, 2]", json.dumps({"loot": 3, "light": "2026-11-20"})):
+                (keep / "fresh-only.json").write_text(text)
+                with self.assertRaises(ValueError):
+                    parity.fresh_only(keep)
+
+    def kept_run(self, root, outputs):
+        import json
+        entry = root / "keep" / "ab" / "abcd"
+        (entry / "files").mkdir(parents=True)
+        for index in range(len(outputs)):
+            (entry / "files" / str(index)).write_text(f"kept {index}")
+        (entry / "stdout").write_bytes(b"done")
+        (entry / "stderr").write_bytes(b"")
+        (entry / "run.json").write_text(json.dumps({"outputs": [str(path) for path in outputs]}))
+        return entry
+
+    def test_a_replay_that_cannot_publish_every_output_publishes_none(self):
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, blocked = root / "out" / "a.txt", root / "out" / "b"
+            entry = self.kept_run(root, [first, blocked])
+            (blocked / "in-the-way").mkdir(parents=True)  # a folder where a file must go
+            self.assertIsNone(parity_shim.restore(entry))
+            self.assertEqual(sorted(path.name for path in (root / "out").iterdir()), ["b"])
+            # A file already in place is never replaced, even when a later output is the one in the way.
+            first.write_text("the checkout's own")
+            self.assertIsNone(parity_shim.restore(entry))
+            self.assertEqual(first.read_text(), "the checkout's own")
+            self.assertEqual(sorted(path.name for path in (root / "out").iterdir()), ["a.txt", "b"])
+
+    def test_a_kept_run_naming_an_unusable_path_is_a_miss(self):
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = self.kept_run(root, [root / "out" / "a.txt"])
+            for name in ("b\\u0000c", "b\\ud800c"):  # an embedded NUL; a lone surrogate no file system can name
+                with self.subTest(name=name):
+                    (entry / "run.json").write_text('{"outputs": ["' + str(root / "out") + "/" + name + '"]}')
+                    self.assertIsNone(parity_shim.restore(entry))
+                    self.assertFalse((root / "out").exists())
+
+    def test_a_destination_that_appears_while_publishing_keeps_its_bytes_and_the_replay_takes_back_its_own(self):
+        import os
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "out" / "a.txt", root / "out" / "b.txt"
+            entry = self.kept_run(root, [first, second])
+            link = os.link
+            def racing_link(source, destination):
+                if destination == str(second):
+                    second.write_text("written meanwhile")
+                link(source, destination)
+            with mock.patch.object(parity_shim.os, "link", racing_link):
+                self.assertIsNone(parity_shim.restore(entry))
+            self.assertEqual(second.read_text(), "written meanwhile")
+            self.assertEqual(sorted(path.name for path in first.parent.iterdir()), ["b.txt"])
+
+    def test_a_replay_never_writes_over_a_file_at_its_staging_name(self):
+        import os
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "out" / "a.txt", root / "out" / "b.txt"
+            entry = self.kept_run(root, [first, second])
+            first.parent.mkdir()
+            staging = Path(f"{second}.{os.getpid()}.restore")
+            staging.write_text("someone else's")
+            self.assertIsNone(parity_shim.restore(entry))
+            self.assertEqual(staging.read_text(), "someone else's")
+            self.assertEqual(sorted(path.name for path in first.parent.iterdir()), [staging.name])
+
+    def test_a_run_whose_streams_are_too_large_or_whose_keep_is_unwritable_is_not_kept(self):
+        from tools import parity_shim
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "out.txt"
+            output.write_text("small")
+            entry = root / "keep" / "ab" / "abcd"
+            entry.parent.mkdir(parents=True)
+            with mock.patch.object(parity_shim, "KEPT_FILE", 16):
+                parity_shim.keep(entry, {str(output): None}, {"stdout": b"x" * 17, "stderr": b""})
+            self.assertFalse(entry.exists())
+            # A keep that can't be written to: nothing raises, nothing is kept.
+            blocked = root / "file" / "ab" / "abcd"
+            (root / "file").write_text("not a folder")
+            parity_shim.keep(blocked, {str(output): None}, {"stdout": b"", "stderr": b""})
+            parity_shim.keep(entry, {str(output): None}, {"stdout": b"done", "stderr": b""})
+            self.assertEqual((entry / "files" / "0").read_text(), "small")
 
 
 
@@ -581,60 +1193,76 @@ class FakeExecutor:
         return finished
 
 
-class KnownFlakyTests(unittest.TestCase):
-    def run_harnesses(self, scripts, flaky, rounds=None):
-        executor = FakeExecutor()
+class RerunTests(unittest.TestCase):
+    """A failure with reused oracle results runs once more from scratch, and never becomes a pass."""
+
+    def run_harnesses(self, scripts, rounds=None):
+        executor, output = FakeExecutor(), io.StringIO()
         state = {"harnesses": {name: {"status": "pass", "oracle_reuse": True} for name in scripts}}
         with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(parity, STATE_DIR=Path(tmp), SHARED=Path(tmp)), \
-                mock.patch.object(parity, "save_state"), mock.patch.object(parity, "time") as clock:
+                mock.patch.object(parity, "save_state"), mock.patch.object(parity, "time") as clock, \
+                contextlib.redirect_stdout(output):
             clock.monotonic.return_value = 0.0
-            results, _ = parity.run(scripts, state, None, "env", [executor], True, rounds, flaky)
-        return results, executor.started
+            results, _ = parity.run(scripts, state, None, "env", [executor], True, rounds)
+        return results, executor.started, output.getvalue()
 
-    def test_a_known_flaky_failure_runs_once_more_from_scratch_and_says_so(self):
-        results, started = self.run_harnesses({"dedicated_server": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual(results["dedicated_server"]["status"], "pass")
-        self.assertEqual(results["dedicated_server"]["retried"], "known flaky")
-        # The first run reused oracle results; a known flaky harness doesn't lose that by flaking.
-        self.assertTrue(results["dedicated_server"]["oracle_reuse"])
-        self.assertEqual(started, [("dedicated_server", True), ("dedicated_server", False)])
+    def test_a_fresh_pass_after_a_reuse_failure_still_fails_and_stops_reuse(self):
+        results, started, _ = self.run_harnesses({"food": ["fail", "pass"]})
+        self.assertEqual(started, [("food", True), ("food", False)])
+        record = results["food"]
+        self.assertEqual((record["status"], record["retried"], record["fresh_rerun"]),
+                         ("fail", "reused oracle results", "pass"))
+        self.assertFalse(record["oracle_reuse"])
+
+    def test_the_daily_verdict_reads_the_first_failure_not_the_fresh_pass(self):
+        results, _, output = self.run_harnesses({"food": ["fail", "pass"], "loot": ["pass"]})
+        failed = sorted(name for name, record in results.items() if record["status"] != "pass")
+        # The footer as main() prints it, after the runner's own lines.
+        log = output + f"\n{len(results) - len(failed)} passed, {len(failed)} failed in 0.0 min.\n"
+        report, _ = parity_verdict.verdict(log, {"food", "loot"}, "1")
+        self.assertEqual(report, {"passed": ["loot"], "failed": ["food"], "complete": True})
 
     def test_only_once(self):
-        results, started = self.run_harnesses({"dedicated_server": ["fail", "fail"]}, {"dedicated_server": "timer"})
-        self.assertEqual(results["dedicated_server"]["status"], "fail")
-        self.assertEqual(len(started), 2)
+        results, started, _ = self.run_harnesses({"food": ["fail", "fail"]})
+        self.assertEqual((results["food"]["status"], results["food"]["fresh_rerun"], len(started)), ("fail", "fail", 2))
 
-    def test_other_harnesses_keep_only_the_reused_oracle_retry(self):
-        results, started = self.run_harnesses({"food": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual((results["food"]["status"], results["food"]["retried"]), ("pass", "reused oracle results"))
-        self.assertEqual(started, [("food", True), ("food", False)])
-        self.assertFalse(results["food"]["oracle_reuse"])
+    def test_repeated_runs_get_no_rerun(self):
+        results, started, _ = self.run_harnesses({"food": ["pass", "fail"]}, rounds={"food": 2})
+        self.assertEqual((results["food"]["status"], len(started)), ("fail", 2))
+        self.assertNotIn("fresh_rerun", results["food"])
 
-    def test_repeated_runs_get_no_retry(self):
-        results, started = self.run_harnesses({"dedicated_server": ["pass", "fail"]}, {"dedicated_server": "timer"},
-                                              rounds={"dedicated_server": 2})
-        self.assertEqual((results["dedicated_server"]["status"], len(started)), ("fail", 2))
+    def test_a_failed_first_round_keeps_its_fresh_rerun_apart_from_the_later_rounds(self):
+        # Round 1 fails with reuse, its fresh rerun passes, and round 2 fails.
+        results, started, _ = self.run_harnesses({"food": ["fail", "pass", "fail"]}, rounds={"food": 2})
+        record = results["food"]
+        self.assertEqual(started, [("food", True), ("food", False), ("food~2", True)])
+        self.assertEqual((record["status"], record["rounds"], record["fresh_rerun"]), ("fail", 2, "pass"))
+        self.assertNotIn("flaky", record)  # both scheduled rounds failed
+        with tempfile.TemporaryDirectory() as tmp:
+            parity.remember_fresh_only(Path(tmp), results)
+            self.assertEqual(set(parity.fresh_only(Path(tmp))), {"food"})
 
-    def test_retries_reach_the_job_summary(self):
+    def test_a_fresh_pass_is_remembered_as_fresh_only_though_it_failed(self):
+        results, _, _ = self.run_harnesses({"food": ["fail", "pass"], "loot": ["fail", "fail"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            parity.remember_fresh_only(Path(tmp), results)
+            self.assertEqual(set(parity.fresh_only(Path(tmp))), {"food"})
+
+    def test_reruns_reach_the_job_summary(self):
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary.md"
             with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
                     mock.patch("builtins.print"):
-                parity.report_retries({"dedicated_server": {"status": "pass", "retried": "known flaky"},
-                                       "food": {"status": "pass"}}, {"dedicated_server": "timer"})
+                parity.report_retries({"food": {"status": "fail", "retried": "reused oracle results",
+                                                "fresh_rerun": "pass"},
+                                       "loot": {"status": "pass"}})
             text = summary.read_text()
-        self.assertIn("RETRIED dedicated_server: failed, then passed on its one retry (known flaky: timer", text)
-        self.assertNotIn("food", text)
-
-    def test_the_known_flaky_list_has_a_reason_per_harness(self):
-        flaky = parity.known_flaky(parity.host_config())
-        self.assertTrue(all(isinstance(reason, str) and len(reason) > 20 for reason in flaky.values()))
-        self.assertTrue(set(flaky) <= {parity.base_name(name) for name in parity.harnesses()})
-
+        self.assertIn("food", text)
+        self.assertNotIn("loot", text)
 
 
 class SoloTests(unittest.TestCase):
-    """Harnesses driving game windows run alone on a small machine (playhorizon's 4-CPU runner)."""
+    """Harnesses driving game windows run alone on a small machine (playsunrise's 4-CPU runner)."""
 
     def executor(self, running):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(parity, "STATE_DIR", Path(tmp)):
@@ -666,16 +1294,16 @@ class SoloTests(unittest.TestCase):
 
 class ClashTests(unittest.TestCase):
     """On Windows, harnesses that build one program with different selections don't run at once."""
-    PACKAGES = {("bin", "horizon-client"): "horizon-client", ("bin", "horizon-ctl"): "horizon-client-lib",
-                ("example", "client_probe"): "horizon-client-lib"}
-    SERVER = ["bin", "horizon-client", "fast", ["-p", "horizon-client"], False]
-    BOTH = ["bins", "", "fast", ["-p", "horizon-client", "-p", "horizon-client-lib"], False]
-    PROBE = ["example", "client_probe", "dev", ["-p", "horizon-client-lib"], True]
+    PACKAGES = {("bin", "sunrise-client"): "sunrise-client", ("bin", "sunrise-ctl"): "sunrise-client-lib",
+                ("example", "client_probe"): "sunrise-client-lib"}
+    SERVER = ["bin", "sunrise-client", "fast", ["-p", "sunrise-client"], False]
+    BOTH = ["bins", "", "fast", ["-p", "sunrise-client", "-p", "sunrise-client-lib"], False]
+    PROBE = ["example", "client_probe", "dev", ["-p", "sunrise-client-lib"], True]
 
     def test_a_run_naming_every_bin_builds_those_of_its_packages(self):
         self.assertEqual(parity.executables([self.BOTH], self.PACKAGES), {
-            ("bin", "horizon-client", "fast"): (("-p", "horizon-client", "-p", "horizon-client-lib"), False),
-            ("bin", "horizon-ctl", "fast"): (("-p", "horizon-client", "-p", "horizon-client-lib"), False)})
+            ("bin", "sunrise-client", "fast"): (("-p", "sunrise-client", "-p", "sunrise-client-lib"), False),
+            ("bin", "sunrise-ctl", "fast"): (("-p", "sunrise-client", "-p", "sunrise-client-lib"), False)})
 
     def test_another_selection_of_a_running_harness_program_waits(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(parity, "STATE_DIR", Path(tmp)):
@@ -684,7 +1312,7 @@ class ClashTests(unittest.TestCase):
             "server": [self.SERVER], "same": [self.SERVER, self.PROBE], "both": [self.BOTH], "probe": [self.PROBE],
             "python_only": []}.items()}
         local.running = {"server": {}}
-        self.assertFalse(local.accepts("both"))  # it would relink horizon-client.exe while "server" runs it
+        self.assertFalse(local.accepts("both"))  # it would relink sunrise-client.exe while "server" runs it
         self.assertTrue(local.accepts("same"))  # Cargo finds it fresh
         self.assertTrue(local.accepts("probe"))
         self.assertTrue(local.accepts("python_only"))
@@ -701,8 +1329,8 @@ if __name__ == "__main__":
 
 class WorkspaceManifestTests(unittest.TestCase):
     """A crate split's Cargo.toml and Cargo.lock changes don't select every harness; a dependency change still does."""
-    CLIENT = '[package]\nname = "horizon-client"\n\n[dependencies]\nserde = "1"\nwgpu = { version = "27", features = ["x"] }\n'
-    LOCK = ('version = 4\n\n[[package]]\nname = "horizon-client"\nversion = "0.1.0"\ndependencies = [\n "serde",\n]\n\n'
+    CLIENT = '[package]\nname = "sunrise-client"\n\n[dependencies]\nserde = "1"\nwgpu = { version = "27", features = ["x"] }\n'
+    LOCK = ('version = 4\n\n[[package]]\nname = "sunrise-client"\nversion = "0.1.0"\ndependencies = [\n "serde",\n]\n\n'
             '[[package]]\nname = "serde"\nversion = "1.0.1"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n')
 
     def verdict(self, base, head):
@@ -717,45 +1345,45 @@ class WorkspaceManifestTests(unittest.TestCase):
             return parity.workspace_only_manifests(set(head) | set(base), "base")
 
     def test_a_crate_split_is_left_out(self):
-        command = '[package]\nname = "horizon-command"\n\n[dependencies]\nserde = "1"\nhorizon-core = { path = "../horizon-core" }\n'
-        client = self.CLIENT + 'horizon-command = { path = "../horizon-command" }\n'
-        lock = self.LOCK.replace('[[package]]\nname = "serde"', '[[package]]\nname = "horizon-command"\nversion = "0.1.0"\n\n'
+        command = '[package]\nname = "sunrise-command"\n\n[dependencies]\nserde = "1"\nsunrise-core = { path = "../sunrise-core" }\n'
+        client = self.CLIENT + 'sunrise-command = { path = "../sunrise-command" }\n'
+        lock = self.LOCK.replace('[[package]]\nname = "serde"', '[[package]]\nname = "sunrise-command"\nversion = "0.1.0"\n\n'
                                  '[[package]]\nname = "serde"')
-        base = {"Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client"]\nresolver = "2"\n',
-                "crates/horizon-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
-        head = {"Cargo.toml": '[workspace]\nmembers = ["crates/horizon-client", "crates/horizon-command"]\nresolver = "2"\n',
-                "crates/horizon-client/Cargo.toml": client, "crates/horizon-command/Cargo.toml": command, "Cargo.lock": lock}
+        base = {"Cargo.toml": '[workspace]\nmembers = ["crates/sunrise-client"]\nresolver = "2"\n',
+                "crates/sunrise-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
+        head = {"Cargo.toml": '[workspace]\nmembers = ["crates/sunrise-client", "crates/sunrise-command"]\nresolver = "2"\n',
+                "crates/sunrise-client/Cargo.toml": client, "crates/sunrise-command/Cargo.toml": command, "Cargo.lock": lock}
         self.assertEqual(self.verdict(base, head), set(head))
 
     def test_a_dependency_change_still_counts(self):
-        base = {"crates/horizon-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
-        bumped = {"crates/horizon-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK.replace("1.0.1", "1.0.2")}
+        base = {"crates/sunrise-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK}
+        bumped = {"crates/sunrise-client/Cargo.toml": self.CLIENT, "Cargo.lock": self.LOCK.replace("1.0.1", "1.0.2")}
         self.assertEqual(self.verdict(base, bumped), set())
-        feature = {"crates/horizon-client/Cargo.toml": self.CLIENT.replace('["x"]', '["x", "y"]')}
-        self.assertEqual(self.verdict({"crates/horizon-client/Cargo.toml": self.CLIENT}, feature), set())
+        feature = {"crates/sunrise-client/Cargo.toml": self.CLIENT.replace('["x"]', '["x", "y"]')}
+        self.assertEqual(self.verdict({"crates/sunrise-client/Cargo.toml": self.CLIENT}, feature), set())
         resolver = {"Cargo.toml": '[workspace]\nmembers = ["a"]\nresolver = "3"\n'}
         self.assertEqual(self.verdict({"Cargo.toml": '[workspace]\nmembers = ["a"]\nresolver = "2"\n'}, resolver), set())
 
     def test_a_feature_of_a_workspace_crate_counts_through_its_sources(self):
-        items = '[package]\nname = "horizon-items"\n\n[features]\ntest-support = []\n'
-        client = self.CLIENT + '\n[dev-dependencies]\nhorizon-items = { path = "../horizon-items", features = ["test-support"] }\n'
-        head = {"crates/horizon-items/Cargo.toml": items, "crates/horizon-client/Cargo.toml": client,
-                "crates/horizon-items/src/lib.rs": '#[cfg(feature = "test-support")]\npub fn for_tests() {}\n'}
-        base = {"crates/horizon-client/Cargo.toml": self.CLIENT}
+        items = '[package]\nname = "sunrise-items"\n\n[features]\ntest-support = []\n'
+        client = self.CLIENT + '\n[dev-dependencies]\nsunrise-items = { path = "../sunrise-items", features = ["test-support"] }\n'
+        head = {"crates/sunrise-items/Cargo.toml": items, "crates/sunrise-client/Cargo.toml": client,
+                "crates/sunrise-items/src/lib.rs": '#[cfg(feature = "test-support")]\npub fn for_tests() {}\n'}
+        base = {"crates/sunrise-client/Cargo.toml": self.CLIENT}
         # The new crate's files are all changed, the code the feature gates with them.
-        self.assertEqual(self.verdict(base, head), {"crates/horizon-items/Cargo.toml", "crates/horizon-client/Cargo.toml"})
+        self.assertEqual(self.verdict(base, head), {"crates/sunrise-items/Cargo.toml", "crates/sunrise-client/Cargo.toml"})
         # Turning on a feature of a crate whose gated code didn't change selects as before.
-        world = '[package]\nname = "horizon-world"\n\n[features]\nextra = ["more"]\nmore = []\n'
+        world = '[package]\nname = "sunrise-world"\n\n[features]\nextra = ["more"]\nmore = []\n'
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)):
-            Path(temp, "crates/horizon-world/src").mkdir(parents=True)
-            Path(temp, "crates/horizon-world/Cargo.toml").write_text(world)
-            Path(temp, "crates/horizon-world/src/lib.rs").write_text('#[cfg(feature = "more")]\nfn x() {}\n')
-            self.assertFalse(parity.feature_sources_changed("horizon-world", "extra", {"crates/horizon-client/Cargo.toml"}))
-            self.assertTrue(parity.feature_sources_changed("horizon-world", "extra", {"crates/horizon-world/src/lib.rs"}))
-            self.assertFalse(parity.feature_sources_changed("horizon-nothing", "extra", set()))
+            Path(temp, "crates/sunrise-world/src").mkdir(parents=True)
+            Path(temp, "crates/sunrise-world/Cargo.toml").write_text(world)
+            Path(temp, "crates/sunrise-world/src/lib.rs").write_text('#[cfg(feature = "more")]\nfn x() {}\n')
+            self.assertFalse(parity.feature_sources_changed("sunrise-world", "extra", {"crates/sunrise-client/Cargo.toml"}))
+            self.assertTrue(parity.feature_sources_changed("sunrise-world", "extra", {"crates/sunrise-world/src/lib.rs"}))
+            self.assertFalse(parity.feature_sources_changed("sunrise-nothing", "extra", set()))
         # A feature that reaches an external package counts.
-        optional = {"crates/horizon-client/Cargo.toml": self.CLIENT + '\n[features]\nfast = ["wgpu/x"]\n'}
-        self.assertEqual(self.verdict({"crates/horizon-client/Cargo.toml": self.CLIENT}, optional), set())
+        optional = {"crates/sunrise-client/Cargo.toml": self.CLIENT + '\n[features]\nfast = ["wgpu/x"]\n'}
+        self.assertEqual(self.verdict({"crates/sunrise-client/Cargo.toml": self.CLIENT}, optional), set())
 
     def test_external_feature_sources_are_not_discarded(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(parity, "ROOT", Path(temp)):

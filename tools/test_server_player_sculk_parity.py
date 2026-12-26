@@ -10,6 +10,12 @@ import math
 import subprocess
 import threading
 
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
 
 def until(game, observe, predicate, ticks=100):
     value = observe()
@@ -38,7 +44,7 @@ def wait_for_quiet_sensor(host, phase, ticks=100):
 
 
 def check_walk(host, guest, out, role):
-    import lan_e2e as lan
+    from tools import lan_e2e as lan
 
     player = host if role == 'host' else guest
     hx, y, hz = (math.floor(v) for v in lan.pos_of(host))
@@ -85,20 +91,19 @@ def check_walk(host, guest, out, role):
 
 
 def main():
-    import lab
-    import lan_e2e as lan
+    from tools import lab, lan_e2e as lan
 
-    subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-game', '-p', 'horizon-client-lib',
-                    '--bin', 'horizon-client', '--bin', 'horizon-ctl'], cwd=lab.ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib',
+                    '--bin', 'sunrise-client', '--bin', 'sunrise-ctl', *lab.VANILLA_GAME], cwd=lab.ROOT, check=True)
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--format-version', '1', '--no-deps'], cwd=lab.ROOT, text=True))
-    ctl = lab.ROOT / metadata['target_directory'] / 'fast' / 'horizon-ctl'
+    ctl = lab.ROOT / metadata['target_directory'] / 'fast' / 'sunrise-ctl'
     checks = ['sculk-walk-host', 'sculk-walk-guest']
     for role, name in zip(('host', 'guest'), checks):
         lan.CHECK_FNS[name] = lambda h, g, o, role=role: check_walk(h, g, o, role)
     # Use the runner's current display (xvfb on Linux), with fresh isolated homes.
     lan.game_env = lambda _screen, home: lab.game_env(
-        HORIZON_HOME=home)
+        SUNRISE_HOME=home)
     out = lab.LOCAL / 'server-player-sculk-parity'
     out.mkdir(parents=True, exist_ok=True)
     # lan.Game launches each client with lab.game_env and private scratch homes.

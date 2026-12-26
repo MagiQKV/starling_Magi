@@ -1,0 +1,531 @@
+options defaults {}
+subgroups false
+  folder "" draws Attributes
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv ffc77bd9207a1043f26cece397ad1217eb42f87ade57815baf0fb1e0a76dd935 words 3241
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv 12edf0572005055913c3d0229fdb2914cdf1fc81c4c7ce6f5738aee73bf5e36f words 3279
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 2ca52d0addca3bd986cca34e405e1ba452f1d5afdfb4229b0c1a871cdb7f0d0c words 2984
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv cbe5048cdfeb2c57b27103b25fc40864a64d999c6137e677fed265089e9b6d37 words 3518
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 2ca52d0addca3bd986cca34e405e1ba452f1d5afdfb4229b0c1a871cdb7f0d0c words 2984
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+  folder "" draws Pages
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 81db5f85c072a5f23078d32b5d589a201cf5ff14e15a4cb0808c971a99388c74 words 7358
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv 1ad10c2737f83faa62d744a3e71a742418650d44180a983cf702bf12f1bfc3bd words 7330
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 130073a9f9ec42140fa99e4cc0c3251f2c772718f4d524d81ab79bed97bb1c28 words 7043
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 8c2567fdb4a4226bb9c13bc992233530d6904bf928ccc6d5c5e275443a54e5b2 words 7577
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 130073a9f9ec42140fa99e4cc0c3251f2c772718f4d524d81ab79bed97bb1c28 words 7043
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+  folder "" draws Normals
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 197cd236f980860189d6fce908050bf8dfafd6db1722523064c98cd3b706cf9b words 3584
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv 0a5ffb0f79c797feb09dd38ac04035dd9bc81bbfeff36a55c3ddeac0597dc223 words 3552
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 55fad638e148faf797a2d7ae63de3b5ec39a8ec377a8128d80760a59869da50b words 3257
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 94f5c4bac52ebf8a5853b2a3a4e2e3d67042a585daea193b812ba6acc3b5772a words 3791
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 55fad638e148faf797a2d7ae63de3b5ec39a8ec377a8128d80760a59869da50b words 3257
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+  folder "" draws Flat
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv d1961ad4bbf62fa1ff60bcdf89d68d4661dd85e6b75627a870a8dce802249797 words 8398
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv bbc5be82900d611e88174a8f546a0186b1f28cc170ebe786bacc3564394b45b8 words 8370
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 5acd8cb17dc54e5a8ea2808db4deb1b8f7d2ba7e91f1573f61e21f774dce88af words 8079
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv b822ec5618ae36d52212b483c1aaa64c33c8f9d413087b1a954b27a145c21d0c words 8613
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 5acd8cb17dc54e5a8ea2808db4deb1b8f7d2ba7e91f1573f61e21f774dce88af words 8079
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+subgroups true
+  folder "" draws Attributes
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv ffc77bd9207a1043f26cece397ad1217eb42f87ade57815baf0fb1e0a76dd935 words 3241
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv 12edf0572005055913c3d0229fdb2914cdf1fc81c4c7ce6f5738aee73bf5e36f words 3279
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 2ca52d0addca3bd986cca34e405e1ba452f1d5afdfb4229b0c1a871cdb7f0d0c words 2984
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv cbe5048cdfeb2c57b27103b25fc40864a64d999c6137e677fed265089e9b6d37 words 3518
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 2ca52d0addca3bd986cca34e405e1ba452f1d5afdfb4229b0c1a871cdb7f0d0c words 2984
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+  folder "" draws Pages
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 81db5f85c072a5f23078d32b5d589a201cf5ff14e15a4cb0808c971a99388c74 words 7358
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv 1ad10c2737f83faa62d744a3e71a742418650d44180a983cf702bf12f1bfc3bd words 7330
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 130073a9f9ec42140fa99e4cc0c3251f2c772718f4d524d81ab79bed97bb1c28 words 7043
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 8c2567fdb4a4226bb9c13bc992233530d6904bf928ccc6d5c5e275443a54e5b2 words 7577
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 130073a9f9ec42140fa99e4cc0c3251f2c772718f4d524d81ab79bed97bb1c28 words 7043
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+  folder "" draws Normals
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 197cd236f980860189d6fce908050bf8dfafd6db1722523064c98cd3b706cf9b words 3584
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv 0a5ffb0f79c797feb09dd38ac04035dd9bc81bbfeff36a55c3ddeac0597dc223 words 3552
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 55fad638e148faf797a2d7ae63de3b5ec39a8ec377a8128d80760a59869da50b words 3257
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 94f5c4bac52ebf8a5853b2a3a4e2e3d67042a585daea193b812ba6acc3b5772a words 3791
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 55fad638e148faf797a2d7ae63de3b5ec39a8ec377a8128d80760a59869da50b words 3257
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+  folder "" draws Flat
+    sizes 3a53559f78cf83200418c2e6c138f3ed31e0eaf1183799789954355c1819fbef
+    program 0 deferred Deferred
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 9c9239ffbd2a9e239e5a51c325795ae52a737fe19198e7e702421525ec959a89 words 5400
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 2c3441ac1a4d26245a96034fbd6a2c0691c14060d20fa32204d3b835cde722cd words 1959
+      fragment spirv 5599f74dc5ee4e0925297141caa5fddc66a00885aa96e1df58bf22848bfc2d10 words 2966
+      interface d888844dfdb36c7a55ae4c01f724ed3796b97e4c0a93c646131485e5fa41bb23
+    program 2 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 74ac9d68e8b270a70435c48626ee02c196e20bc4cd0e33307108d6557aefe6b6 words 1760
+      compute composite1 interface 5185364065964c4b4f73ec3b923252b6519afa75e3644eecf1f747c0679532d4
+    program 3 final Final
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv de56ecc5a41490d5d19e3c238bc7655f67974037b62adb7c4f56deb26e71da4d words 1876
+      fragment spirv 1fa478d1b0364a25f91aae21613ac638b183fe1778682174b678155a207dc8d4 words 2012
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 4 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv d1961ad4bbf62fa1ff60bcdf89d68d4661dd85e6b75627a870a8dce802249797 words 8398
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 5 gbuffers_water Translucent
+      settings a2b6a6ba27aaea3991aefa9e7569c0d3bec842a4681d072d4c16ed5f29bdb7af
+      vertex spirv bbc5be82900d611e88174a8f546a0186b1f28cc170ebe786bacc3564394b45b8 words 8370
+      fragment spirv 2f7bd4dc5bfc260678f4d14bed54097b81797ab47b074299c85ac88be5f72214 words 2727
+      interface 75f38d9ecc352c56d8312d171e241574cbc8aab2ae2886ec78688c74e74d6737
+    program 6 gbuffers_terrain Gbuffers
+      settings 9c4b888efadc502bd1fb54c2cf690564ec0c5609d8a1d6c039f5d05a04f20993
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 7 gbuffers_damagedblock Gbuffers
+      settings 80370e2807e995e4af52b742ec3c47bdf6238bc422658c412485f4bd0fb8e558
+      vertex spirv 4f2fd58b25ce938d6fb01210d0c9c7660c5f3bb6e570aac1037d139c510238b6 words 4493
+      fragment spirv 1eaab9561267fd0454ca0fbf17cedb15a97b1e3f0ffa34d7effa24be1cb0b39e words 2645
+      interface bc14be0f066203795f42ffb943e953855c74b6391007986a90570c29f5f76234
+    program 8 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 5acd8cb17dc54e5a8ea2808db4deb1b8f7d2ba7e91f1573f61e21f774dce88af words 8079
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 9 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv b822ec5618ae36d52212b483c1aaa64c33c8f9d413087b1a954b27a145c21d0c words 8613
+      fragment spirv 00e7ec154d02771e48ce7e0fd5b392c5fbce000d4f619c1df09a7b3249130de3 words 9276
+      interface 07b4265acfe9df97421d4899a734ccb5e83d84e8792f1ac69093c16c9b2a8e4f
+    program 10 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv 5acd8cb17dc54e5a8ea2808db4deb1b8f7d2ba7e91f1573f61e21f774dce88af words 8079
+      fragment spirv e19f92b1e4fbdca1fe0e6065899ea4ada66ead5dc5f4a8956f2c462dc7e144ad words 2339
+      interface 8fad4a3606f36fc00dab5b979300d6697e6a2c0a917b3edae3682f9771dff3df
+    program 11 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372
+    program 12 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      vertex spirv eb206c721cf4d9c376640238ac02ecd3b0367df5a2d039f35f03afc7113f2781 words 4265
+      fragment spirv 4f554b2a25ff3af1dd99f0dffa5ed5abd879bb680e3d2eccd0c61dbe6b198cfd words 2377
+      interface 1431a4950dbcddbf7527c66ea284c0b58a40fb8689dd36fa54ee083906405372

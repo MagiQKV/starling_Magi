@@ -7,10 +7,16 @@ from pathlib import Path
 import platform
 import subprocess
 import zipfile
-try:
-    from . import lab, test_rust_parity as base, test_model_baking_parity as baking, test_cuboid_model_parity as decoding
-except ImportError:
-    import lab, test_rust_parity as base, test_model_baking_parity as baking, test_cuboid_model_parity as decoding
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import (
+    lab,
+    test_rust_parity as base,
+    test_model_baking_parity as baking,
+    test_cuboid_model_parity as decoding,
+)
 
 
 def corpus(archive):
@@ -54,8 +60,8 @@ def main():
     lock, jars, _ = base.verify_artifacts()
     build = lab.LOCAL / 'rust-blockstate-transform-parity'; build.mkdir(parents=True, exist_ok=True)
     report_path = build / 'report.json'; report_path.unlink(missing_ok=True)
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaModelBakingOracle.java'
-    helper = oracle.with_name('VanillaCuboidModelOracle.java'); crate = lab.ROOT / 'crates/horizon-assets'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaModelBakingOracle.java'
+    helper = oracle.with_name('VanillaCuboidModelOracle.java'); crate = lab.ROOT / 'crates/sunrise-assets'
     sources = [oracle, helper, Path(__file__), lab.ROOT/'tools/test_model_baking_parity.py',
                lab.ROOT/'tools/test_cuboid_model_parity.py', lab.ROOT/'tools/test_model_resolution_parity.py',
                lab.ROOT/'tools/lab.py', lab.ROOT/'tools/test_rust_parity.py', lab.ROOT/'Cargo.toml',
@@ -69,12 +75,12 @@ def main():
         with (build/(name+'.log')).open('w') as log:
             subprocess.run(list(map(str, command)), cwd=lab.ROOT, check=True, timeout=3600, stdout=log, stderr=subprocess.STDOUT)
     dependencies = os.pathsep.join(map(str, [jars['client'], *baking.client_libraries()]))
-    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/horizon/src/test/java'), '-cp', dependencies, '-d', classes, oracle, helper], 'compile-java')
-    run(['cargo', 'build', '--locked', '-p', 'horizon-assets', '--example', 'model_baking_fixture'], 'compile-rust')
+    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/sunrise/src/test/java'), '-cp', dependencies, '-d', classes, oracle, helper], 'compile-java')
+    run(['cargo', 'build', '--locked', '-p', 'sunrise-assets', '--example', 'model_baking_fixture'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
     binary = Path(metadata['target_directory'])/'debug/examples'/('model_baking_fixture.exe' if os.name == 'nt' else 'model_baking_fixture')
     run([binary, inputs, build/'rust.jsonl'], 'rust')
-    run(['java', '-Xmx768M', '-cp', str(classes)+os.pathsep+dependencies, 'dev.horizonlab.parity.VanillaModelBakingOracle', inputs, build/'client.jsonl'], 'client')
+    run(['java', '-Xmx768M', '-cp', str(classes)+os.pathsep+dependencies, 'dev.sunriselab.parity.VanillaModelBakingOracle', inputs, build/'client.jsonl'], 'client')
     rejected = decoding.canonicalize(build/'client.jsonl'); decoding.canonicalize(build/'rust.jsonl')
     matched = base.compare(build/'client.jsonl', build/'rust.jsonl')
     base.ensure_sources_unchanged(sources, tested); base.ensure_sources_unchanged([inputs], fixtures)

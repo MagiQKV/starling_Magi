@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build Starling's Android APK (Horizon on Android): horizon-android as a
+"""Build Starling's Android APK (Sunrise on Android): sunrise-android as a
 NativeActivity library.
 
 The APK holds the game library, the launcher icon, Starling Visuals and what prepares the game
 files on the phone (the Java launchers in native/ and original exporter classes/sources), and, on
 arm64-v8a, the libadrenotools Vulkan hook libraries for custom GPU drivers. Nothing of
 Minecraft: the resources
-horizon-prepare makes from the player's own copy are made on the phone, or copied there.
+sunrise-prepare makes from the player's own copy are made on the phone, or copied there.
 
     python3 packaging/android/build_apk.py                 # build the library, then the APK
     python3 packaging/android/build_apk.py --no-build      # package the library built last
@@ -19,7 +19,7 @@ Needs the Android SDK (ANDROID_HOME, else the default folder) with the build-too
 NDK pinned below, the aarch64-linux-android Rust target, cargo-ndk and a JDK (javac, keytool,
 apksigner), of the pinned Java major (currently 25). Original exporters are compiled
 on the host against checksum-pinned jars, which are never packaged. Without
-HORIZON_ANDROID_KEYSTORE it signs with a debug key kept in target/android.
+SUNRISE_ANDROID_KEYSTORE it signs with a debug key kept in target/android.
 """
 
 import argparse
@@ -43,8 +43,8 @@ LABEL = "Starling"
 # CI builds, signed with that repository's test key: the release key stays out of it.
 DEV_SUFFIX = ".dev"
 VARIANTS = {"dev": (DEV_SUFFIX, " Dev"), "preview": (".preview", " Preview")}
-VERSION_NAME = "0.9.0"
-VERSION_CODE = 14
+VERSION_NAME = "0.9.3"
+VERSION_CODE = 17
 MIN_SDK = 26  # AAudio (cpal)
 TARGET_SDK = 35
 PLATFORM = 36
@@ -59,7 +59,7 @@ TARGETS = {
     "x86": ("i686-linux-android", "i686-linux-android", "i686-linux-android"),
     "x86_64": ("x86_64-linux-android", "x86_64-linux-android", "x86_64-linux-android"),
 }
-LIBRARY = "horizon_android"
+LIBRARY = "sunrise_android"
 # Every LOAD segment aligned for 16 KB pages, which Android 15 devices may use.
 PAGE_FLAGS = "-C link-arg=-Wl,-z,max-page-size=16384"
 # A BuildId in the library, so the native tombstones in diagnostic ZIPs name it and its frames can be matched to
@@ -78,13 +78,13 @@ ICONS = {
     "mipmap-xxhdpi": "128x128",
     "mipmap-xxxhdpi": "256x256",
 }
-# What horizon-prepare reads from its version folder on the phone (assets/prepare-kit.zip):
+# What sunrise-prepare reads from its version folder on the phone (assets/prepare-kit.zip):
 # the pins, original sources and verified original exporter classes. The phone
 # runs these against the player's jars; ARM32's runtime has no javac module.
 PREPARE_KIT = (
     "research-lock.json",
-    "crates/horizon-prepare/src/exporters.rs",
-    "mods/horizon/src/test/java",
+    "crates/sunrise-prepare/src/exporters.rs",
+    "mods/sunrise/src/test/java",
 )
 
 
@@ -164,13 +164,20 @@ def emutls_shared(ndk, abi):
     return path
 
 
-def build_library(profile, ndk, sdk, abi=ABI, packages=("horizon-android",)):
+def build_library(profile, ndk, sdk, abi=ABI, packages=("sunrise-android",), messages=False, check=False):
+    """Builds `packages` for `abi`. With `messages`, cargo's JSON messages come back as text with whether it built,
+    instead of the output going to the console and a failure ending the script (android_native_sdk.py's Horizon
+    layer reads the compiler's errors to fix a mod and build again). With `check`, `cargo check` with the same
+    flags, features and std: whether it compiles, with no library (mod-builds' corpus check of the catalog's mods)."""
     env = dict(os.environ, ANDROID_NDK_HOME=str(ndk), ANDROID_HOME=str(sdk))
     # Preserve source identity in local diagnostic reports, including source builds.
     try:
-        env["HORIZON_ANDROID_BUILD_COMMIT"] = subprocess.check_output(
+        env["SUNRISE_ANDROID_BUILD_COMMIT"] = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
-        env["HORIZON_ANDROID_BUILD_DIRTY"] = str(bool(subprocess.check_output(
+        # The identity native mod libraries name (sunrise-mod-host's build.rs): the store builds them for this
+        # commit (android_native_sdk.py), and without it the game is `local` and refuses every one.
+        env.setdefault("SUNRISE_GAME_BUILD_ID", env["SUNRISE_ANDROID_BUILD_COMMIT"])
+        env["SUNRISE_ANDROID_BUILD_DIRTY"] = str(bool(subprocess.check_output(
             ["git", "status", "--porcelain"], cwd=ROOT, text=True))).lower()
     except (OSError, subprocess.CalledProcessError):
         pass  # An exported source archive may not have Git metadata.
@@ -196,17 +203,22 @@ def build_library(profile, ndk, sdk, abi=ABI, packages=("horizon-android",)):
     if not (Path(sysroot) / "lib" / "rustlib" / "src" / "rust" / "library").is_dir():
         sys.exit("build_apk: the Rust toolchain has no rust-src, which the std build needs: "
                  "rustup component add rust-src")
-    run(
+    command = [
         "cargo", "ndk", "-t", abi, "--platform", MIN_SDK,
         # More packages than the game only for native mod libraries (tools/android_native_sdk.py `mods`), built
         # beside it with the same features and flags, so the game's crates are the ones the APK ships.
-        "build", BUILD_STD, "--profile", profile, *(flag for p in packages for flag in ("-p", p)),
-        cwd=ROOT, env=env,
-    )
+        "check" if check else "build", BUILD_STD, "--profile", profile, *(flag for p in packages for flag in ("-p", p)),
+    ]
+    if messages:
+        done = subprocess.run([*map(str, command), "--keep-going", "--message-format=json"], cwd=ROOT, env=env,
+                              capture_output=True, text=True)
+        # Cargo's own words (a manifest it refused) are on stderr, after the compiler's JSON.
+        return done.returncode == 0, done.stdout + "\n" + done.stderr
+    run(*command, cwd=ROOT, env=env)
 
 
 def build_launchers(ndk, out, abi=ABI):
-    """The `java` and `javac` horizon-prepare runs on the phone (native/java_launcher.c), with the
+    """The `java` and `javac` sunrise-prepare runs on the phone (native/java_launcher.c), with the
     C++ runtime the Java runtime's libraries need: an app runs programs only from its library
     folder, so they go in the APK as libraries."""
     _, compiler, sysroot_triple = TARGETS[abi]
@@ -297,7 +309,7 @@ def zip_folder(folder, archive):
 
 
 def assets(out, abi=None):
-    """The APK's assets/: prepare-kit.zip (PREPARE_KIT, with the paths horizon-prepare reads),
+    """The APK's assets/: prepare-kit.zip (PREPARE_KIT, with the paths sunrise-prepare reads),
     lowbudget.zip, the skin the setup draws the menus with (packaging/lowbudget/pack, made by its
     make.py), and StarlingVisuals.zip, the shader pack the app puts in shaderpacks/ (also left in
     `out` for the release page). The same for every ABI: `abi` is kept for the callers, from when
@@ -309,7 +321,7 @@ def assets(out, abi=None):
     fonts = folder / "diagnostic-fonts"
     fonts.mkdir()
     for name in ("Geist-Regular.ttf", "Geist-SemiBold.ttf"):
-        shutil.copyfile(ROOT / "crates/horizon-theme/fonts" / name, fonts / name)
+        shutil.copyfile(ROOT / "crates/sunrise-theme/fonts" / name, fonts / name)
     with zipfile.ZipFile(folder / "prepare-kit.zip", "w", zipfile.ZIP_DEFLATED) as kit:
         for entry in PREPARE_KIT:
             path = ROOT / entry
@@ -381,15 +393,19 @@ def link_resources(aapt2, android_jar, out, assets, variant, abi=ABI):
         target = res / folder
         target.mkdir(parents=True)
         shutil.copyfile(
-            ROOT / "packaging" / "icons" / "hicolor" / size / "apps" / "horizon.png",
+            ROOT / "packaging" / "icons" / "hicolor" / size / "apps" / "sunrise.png",
             target / "ic_launcher.png",
         )
     # The window themes (res/: the starting window's icon and background).
     shutil.copytree(HERE / "res", res, dirs_exist_ok=True)
+    # The Preview's own icon (res-preview/: tools/android_adaptive_icon.py over
+    # packaging/icons/starling-murmuration-preview.svg), so it reads apart from Starling beside it.
+    if variant == "preview":
+        shutil.copytree(HERE / "res-preview", res, dirs_exist_ok=True)
     shortcuts = res / "xml" / "shortcuts.xml"
     shortcuts.write_text(shortcuts.read_text(encoding="utf-8").replace("@APPLICATION_ID@", application_id), encoding="utf-8")
     # Match the setup dialogs without loading Rust or the game's renderer.
-    theme = (ROOT / "crates/horizon-theme/src/lib.rs").read_text(encoding="utf-8")
+    theme = (ROOT / "crates/sunrise-theme/src/lib.rs").read_text(encoding="utf-8")
     dark = theme.split("pub const DARK: Palette = Palette {", 1)[1].split("};", 1)[0]
     colors = dict(re.findall(r"(\w+): 0x([0-9a-fA-F]{6})", dark))
     entries = "\n".join(
@@ -403,7 +419,7 @@ def link_resources(aapt2, android_jar, out, assets, variant, abi=ABI):
     run(aapt2, "compile", "--dir", res, "-o", compiled)
     (out / "generated").mkdir(exist_ok=True)
     # Debuggable (adb's run-as reaches the app's own files) except when signed for a release.
-    debug = [] if os.environ.get("HORIZON_ANDROID_KEYSTORE") else ["--debug-mode"]
+    debug = [] if os.environ.get("SUNRISE_ANDROID_KEYSTORE") else ["--debug-mode"]
     run(
         aapt2, "link", "-o", out / "base.apk",
         "--manifest", out / "AndroidManifest.xml",
@@ -428,12 +444,15 @@ def add_code(base, libraries, dex, unsigned, abi=ABI):
 
 
 def sign(build_tools, aligned, apk, out):
-    keystore = os.environ.get("HORIZON_ANDROID_KEYSTORE")
-    alias = os.environ.get("HORIZON_ANDROID_KEY_ALIAS", "horizon-debug")
+    keystore = os.environ.get("SUNRISE_ANDROID_KEYSTORE")
+    # The debug key keeps the alias and name it had as Horizon Android's: an out/debug.keystore made
+    # then holds its key under that alias, and a new key would change the signature, so a phone
+    # with a debug build installed would refuse the next one as an update.
+    alias = os.environ.get("SUNRISE_ANDROID_KEY_ALIAS", "horizon-debug")
     env = dict(os.environ)
     if not keystore:
         keystore = out / "debug.keystore"
-        env["HORIZON_ANDROID_STORE_PASSWORD"] = env["HORIZON_ANDROID_KEY_PASSWORD"] = "android"
+        env["SUNRISE_ANDROID_STORE_PASSWORD"] = env["SUNRISE_ANDROID_KEY_PASSWORD"] = "android"
         if not keystore.exists():
             run(
                 "keytool", "-genkeypair", "-keystore", keystore, "-storepass", "android",
@@ -443,8 +462,8 @@ def sign(build_tools, aligned, apk, out):
     apksigner = tool(build_tools, "apksigner")
     run(
         apksigner, "sign", "--ks", keystore, "--ks-key-alias", alias,
-        "--ks-pass", "env:HORIZON_ANDROID_STORE_PASSWORD",
-        "--key-pass", "env:HORIZON_ANDROID_KEY_PASSWORD",
+        "--ks-pass", "env:SUNRISE_ANDROID_STORE_PASSWORD",
+        "--key-pass", "env:SUNRISE_ANDROID_KEY_PASSWORD",
         "--out", apk, aligned, env=env,
     )
     run(apksigner, "verify", apk)
@@ -521,9 +540,24 @@ def main():
         "--preview", action="store_true",
         help=f"Starling Preview ({APPLICATION_ID}{VARIANTS['preview'][0]}), the organisation's CI build",
     )
+    parser.add_argument(
+        "--online", action="store_true",
+        help="the online-only Starling (the release under Sunrise): no offline profiles or Ely.by accounts, "
+             "its APK named starling[-preview]-online-...; Starling's own release plays offline too",
+    )
+    parser.add_argument(
+        "--check", action="store_true",
+        help="only `cargo check` the library's crates, as they build: no library, no APK",
+    )
     parser.add_argument("--abi", choices=TARGETS, default=ABI, help="Android ABI (default: arm64-v8a)")
     args = parser.parse_args()
     triple, _, _ = TARGETS[args.abi]
+    # starling_account::OFFLINE reads it as the crate builds: an environment variable, not a Cargo feature,
+    # so the game's symbol names stay the same in both builds and a mod store library loads in either.
+    if args.online:
+        os.environ["STARLING_ONLINE"] = "1"
+    else:
+        os.environ.pop("STARLING_ONLINE", None)
 
     sdk = sdk_dir()
     ndk = Path(os.environ.get("ANDROID_NDK_HOME") or sdk / "ndk" / NDK)
@@ -533,6 +567,9 @@ def main():
         if not path.exists():
             sys.exit(f"build_apk: missing {path}")
 
+    if args.check:
+        build_library(args.profile, ndk, sdk, args.abi, check=True)
+        return
     if not args.no_build:
         build_library(args.profile, ndk, sdk, args.abi)
     profile_dir = "debug" if args.profile == "dev" else args.profile
@@ -576,7 +613,8 @@ def main():
     add_code(out / "base.apk", libraries, dex, out / "unsigned.apk", args.abi)
     aligned = out / "aligned.apk"
     run(tool(build_tools, "zipalign"), "-P", "16", "-f", "4", out / "unsigned.apk", aligned)
-    apk = out / f"starling{'-' + variant if variant else ''}-{VERSION_NAME}-{args.abi}.apk"
+    kind = ("-" + variant if variant else "") + ("-online" if args.online else "")
+    apk = out / f"starling{kind}-{VERSION_NAME}-{args.abi}.apk"
     sign(build_tools, aligned, apk, out)
     print(apk)
     if args.zip:

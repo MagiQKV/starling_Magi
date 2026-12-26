@@ -1,0 +1,1 @@
+sunrise-client-gameplay game::load_conditions::startup_tests::startup_recipe_uses_registered_condition lib daily resources

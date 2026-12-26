@@ -1,3 +1,5 @@
+import ast
+import contextlib
 import hashlib
 import io
 import json
@@ -12,6 +14,7 @@ import unittest
 from unittest import mock
 import zipfile
 
+from tests.git_fixture import isolated_git_env
 from tools import agent_control_e2e, check_public_tree, lab
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,13 +67,14 @@ class ArtifactTests(unittest.TestCase):
         client, server = b"client", b"server"
         lock = {"minecraft": {"version": "26.3", "manifest_sha1": "0" * 40, "java_major": 25,
                               "client_sha1": hashlib.sha1(client).hexdigest(),
-                              "server_sha1": hashlib.sha1(server).hexdigest()}}
+                              "server_sha1": hashlib.sha1(server).hexdigest(),
+                              "libraries_sha256": lab.libraries_digest({})}}
         manifest = {"id": "26.3", "javaVersion": {"majorVersion": 25},
                     "downloads": {"client": {"sha1": lock["minecraft"]["client_sha1"]},
                                   "server": {"sha1": lock["minecraft"]["server_sha1"]}}}
         with tempfile.TemporaryDirectory() as temp, mock.patch("urllib.request.urlopen") as request, \
                 mock.patch.dict("os.environ", {}, clear=False) as environment:
-            environment.pop("HORIZON_SERVER_JAR", None)
+            environment.pop("SUNRISE_SERVER_JAR", None)
             launcher, cache = Path(temp) / "minecraft", Path(temp) / "cache"
             version = launcher / "versions" / "26.3"
             version.mkdir(parents=True)
@@ -97,28 +101,36 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pinned 26.3 release"):
                 lab.import_manifest(lock, Path(temp) / "cache", Path(temp))
 
-    def test_republished_launcher_manifests_are_accepted_and_unknown_ones_rejected(self):
-        manifest = {"id": "26.3", "javaVersion": {"majorVersion": 25}, "assetIndex": {"sha1": "a"},
-                    "downloads": {"client": {"sha1": "1" * 40}, "server": {"sha1": "2" * 40}}}
-        older = json.dumps({**manifest, "assetIndex": {"sha1": "b"}})
-        lock = {"minecraft": {"version": "26.3", "java_major": 25, "client_sha1": "1" * 40, "server_sha1": "2" * 40,
+    def test_a_reissued_manifest_with_the_pinned_content_is_used_and_a_changed_library_refused(self):
+        # A version no code names: the lock entry alone says what is pinned.
+        library = {"downloads": {"artifact": {"path": "a/b.jar", "sha1": "3" * 40},
+                                 "classifiers": {"natives": {"path": "a/c.jar", "sha1": "5" * 40}}}}
+        manifest = {"id": "9.9", "javaVersion": {"majorVersion": 25}, "assetIndex": {"sha1": "a"},
+                    "downloads": {"client": {"sha1": "1" * 40}, "server": {"sha1": "2" * 40}}, "libraries": [library]}
+        lock = {"minecraft": {"version": "9.9", "java_major": 25, "client_sha1": "1" * 40, "server_sha1": "2" * 40,
                               "manifest_sha1": hashlib.sha1(json.dumps(manifest).encode()).hexdigest(),
-                              "accepted_manifest_sha1": [hashlib.sha1(older.encode()).hexdigest()]}}
+                              "libraries_sha256": lab.libraries_digest(manifest)}}
+        changed = {"downloads": {"artifact": {"path": "a/b.jar", "sha1": "4" * 40}}}
+        self.assertEqual(lab.libraries_digest({"libraries": [library, changed]}),
+                         lab.libraries_digest({"libraries": [changed, library]}))
         with tempfile.TemporaryDirectory() as temp:
             launcher, cache = Path(temp) / "minecraft", Path(temp) / "cache"
-            source = launcher / "versions" / "26.3" / "26.3.json"
+            source = launcher / "versions" / "9.9" / "9.9.json"
             source.parent.mkdir(parents=True)
-            source.write_text(older)
-            self.assertEqual(lab.import_manifest(lock, cache, launcher)["assetIndex"], {"sha1": "b"})
-            # The launcher's newer copy replaces the cached one, keeping it in step with its asset index.
+            # Mojang re-issued it for the asset index alone: used, whatever its own sha1.
+            source.write_text(json.dumps({**manifest, "assetIndex": {"sha1": "re-issued"}}))
+            self.assertEqual(lab.import_manifest(lock, cache, launcher)["assetIndex"], {"sha1": "re-issued"})
+            # The launcher's newer copy replaces the imported one, keeping it in step with its asset index.
             source.write_text(json.dumps(manifest))
             self.assertEqual(lab.import_manifest(lock, cache, launcher)["assetIndex"], {"sha1": "a"})
+            # Offline, with no launcher file: the imported copy stands.
             source.unlink()
             self.assertEqual(lab.import_manifest(lock, cache, launcher)["assetIndex"], {"sha1": "a"})
-            source.write_text(json.dumps({**manifest, "assetIndex": {"sha1": "c"}}))
-            with self.assertRaisesRegex(ValueError, "does not know yet"):
-                lab.import_manifest(lock, cache, launcher)
-
+            for different in ({**manifest, "libraries": [changed]}, {**manifest, "libraries": []},
+                              {**manifest, "javaVersion": {"majorVersion": 26}}):
+                source.write_text(json.dumps(different))
+                with self.assertRaisesRegex(ValueError, "libraries or Java version differ"):
+                    lab.import_manifest(lock, cache, launcher)
 
     def test_sourcefile_metadata_covers_inner_classes(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -176,13 +188,13 @@ class ArtifactTests(unittest.TestCase):
 class PublicationTests(unittest.TestCase):
     def test_private_paths_rejected(self):
         for path in [".local/minecraft/source.java", "decompiled/Foo.txt", "game.JAR", "capture.jfr", "source/Foo.java",
-                     "fixtures/26.3/horizon-data.bin"]:
+                     "fixtures/26.3/sunrise-data.bin"]:
             self.assertTrue(check_public_tree.prohibited(path), path)
-        for path in ["tools/lab.py", "crates/horizon-core/src/lib.rs", "Cargo.lock", "docs/analysis.md",
-                     "mods/horizon/src/main/java/dev/horizonlab/HorizonLab.java",
-                     "mods/horizon-lab/src/main/java/dev/horizonlab/HorizonLab.java"]:
+        for path in ["tools/lab.py", "crates/sunrise-core/src/lib.rs", "Cargo.lock", "docs/analysis.md",
+                     "mods/sunrise/src/main/java/dev/sunriselab/SunriseLab.java",
+                     "mods/sunrise-lab/src/main/java/dev/sunriselab/SunriseLab.java"]:
             self.assertFalse(check_public_tree.prohibited(path), path)
-        self.assertTrue(check_public_tree.prohibited("mods/horizon/src/main/java/net/minecraft/Client.java"))
+        self.assertTrue(check_public_tree.prohibited("mods/sunrise/src/main/java/net/minecraft/Client.java"))
         for path in ["tools/JfrSummary.java", "tests/java/JfrFixture.java",
                      "packaging/android/java/io/github/juanluci/starling/StarlingActivity.java",
                      "packaging/android/java/io/github/juanluci/starling/LauncherActivity.java"]:
@@ -194,7 +206,7 @@ class PublicationTests(unittest.TestCase):
     def test_copied_data_fixer_tables_are_rejected_in_the_tree_only(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+            env = isolated_git_env()
             def git(*args):
                 subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
                                cwd=directory, env=env, check=True, capture_output=True)
@@ -214,7 +226,7 @@ class PublicationTests(unittest.TestCase):
             self.assertEqual(check().returncode, 0, check().stderr)
             for path, text in [("crates/a/src/items.rs", flattening), ("data/states.txt", states),
                                ("data/states.json", json.dumps(states.splitlines())),
-                               ("crates/horizon-world/src/datafix/block_state_data.txt", "retired\n")]:
+                               ("crates/sunrise-world/src/datafix/block_state_data.txt", "retired\n")]:
                 with self.subTest(path=path):
                     commit(path, text)
                     result = check()
@@ -229,17 +241,16 @@ class PublicationTests(unittest.TestCase):
     def test_force_added_ignored_file_is_detected_in_index_and_history(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
-            real_check_output = subprocess.check_output
             def git(*args):
-                return real_check_output(["git", *args], cwd=directory, stderr=subprocess.DEVNULL)
+                return subprocess.check_output(["git", *args], cwd=directory, stderr=subprocess.DEVNULL,
+                                               env=isolated_git_env())
             git("init", "-b", "main")
             (directory / ".gitignore").write_text("/.local/\n")
             (directory / ".local").mkdir()
             (directory / ".local" / "artifact.txt").write_text("private fixture")
             git("add", ".gitignore")
             git("add", "-f", ".local/artifact.txt")
-            with mock.patch("tools.check_public_tree.subprocess.check_output",
-                            side_effect=lambda command: git(*command[1:])):
+            with contextlib.chdir(directory):
                 self.assertIn(".local/artifact.txt", check_public_tree.paths_in_repository())
                 git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
                 self.assertIn(".local/artifact.txt", check_public_tree.paths_in_repository(history=True))
@@ -251,7 +262,7 @@ class PublicationTests(unittest.TestCase):
                 (directory / "README.md").write_text("public\n")
                 git("add", "README.md")
                 git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "public")
-                self.assertEqual(check_public_tree.paths_in_repository(True, ["HEAD~1..HEAD"]), ["README.md", ""])
+                self.assertEqual(check_public_tree.paths_in_repository(True, ["HEAD~1..HEAD"]), {"README.md", ""})
 
 
 def library(name, os_name=None):
@@ -383,9 +394,101 @@ class GameEnvScreenTests(unittest.TestCase):
                 os.environ.pop("DISPLAY", None)
                 env = agent_control_e2e.game_env("e2e", home=home)
                 run.assert_not_called()
-                self.assertEqual(env["HORIZON_HOME"], home)
+                self.assertEqual(env["SUNRISE_HOME"], home)
                 self.assertNotIn("VSCREEN", env)
+
+
+class FreePortTests(unittest.TestCase):
+    def test_a_port_another_process_has_claimed_is_skipped(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(lab.tempfile, "gettempdir", return_value=temp), \
+                mock.patch.object(lab, "_PORT_LOCKS", []) as held:
+            first = lab.free_port()
+            claimed = Path(temp).glob("sunrise-harness-ports-*/" + str(first))
+            self.assertEqual(len(list(claimed)), 1)
+            # The OS hands out the claimed number again, then another one: the claimed number is not returned.
+            real = lab.socket.socket
+            answers = iter([first, first])
+
+            class Sock(real):
+                def bind(self, address):
+                    return super().bind(("127.0.0.1", next(answers, 0)))
+
+            with mock.patch.object(lab.socket, "socket", Sock):
+                second = lab.free_port()
+            self.assertNotEqual(second, first)
+            self.assertEqual(len(held), 2)
+            for handle in held:
+                handle.close()
+
+
+class ExactFloatTests(unittest.TestCase):
+    def test_a_printed_float_reads_back_to_its_own_bits(self):
+        for bits in [0x00000001, 0x007FFFFF, 0x00800000, 0x3DCCCCCD, 0x3F800000, 0x3F800001, 0x7F7FFFFF,
+                     0xBF800000, 0xC2C80001, 0x80000001]:
+            value = struct.unpack(">f", struct.pack(">I", bits))[0]
+            for text in [repr(value), f"{value:.9g}"]:
+                self.assertEqual(lab.f32_bits(lab.exact_json(f"[{text}]")[0]), bits, text)
+
+    def test_a_decimal_near_a_midpoint_rounds_once(self):
+        # Parsed to a double first, this lands on 1.0; the exact value is just past the midpoint.
+        number = lab.exact_json("[1.00000005960464477539062501]")[0]
+        self.assertEqual(struct.unpack(">I", struct.pack(">f", number))[0], 0x3F800000)
+        self.assertEqual(lab.f32_bits(number), 0x3F800001)
+
+    def test_signed_zero_integers_and_overflow(self):
+        self.assertEqual(lab.f32_bits(lab.exact_json("[-0.0]")[0]), 0x80000000)
+        self.assertEqual(lab.f32_bits(lab.exact_json("[0]")[0]), 0)
+        self.assertEqual(lab.f32_bits(lab.exact_json("[1]")[0]), 0x3F800000)
+        self.assertEqual(lab.f32_bits(lab.exact_json("[3.5e38]")[0]), 0x7F800000)
+        self.assertEqual(lab.f64_bits(lab.exact_json("[-0.0]")[0]), 0x8000000000000000)
+
+    def test_ulps_count_across_zero(self):
+        self.assertEqual(lab.ulps(0x3F800000, 0x3F800002), 2)
+        self.assertEqual(lab.ulps(0x80000001, 0x00000001), 2)
+        self.assertEqual(lab.ulps(0x80000000, 0x00000000), 0)
+        self.assertIsNone(lab.float_difference(lab.exact_json("[0.1]")[0], lab.exact_json("[0.10000000149011612]")[0]))
+        self.assertEqual(lab.float_difference(lab.exact_json("[0.1]")[0], lab.exact_json("[0.1]")[0], 64), None)
+        self.assertEqual(lab.float_difference(lab.exact_json("[0.1]")[0], lab.exact_json("[0.10000000149011612]")[0], 64),
+                         "107374182 ulp")
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GameBuildVariantTests(unittest.TestCase):
+    """The harnesses and the prebuild agree on the build of the game: the vanilla build (lab.VANILLA_GAME) in the
+    shared target folder, and the game with its extras only in a folder of its own. The same holds for a build of
+    sunrise-client, whose default features carry the extras too."""
+
+    VARIANTS = {"VANILLA_GAME", "extras_game"}
+
+    def test_every_harness_build_of_the_game_names_its_variant(self):
+        unnamed = []
+        helpers = [ROOT / "tools" / name for name in ("lan_e2e.py", "audio_harness.py", "oracle_harness.py")]
+        for path in sorted(ROOT.glob("tools/test_*_parity.py")) + helpers:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.List):
+                    continue
+                words = {element.value for element in node.elts
+                         if isinstance(element, ast.Constant) and isinstance(element.value, str)}
+                if "cargo" not in words or "metadata" in words or not words & {"sunrise-game", "sunrise-official",
+                                                                               "sunrise-client"}:
+                    continue
+                names = {name.attr if isinstance(name, ast.Attribute) else name.id
+                         for element in node.elts if isinstance(element, ast.Starred)
+                         for name in ast.walk(element.value) if isinstance(name, (ast.Attribute, ast.Name))}
+                if not names & self.VARIANTS and "--target-dir" not in words:
+                    unnamed.append(f"{path.name}:{node.lineno}")
+                if names >= self.VARIANTS:
+                    # The vanilla build in the extras' folder: an Extra's harness would test the game without it.
+                    unnamed.append(f"{path.name}:{node.lineno}: both")
+        # frame_identity's BUILD gets its target folder in build(), for its base build and the change's.
+        self.assertIn("'--target-dir'", (ROOT / "tools/test_frame_identity_parity.py").read_text(encoding="utf-8"))
+        self.assertEqual([name for name in unnamed if not name.startswith("test_frame_identity_parity.py:")], [])
+
+    def test_the_extras_folder_is_named_from_the_repository_root(self):
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(lab.ROOT / ".local" / "parity-target")}):
+            self.assertEqual(lab.extras_game(), ["--target-dir", os.path.join(".local", "parity-target", "extras")])
+        with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "target"}):
+            self.assertEqual(lab.extras_target(), lab.ROOT / "target" / "extras")

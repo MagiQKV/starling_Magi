@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::general::rider_position_tests::a_vehicle_types_part_places_its_passenger_on_the_server_tick lib daily resources
+sunrise-client cut_layout::game::remote::general::tests::a_vehicle_types_part_places_the_window_passenger lib daily resources

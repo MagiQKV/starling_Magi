@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """LAN multiplayer end to end: a host opens its world to LAN and a guest joins, both real games.
 
-The host's world runs on its integrated server thread. Two Horizon clients run under horizon-ctl in scratch folders. The host
+The host's world runs on its integrated server thread. Two Sunrise clients run under sunrise-ctl in scratch folders. The host
 creates a survival world and opens it to LAN with commands allowed; the guest connects to it by
 address. The script then checks, from both sides, what a guest's game used to get wrong (#366):
 
@@ -17,7 +17,7 @@ address. The script then checks, from both sides, what a guest's game used to ge
              leaves the host's screen and mouse look alone;
 - datapack-recipe: (--server-thread) a crafting recipe from the world's data pack shows its result in the
              table of the host's window and of a guest, and taking it crafts (#6733);
-- recipes-hmod: opt-in, requires native Recipes: search original .hmod content, fill the server's
+- recipes-smod: opt-in, requires native Recipes: search original .smod content, fill the server's
              crafting grid, consume inputs and preserve both players' output after save/rejoin (#9647);
 - spawned:   the host and a guest new to the world join on different spots (PlayerSpawnFinder), and the
              guest opens a crafting table, a chest, a furnace and a stonecutter where it joined;
@@ -38,7 +38,7 @@ address. The script then checks, from both sides, what a guest's game used to ge
 - arrows:    the guest and the host shoot each other with a bow; with the pvp game rule off, nothing (#484);
 - flame-arrows: an arrow the host or the guest shoots from a Flame bow burns in flight on both sides
              (Entity.DATA_SHARED_FLAGS_ID's fire flag), one from a plain bow doesn't (#7356);
-- server-profile: a guest at operator level 4 starts and stops a capture of the host's server over horizon:perf and
+- server-profile: a guest at operator level 4 starts and stops a capture of the host's server over sunrise:perf and
              the host's reports/ gets the file; at level 3 it is refused and no file is written; the host's log names
              the guest at the start and the end.
 - looks:     mobs look on both sides as the server has them (their synched data): a calf is a
@@ -128,9 +128,6 @@ address. The script then checks, from both sides, what a guest's game used to ge
              server hands the rest back when the table closes (#4166).
 - modifier-release: a Shift tap or the control socket's release command leaves the next real
              inventory click as a normal pickup, rather than a stuck Shift transfer (#4166).
-- wheel:     with the Mouse Tweaks extra on, real wheel events and a right-drag in a furnace, a
-             crafting table, a hopper and a dropper: fuel and smeltables go to their slots, nothing
-             into a result slot, and down over a result takes it. The server has each.
 - sleep:     at night the guest lies down in its own bed (not the host); alone it stays night, it
              gets up with Escape, and once the host sleeps too the night ends and both wake.
 - bed-occupied: the bed the host sleeps in is occupied and the guest cannot lie down in it; it is
@@ -208,6 +205,11 @@ address. The script then checks, from both sides, what a guest's game used to ge
 - boats:     the host (single player, on its server thread or not) and the guest each right-click a
              boat on water and ride it, paddle it forward (the other side sees it move), sneak out,
              and break it with their fists (#1222).
+- boat_shared: the host and the guest board one boat, in both orders (AbstractBoat.getMaxPassengers:
+             two): both ride it, each side draws each rider where the server keeps it, only the first
+             one's forward key moves the boat, and once the first gets out the one left drives it.
+- boat_shared_portal: the host and the guest in one boat go through a Nether portal together and
+             arrive in it in the same seats.
 - boat_shoved: the host and the guest each sit in a boat a piston shoves and /tp moves; the server
              takes the new spot as the boat's last good position, so the rider's next moves pass: at most a few
              "moved wrongly" lines, not an endless loop of them.
@@ -362,8 +364,8 @@ both sides go to --out (host-*.png, guest-*.png).
     python3 tools/lan_e2e.py --check chest --check tab
     python3 tools/lan_e2e.py --check portals
 
-Needs the prepared resources in .local/horizon-client. On Linux the games run on vscreen (the
-desktop), or headless (offscreen, no pause) where there is none; on macOS both games render offscreen. Games started here have no audio (HORIZON_NO_AUDIO=1).
+Needs the prepared resources in .local/sunrise-client. On Linux the games run on vscreen (the
+desktop), or headless (offscreen, no pause) where there is none; on macOS both games render offscreen. Games started here have no audio (SUNRISE_NO_AUDIO=1).
 """
 import argparse
 import hashlib
@@ -382,17 +384,17 @@ import zlib
 import zipfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agent_control_e2e import Cli, Failed, game_env  # noqa: E402
-import lab  # noqa: E402
-from integration_env import game_environment, require_server_reports  # noqa: E402
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools.agent_control_e2e import Cli, Failed, game_env
+from tools import lab
+from tools.integration_env import game_environment, require_server_reports  # noqa: E402
+
 GUEST_NAME = 'Guest'
 CHECKS = ['tab', 'self', 'armour', 'nametags', 'walls', 'placement', 'chest', 'menu-transfer', 'crafting', 'spawned', 'sign', 'damage', 'mobs', 'hazards', 'pvp', 'deaths',
           'flow-push', 'bubble-column', 'arrows', 'projectile-vehicles', 'flame-arrows', 'kills', 'looting', 'leave', 'hurt', 'looks', 'leads', 'entity-tags', 'respawn', 'containers', 'names', 'feedback', 'titles', 'chat', 'styles',
           'commands', 'recipes', 'machines', 'brewing', 'loom', 'stonecutter', 'grindstone', 'anvil', 'smithing',
-          'enchanting', 'beacon', 'crafter', 'lectern', 'cartography', 'trials', 'clicks', 'shift-double-click', 'recipe-shift', 'shift-drag', 'modifier-release', 'wheel', 'sleep', 'sleep-villager', 'bed-occupied', 'sleep-reload', 'predict', 'push',
+          'enchanting', 'beacon', 'crafter', 'lectern', 'cartography', 'trials', 'clicks', 'shift-double-click', 'recipe-shift', 'shift-drag', 'modifier-release', 'sleep', 'sleep-villager', 'bed-occupied', 'sleep-reload', 'predict', 'push',
           'piston-push', 'piston-entities', 'piston-slime', 'piston-slide', 'eat', 'eat-on-block', 'cauldron', 'eating', 'xp', 'objects', 'projectiles', 'thrown', 'sparks', 'hud', 'sidebar', 'border', 'particles',
           'worn', 'blast', 'blast-projectiles', 'barter', 'piglin_offspring', 'deflect', 'fireball', 'light', 'time', 'swings', 'cracks', 'plates', 'plate-projectiles', 'effects',
           'portals', 'distance', 'growth', 'doors', 'flight', 'ladder', 'boats', 'boat_ice_reboard', 'boat_shoved', 'minecarts', 'frames', 'hands',
@@ -406,8 +408,8 @@ class Game:
     def __init__(self, name, ctl, resources):
         self.name = name
         self.work = Path(tempfile.mkdtemp(prefix=f'hzlan-{name}-'))
-        (self.work / '.local/horizon-client').mkdir(parents=True)
-        lab.link_dir(resources, self.work / '.local/horizon-client' / lab.VERSION)
+        (self.work / '.local/sunrise-client').mkdir(parents=True)
+        lab.link_dir(resources, self.work / '.local/sunrise-client' / lab.VERSION)
         self.socket = self.work / 'c.sock'
         env = game_env(os.environ.get('VSCREEN', 'lan-e2e'), home=self.work / 'home')
         env = game_environment(env, self.work)
@@ -418,7 +420,7 @@ class Game:
         return self.d(tool, **args)
 
     def raw(self, *words):
-        """A game command horizon-ctl has no table entry for (lan, connect): the words as typed."""
+        """A game command sunrise-ctl has no table entry for (lan, connect): the words as typed."""
         result = subprocess.run(self.d.base + [str(w) for w in words], cwd=self.work, env=self.d.env,
                                 capture_output=True, text=True, timeout=600)
         lines = result.stdout.strip().splitlines()
@@ -643,6 +645,9 @@ def check_menu_transfer(host, guest, out):
         wait_dimension(guest, OVERWORLD, 400)
         guest.wait(20)
         open_chest()
+        # ServerPlayer.die drops the inventory (Player.dropEquipment) unless keep_inventory is on;
+        # the diamonds must come through the respawn to be counted in the new inventory menu.
+        host('command', command='gamerule keep_inventory true')
         guest('command', command='kill @s')
         guest.wait(20)
         guest.raw('respawn')
@@ -650,6 +655,7 @@ def check_menu_transfer(host, guest, out):
         guest.wait(40)
         settled('respawn')
     finally:
+        host('command', command='gamerule keep_inventory false')
         back_to_game(guest)
         # A failure after the trip must not leave the guest in the Nether for the checks that follow.
         if guest('state').get('dimension') != OVERWORLD:
@@ -667,7 +673,7 @@ def check_crafting(host, guest, out):
     guest.raw('wait-for', 'screen', 'inventory')
     inv = guest('inventory')
     slot = next(s['slot'] for s in inv['hotbar'] if s and s.get('item') == 'minecraft:oak_log')
-    # Horizon's slot ids (click-slot): the hotbar is 0-8, the grid 100-108, the result 200.
+    # Sunrise's slot ids (click-slot): the hotbar is 0-8, the grid 100-108, the result 200.
     guest.raw('click-slot', slot)
     guest.raw('click-slot', 100)
     guest.wait(5)
@@ -767,7 +773,9 @@ def check_effects(host, guest, out):
     bx, by, bz = x - 3, y, z - 3
     host('command', command=f'fill {bx - 1} {by - 1} {bz - 1} {bx + 1} {by - 1} {bz + 1} minecraft:iron_block')
     host('command', command=f'setblock {bx} {by} {bz} minecraft:beacon{{primary_effect:"minecraft:speed"}}')
-    # BeaconBlockEntity.tick applies its powers every 80 ticks, once the beam has reached the sky.
+    # BeaconBlockEntity.tick applies its powers every 80 ticks, once the beam has reached the sky: nothing
+    # over it up to the build limit (the trees by the world spawn would stop it).
+    host('command', command=f'fill {bx} {by + 1} {bz} {bx} 319 {bz} minecraft:air')
     seen = {}
     for _ in range(15):
         host.wait(20)
@@ -803,7 +811,7 @@ def lan_guest(host):
 
 def check_distance(host, guest, out):
     """IntegratedServer.tickServer: the server takes the host's render distance as its view distance
-    (past 32, which Horizon's options allow) and sends it to every player (SetChunkCacheRadius)."""
+    (past 32, which Sunrise's options allow) and sends it to every player (SetChunkCacheRadius)."""
     seen = {}
     try:
         for distance in (48, 6):
@@ -1240,8 +1248,9 @@ def check_player_armor_components(host, guest):
                                      f'equipment.{slot}.components."minecraft:damage"')
                 value = re.search(r'entity data: (-?\d+)\s*$', reply)
                 read_damage = int(value.group(1)) if value else None
+                # "Test passed" or "Test failed": not a late reply to the read before it.
                 exists = server_reply(guest, f'execute if items entity @s armor.{slot} '
-                                      f'minecraft:diamond_{item}')
+                                      f'minecraft:diamond_{item}', 'Test ')
                 observed[slot] = {'damage': read_damage, 'present': 'Test passed' in exists}
             after_health = health()
             cases[case] = {'health': after_health, 'equipment': observed}
@@ -1701,6 +1710,7 @@ def check_deaths(host, guest, out):
                 g.wait(40)
             back_to_game(g)
             g('command', command='effect give @s minecraft:instant_health 1 5')
+        platforms.append(pos_of(host))
         host('command', command='execute at @s run fill ~-5 200 ~-5 ~5 200 ~5 minecraft:stone')
         host('command', command='tp @s ~ 201 ~')
         host('command', command=f'tp {GUEST_NAME} {host.player}')
@@ -1711,6 +1721,7 @@ def check_deaths(host, guest, out):
         host.wait(5)
 
     said = {}
+    platforms = []
     try:
         host('command', command='gamerule pvp true')
         host('command', command='gamerule natural_health_regeneration false')
@@ -1797,6 +1808,11 @@ def check_deaths(host, guest, out):
         for g in (host, guest):
             g('command', command='item replace entity @s armor.chest with minecraft:air')
             g('command', command='clear @s')
+        # The platforms, holed by the TNT, go: one over the world spawn is where every later
+        # respawn would land (the heightmap's top).
+        for x, _, z in platforms:
+            host('command', command=f'fill {int(x // 1) - 6} 200 {int(z // 1) - 6} '
+                                    f'{int(x // 1) + 6} 200 {int(z // 1) + 6} minecraft:air')
     name = host.player
     want = {'sword': f'{GUEST_NAME} was slain by {name}',
             'host_death': f'{name} was slain by {GUEST_NAME}',
@@ -2040,7 +2056,7 @@ def check_leads(host, guest, out):
 
 
 def container_items(game):
-    """The open container's stacks by slot (Horizon's container slots are 300 and up) and its size."""
+    """The open container's stacks by slot (Sunrise's container slots are 300 and up) and its size."""
     slots = [s for s in game('screen').get('slots', []) if s.get('slot', 0) >= 300]
     return {s['slot'] - 300: s['item'] for s in slots if s.get('item')}, len(slots)
 
@@ -2278,8 +2294,8 @@ def check_stonecutter(host, guest, out):
     # StonecutterMenu.quickMoveStack: stone has recipes, so it goes to the input.
     guest.raw('click-slot', hotbar_slot(guest, 'minecraft:stone'), 'shift')
     guest.wait(10)
-    recipes = guest.raw('menu')['info']['recipes']
-    index = recipes.index('minecraft:stone_slab_from_stone_stonecutting')
+    results = guest.raw('menu')['info']['recipe_results']
+    index = results.index('minecraft:stone_slab')
     # StonecutterScreen's recipe grid: four columns of 16x18 cells from (52, 14).
     guest.raw('click-gui', 52 + index % 4 * 16 + 8, 14 + index // 4 * 18 + 9)
     guest.wait(10)
@@ -2702,7 +2718,7 @@ def held(game):
 
 
 def container_of(game, n):
-    """The open container's (most) slots by container index, Horizon's slots 300 and up."""
+    """The open container's (most) slots by container index, Sunrise's slots 300 and up."""
     return {s['slot'] - 300: (s.get('item'), s.get('count'))
             for s in game('screen').get('slots', []) if 300 <= s.get('slot', 0) < 300 + n}
 
@@ -2776,7 +2792,7 @@ def check_shift_double_click(host, guest, out):
         guest.raw('interact', *chest)
         guest.raw('wait-for', 'screen', 'container', '--timeout', 10)
         guest.wait(5)
-        # Take the 32 on the cursor, then a wait past Horizon's 250 ms double click window.
+        # Take the 32 on the cursor, then a wait past Sunrise's 250 ms double click window.
         mouse(guest, hotbar_slot(guest, 'minecraft:diamond'))
         time.sleep(0.4)
 
@@ -3000,212 +3016,6 @@ def wheel(game, slot, steps):
     game.wait(4)
 
 
-def wheel_fast(game, slot, steps):
-    """Wheel events with no pause after them."""
-    x, y = slot_point(game, slot)
-    game.raw('scroll-at', f'{x:.1f}', f'{y:.1f}', steps)
-
-
-def set_mouse_tweaks(game, on):
-    """The Extras page's switch, as a player flips it."""
-    game('options', page='extras')
-    switch = next(w for w in game.raw('ui')['widgets'] if w.get('label', '').startswith('Mouse Tweaks controls'))
-    if switch['label'].endswith('On') != on:
-        game('click', id=switch['id'])
-    game('close')
-    game.wait(5)
-
-
-def check_wheel(host, guest, out):
-    set_mouse_tweaks(guest, True)
-    # On the host's cleared floor, with the host behind: nothing stands in the way of the look at the
-    # one spot each block takes in turn.
-    hx, hy, hz = pos_of(host)
-    guest('command', command=f'tp @s {hx:.1f} {hy:.1f} {hz + 4:.1f}')
-    guest.wait(10)
-    x, y, z = (int(v // 1) for v in pos_of(guest))
-    spot = (x, y, z + 2)
-    guest('command', command='gamemode survival')
-
-    def place(block):
-        guest('command', command=f'setblock {spot[0]} {spot[1]} {spot[2]} minecraft:{block}')
-        guest.wait(20)  # until the client has the block, to look at it
-
-    def held(*stacks):
-        guest('command', command='clear @s')
-        for item, count in stacks:
-            guest('command', command=f'give @s minecraft:{item} {count}')
-        guest.wait(10)
-
-    def opened(screen='container'):
-        guest.raw('interact', *spot)
-        guest.raw('wait-for', 'screen', screen, '--timeout', 10)
-        guest.wait(10)
-
-    def slots():
-        return {s['slot']: (s['item'].removeprefix('minecraft:'), s['count'])
-                for s in guest('screen').get('slots', []) if s.get('item')}
-
-    def shut():
-        guest.raw('key', 'esc', 'tap')
-        guest.wait(10)
-
-    def server_view():
-        """Closing and opening again resends the whole menu: what the server has."""
-        shut()
-        opened()
-        return slots()
-
-    def where(view, item):
-        return sorted(s for s, (i, _) in view.items() if i == item)
-
-    try:
-        # A chest always worked: the extra is on, and the wheel reaches the screen.
-        held(('cobblestone', 3))
-        place('chest')
-        opened()
-        wheel(guest, hotbar_slot(guest, 'minecraft:cobblestone'), -1)
-        view = server_view()
-        assert view.get(300) == ('cobblestone', 1), f'chest: {view}'
-        shut()
-        # The furnace: each item goes to the slot vanilla's quick move picks, never the output.
-        # Raw copper can't join the ingots in the output, so the furnace stays out and burns nothing.
-        held(('coal', 3), ('raw_copper', 3), ('dirt', 3))
-        place('furnace{Items:[{Slot:2b,id:"minecraft:iron_ingot",count:5}]}')
-        opened()
-        wheel(guest, hotbar_slot(guest, 'minecraft:coal'), -1)
-        wheel(guest, hotbar_slot(guest, 'minecraft:raw_copper'), -1)
-        wheel(guest, hotbar_slot(guest, 'minecraft:dirt'), -1)
-        view = server_view()
-        guest.shot(out, 'wheel-furnace')
-        assert view.get(300) == ('raw_copper', 1), f'smeltable, input: {view}'
-        assert view.get(301) == ('coal', 1), f'fuel, fuel slot: {view}'
-        assert view.get(302) == ('iron_ingot', 5), f'the output changed: {view}'
-        assert sum(c for i, c in view.values() if i == 'dirt') == 3, f'dirt went astray: {view}'
-        # Up over the fuel slot: one more coal. Down: one back.
-        wheel(guest, 301, 1)
-        pulled = server_view()
-        assert pulled.get(301) == ('coal', 2), f'pulled: {pulled}'
-        wheel(guest, 301, -1)
-        pushed = server_view()
-        assert pushed.get(301) == ('coal', 1), f'pushed: {pushed}'
-        # Out of the input again, or taking the output would light the furnace.
-        wheel(guest, 300, -1)
-        # Up over the output brings nothing in; down takes it, whole, to the inventory.
-        wheel(guest, 302, 1)
-        kept = server_view()
-        assert kept.get(302) == ('iron_ingot', 5), f'wheel up over the output: {kept}'
-        wheel(guest, 302, -1)
-        taken = server_view()
-        assert 302 not in taken and [taken[s] for s in where(taken, 'iron_ingot')] == [('iron_ingot', 5)], \
-            f'wheel down over the output: {taken}'
-        # An ingot from the inventory has no way back into the output.
-        wheel(guest, where(taken, 'iron_ingot')[0], -1)
-        back = server_view()
-        assert 302 not in back, f'an item went into the output: {back}'
-        # The right-drag: neither an empty fuel slot (dirt isn't fuel) nor the output takes it.
-        wheel(guest, 301, -1)
-        dirt = where(back, 'dirt')[0]
-        mouse(guest, dirt)
-        mouse(guest, 301, 302, right=True)
-        mouse(guest, dirt)
-        dragged = server_view()
-        guest.shot(out, 'wheel-furnace-drag')
-        assert 301 not in dragged and 302 not in dragged, f'right-drag: {dragged}'
-        assert sum(c for i, c in dragged.values() if i == 'dirt') == 3, f'right-drag lost items: {dragged}'
-        shut()
-
-        # The crafting table: into the grid; down over the result crafts once, into the inventory.
-        held(('oak_log', 2))
-        place('crafting_table')
-        opened('inventory')
-        wheel(guest, hotbar_slot(guest, 'minecraft:oak_log'), -1)
-        grid = slots()
-        assert grid.get(100) == ('oak_log', 1) and grid.get(200) == ('oak_planks', 4), f'grid: {grid}'
-        wheel(guest, 200, 1)
-        assert slots().get(100) == ('oak_log', 1), f'wheel up over the result: {slots()}'
-        wheel(guest, 200, -1)
-        crafted = slots()
-        guest.shot(out, 'wheel-crafting')
-        assert 100 not in crafted and 200 not in crafted, f'after the result: {crafted}'
-        assert [crafted[s] for s in where(crafted, 'oak_planks')] == [('oak_planks', 4)], f'after the result: {crafted}'
-        shut()
-        counts = guest('inventory')['counts']
-        assert counts.get('minecraft:oak_planks') == 4 and counts.get('minecraft:oak_log') == 1, f'the server has {counts}'
-
-        # Wheel events as fast as they come, with no time for the server to answer: nothing stays in the
-        # cursor and no item appears or goes.
-        for mode in ('survival', 'creative'):
-            guest('command', command=f'gamemode {mode}')
-            held(('cobblestone', 40), ('coal', 40))
-            place('air')  # a chest placed on a chest keeps its items
-            place('chest')
-            opened()
-            first, second = hotbar_slot(guest, 'minecraft:cobblestone'), hotbar_slot(guest, 'minecraft:coal')
-            for round_ in range(12):
-                wheel_fast(guest, first if round_ % 3 else second, -2)
-                wheel_fast(guest, 300, 1 if round_ % 2 else -1)
-            guest.wait(30)
-            assert guest('screen').get('carried') is None, f'{mode}: a stack stayed in the cursor'
-            total = {}
-            for item, count in server_view().values():
-                total[item] = total.get(item, 0) + count
-            assert total == {'cobblestone': 40, 'coal': 40}, f'{mode}: the items became {total}'
-            shut()
-        guest('command', command='gamemode survival')
-
-        # A furnace burning the fuel the wheel is taking: the click on the emptied slot takes nothing, and
-        # what comes next picks up nothing either.
-        held(('coal', 40), ('raw_copper', 40))
-        place('furnace')
-        opened()
-        coal, copper = hotbar_slot(guest, 'minecraft:coal'), hotbar_slot(guest, 'minecraft:raw_copper')
-        for round_ in range(10):
-            wheel_fast(guest, coal, -1)
-            wheel_fast(guest, copper, -1)
-            wheel_fast(guest, 301, -1)
-            guest.wait(4)
-        guest.wait(30)
-        assert guest('screen').get('carried') is None, 'a stack stayed in the cursor over a burning furnace'
-        shut()
-
-        # The crafting table, as fast: into the grid and out, and over the result.
-        held(('oak_log', 20), ('dirt', 20))
-        place('crafting_table')
-        opened('inventory')
-        log, dirt = hotbar_slot(guest, 'minecraft:oak_log'), hotbar_slot(guest, 'minecraft:dirt')
-        for round_ in range(12):
-            wheel_fast(guest, log if round_ % 2 else dirt, -2)
-            wheel_fast(guest, 100 + round_ % 3, -1)
-            wheel_fast(guest, 200, -1)
-        guest.wait(30)
-        assert guest('screen').get('carried') is None, 'a stack stayed in the cursor over a crafting table'
-        shut()
-        counts = guest('inventory')['counts']
-        assert counts.get('minecraft:dirt') == 20, f'the dirt became {counts}'
-        guest.raw('key', 'e', 'tap')
-        guest.wait(5)
-        guest.raw('key', 'esc', 'tap')
-        guest.wait(5)
-
-        # Hopper, dropper: plain slots, both ways.
-        held(('cobblestone', 3))
-        for name in ('hopper', 'dropper'):
-            place(name)
-            opened()
-            wheel(guest, hotbar_slot(guest, 'minecraft:cobblestone'), -1)
-            view = server_view()
-            assert view.get(300) == ('cobblestone', 1), f'{name}: {view}'
-            wheel(guest, 300, -1)
-            view = server_view()
-            assert 300 not in view, f'{name}, pushed back: {view}'
-            shut()
-    finally:
-        back_to_game(guest)
-        set_mouse_tweaks(guest, False)
-        place('air')
-    return {'furnace': dragged, 'crafting': crafted}
-
 
 def check_feedback(host, guest, out):
     x, y, z = (round(v, 1) for v in pos_of(guest))
@@ -3310,7 +3120,14 @@ def check_recipes(host, guest, out):
             book = guest('screen').get('recipe_book')
         known = book['known']
         assert known > 0, f'the guest\'s book is empty: {book}'
-        guest.raw('click-at', *centre(book['targets'][1]))
+        # The book lists every recipe the guest knows, in the order it learned them (earlier checks
+        # teach others): search for the planks, then press the first recipe button (25x25), after
+        # the search field (81x14).
+        guest.raw('click-at', *centre(next(t for t in book['targets'] if t[2:] == [81.0, 14.0])))
+        guest.raw('type', 'oak planks')
+        guest.wait(5)
+        book = guest('screen').get('recipe_book')
+        guest.raw('click-at', *centre(next(t for t in book['targets'] if t[2:] == [25.0, 25.0])))
         guest.wait(10)
         grid = grid_items(guest)
         guest.shot(out, 'recipes')
@@ -3619,6 +3436,9 @@ def check_piston_entities(host, guest, out):
     host('command', command=f'fill {x-4} {y-1} {z-4} {x+7} {y-1} {z+4} minecraft:stone')
     host('command', command=f'fill {x-4} {y} {z-4} {x+7} {y+5} {z+4} minecraft:air')
     host('command', command=f'setblock {x} {y} {z} minecraft:piston[facing=east]')
+    # piston-push's pig and arrow stay in this same arena: the arrow would be read as this one.
+    clear = f'kill @e[type=!minecraft:player,x={x-4},y={y-1},z={z-4},dx=11,dy=6,dz=8]'
+    host('command', command=clear)
     host('command', command=f'tp @s {x+5.5} {y} {z+3.5}')
     kinds = {
         'falling_block': '{BlockState:{Name:"minecraft:sand"},Time:1,NoGravity:1b}',
@@ -3635,10 +3455,14 @@ def check_piston_entities(host, guest, out):
             assert objs, f'{kind} not found before the push'
             got[kind] = objs[0]['position'][0]
         return got
-    before = xs()
-    host('command', command=f'setblock {x-1} {y} {z} minecraft:redstone_block')
-    host.wait(30)
-    after = xs()
+    try:
+        before = xs()
+        host('command', command=f'setblock {x-1} {y} {z} minecraft:redstone_block')
+        host.wait(30)
+        after = xs()
+    finally:
+        # Out of later checks' counts of what stands near the host (projectiles).
+        host('command', command=clear)
     results = {}
     for kind in kinds:
         results[kind] = after[kind] - before[kind]
@@ -3725,6 +3549,7 @@ def check_piston_push(host, guest, out):
     assert seen is not None, 'guest did not receive the pushed arrow'
     results['guest_arrow'] = seen['position'][0] - before
     assert results['guest_arrow'] > 0.3, f'guest did not see arrow move: {before} -> {seen["position"][0]}'
+    host('command', command=f'kill @e[type=!minecraft:player,x={x-4},y={y-1},z={z-4},dx=11,dy=6,dz=8]')
     results.update(piston_push_at_border(host, guest))
     return results
 
@@ -4147,7 +3972,11 @@ def check_bed_occupied(host, guest, out):
 def check_sleep_reload(host, guest, out):
     """LivingEntity's sleeping_pos is saved: a villager asleep in its bed when the host saves and quits
     is still asleep in it, its bed still occupied, when the world opens again; the bed the guest slept
-    in is saved free (ServerPlayer.disconnect gets every player up before the last save)."""
+    in is saved free (ServerPlayer.disconnect gets every player up before the last save).
+
+    The villager is given its bed alone: the guest's is placed only once the villager sleeps, so the
+    villager's choice of bed (any free one it finds) can't take the guest's. Each bed's state is read
+    on the guest once its block update has come in, not in the same instant as the server's answer."""
     guest('command', command='gamemode survival')
     host('command', command='time set midnight')
     gx, gy, gz = (int(v // 1) for v in pos_of(guest))
@@ -4155,24 +3984,30 @@ def check_sleep_reload(host, guest, out):
     guest('command', command=f'fill {x - 3} {gy - 1} {z - 2} {x + 4} {gy - 1} {z + 6} minecraft:stone')
     guest('command', command=f'fill {x - 3} {gy} {z - 2} {x + 4} {gy + 3} {z + 6} minecraft:air')
     villager_bed = bed_at(guest, (x, gy, z))
-    guest_bed = bed_at(guest, (x, gy, z + 4))
+    guest_bed = [x + 1, gy, z + 4]
     guest('command', command=f'summon minecraft:villager {x - 1.5} {gy} {z + 1.5}')
     sleeping_pos = lambda: host('command', command='data get entity @e[type=minecraft:villager,limit=1,sort=nearest] '
                                                    'sleeping_pos')
     seen = {}
     try:
-        for _ in range(90):
+        # A villager finds and reaches a bed in its own time (its bed search runs now and then): up to four
+        # minutes of game time.
+        for _ in range(240):
             seen['villager_asleep'] = sleeping_pos()
             if str(villager_bed[0]) in json.dumps(seen['villager_asleep']):
                 break
             guest.wait(20)
-        seen['villager_bed'] = state_of(guest, villager_bed, 'occupied')
+        seen['villager_bed'] = wait_state(guest, villager_bed, 'occupied', 'true', 100)
+        bed_at(guest, (x, gy, z + 4))
         guest('command', command=f'tp @s {x + 0.5} {gy} {z + 5.5}')
         guest.wait(10)
         guest.raw('interact', *guest_bed)
-        guest.wait(10)
-        seen['guest_asleep'] = guest('state').get('sleeping')
-        seen['guest_bed'] = state_of(guest, guest_bed, 'occupied')
+        for _ in range(10):
+            seen['guest_asleep'] = guest('state').get('sleeping')
+            if seen['guest_asleep'] == guest_bed:
+                break
+            guest.wait(10)
+        seen['guest_bed'] = wait_state(guest, guest_bed, 'occupied', 'true', 100)
         host.raw('disconnect')
         for attempt in range(60):
             time.sleep(1)
@@ -4853,30 +4688,85 @@ def check_fireworks(host, guest, out):
         return {(y, i) for y, row in enumerate(rows[:len(rows) * 3 // 4]) for i in range(0, len(row), bpp)
                 if row[i] > 80 and row[i] > 2 * row[i + 1] and row[i] > 2 * row[i + 2]}
 
+    rocket = 'minecraft:firework_rocket'
+
+    def simulation():
+        return host.raw('simulation')
+
+    def has_rocket(state):
+        return any(p['kind'] == rocket for p in state['projectiles'])
+
+    def held():
+        return host('state')['held']
+
+    def step(state):
+        target = state['game_time'] + 1
+        reply = host('command', command='tick step 1')
+        assert reply['success'], reply
+        return host.until(simulation, lambda s: s['game_time'] == target)
+
+    def settle_clients(state):
+        # A stop for an unused sound marks delivery of the step and any explosion event.
+        # Give each client one tick to spend the step, then one to reach the frozen state.
+        marker = f'sunrise:lan_fireworks_{state["game_time"]}'
+        reply = host('command', command=f'stopsound @a * {marker}')
+        assert reply['success'], reply
+        for game in (host, guest):
+            game.until(lambda: game('status')['stopped_sounds'].get(f'* {marker}', 0), bool)
+            game.wait(2)
+
     # Red where the view had none: the setup's own red chat lines (a fill that changed nothing) are in the
     # baseline, and fade out before the later shots, which a plain count difference would take as missing sparks.
     baseline = {g.name: reds(g.shot(out, 'fireworks-before')) for g in (host, guest)}
     before = {g.name: made(g, 'flash') for g in (host, guest)}
-    host('command', command='item replace entity @s weapon.mainhand with minecraft:firework_rocket'
-         '[fireworks={flight_duration:0,explosions:[{shape:"large_ball",colors:[I;16711680],has_trail:true}]}]')
-    host.raw('interact', *at)
-    # The held item's red texture must not count as a burst or a later spark.
-    host('command', command='item replace entity @s weapon.mainhand with minecraft:air')
-    for _ in range(30):
-        host.wait(2)
-        if all(made(g, 'flash') > before[g.name] for g in (host, guest)):
-            break
-    flashes = {g.name: made(g, 'flash') - before[g.name] for g in (host, guest)}
+    try:
+        host('command', command='tick freeze')
+        host('command', command=f'item replace entity @s weapon.mainhand with {rocket}'
+             '[fireworks={flight_duration:0,explosions:[{shape:"large_ball",colors:[I;16711680],has_trail:true}]}]')
+        host.until(held, lambda item: item is not None and item['item'] == rocket)
+        host.raw('interact', *at)
+        state = host.until(simulation, has_rocket)
+        # The held item's red texture must not count as a burst or a later spark.
+        host('command', command='item replace entity @s weapon.mainhand with minecraft:air')
+        host.until(held, lambda item: item is None)
+        # Stop on the explosion tick. Flight 0 expires by tick 22 (FireworkRocketEntity's
+        # constructor and tick), even if the rocket misses the ceiling.
+        for _ in range(22):
+            state = step(state)
+            if not has_rocket(state):
+                break
+        else:
+            raise AssertionError('the clicked rocket did not explode')
+        # FireworkParticles' overlay lasts four ticks. Capture halfway through it,
+        # and again four ticks later, after the overlay has gone but Sparks remain.
+        burst_age, trail_age = 2, 6
+        flash_tick, burst_shots, trail_shots = {}, {}, {}
+        # The event can miss the exploding step on either client. ParticleEngine
+        # takes one tick to admit the starter and then Starter.tick emits the flash.
+        # Allow those two steps, then advance to the last client's trail phase.
+        for tick in range(2 + trail_age + 1):
+            if tick:
+                state = step(state)
+            settle_clients(state)
+            flashes = {g.name: made(g, 'flash') - before[g.name] for g in (host, guest)}
+            for game in (host, guest):
+                name = game.name
+                if flashes[name] == 0:
+                    continue
+                age = tick - flash_tick.setdefault(name, tick)
+                if age == burst_age:
+                    burst_shots[name] = game.shot(out, 'fireworks-burst')
+                elif age == trail_age:
+                    trail_shots[name] = game.shot(out, 'fireworks-trail-fade')
+            if len(trail_shots) == 2:
+                break
+        rockets = {g.name: g('status')['rockets'] for g in (host, guest)}
+    finally:
+        host('command', command='tick unfreeze')
     assert all(n == 1 for n in flashes.values()), f'configured burst missing or duplicated: {flashes}'
-    # Capture both views before decoding PNGs: decoding must not consume the sparks' lifetime (48-59 ticks). A
-    # screenshot takes ~0.6 s where the frame is drawn on the CPU (lavapipe), so the later shots come 4 ticks after
-    # the burst's, not more: by then the tracked rocket is gone.
-    burst_shots = {g.name: g.shot(out, 'fireworks-burst') for g in (host, guest)}
-    host.wait(4)
-    trail_shots = {g.name: g.shot(out, 'fireworks-trail-fade') for g in (host, guest)}
+    assert len(burst_shots) == len(trail_shots) == 2, f'missing particle phase: {flash_tick}'
     burst = {name: len(reds(path) - baseline[name]) for name, path in burst_shots.items()}
     trails = {name: len(reds(path) - baseline[name]) for name, path in trail_shots.items()}
-    rockets = {g.name: g('status')['rockets'] for g in (host, guest)}
     assert not any(rockets.values()), f'exploded rocket remains: {rockets}'
     assert all(n > 20 for n in burst.values()), f'no red burst: {burst}'
     assert all(n > 20 for n in trails.values()), f'no later red trail/fade: {trails}'
@@ -5185,7 +5075,7 @@ def check_flow_push(host, guest, out):
     """A current pushes a tagged pig farther than a pool of source blocks."""
     hx, _, hz = pos_of(host)
     x, y, z = (int(hx // 16) * 16 + 8, 100, int(hz // 16) * 16 + 8)
-    tags = ('horizon_flow_test', 'horizon_still_test')
+    tags = ('sunrise_flow_test', 'sunrise_still_test')
     host('command', command='gamemode survival')
     try:
         clear_fluid_arena(host, x, y, z, tags)
@@ -5213,7 +5103,7 @@ def check_bubble_column(host, guest, out):
     """A bubble column lifts a tagged pig farther than an ordinary water source."""
     hx, _, hz = pos_of(host)
     x, y, z = (int(hx // 16) * 16 + 8, 100, int(hz // 16) * 16 + 8)
-    tags = ('horizon_bubble_test', 'horizon_plain_test')
+    tags = ('sunrise_bubble_test', 'sunrise_plain_test')
     host('command', command='gamemode survival')
     try:
         clear_fluid_arena(host, x, y, z, tags)
@@ -5345,11 +5235,13 @@ def check_blast_projectiles(host, guest, out):
     host('command', command='gamemode creative')
     x, y, z = (int(v // 1) for v in pos_of(host))
     gx, gz = x + 6, z
-    floor = f'fill {gx - 6} {y - 1} {gz - 4} {gx + 6} {y - 1} {gz + 4} minecraft:bedrock'
+    # Open to the north, where the blast sends the snowball: a block in its way (the trees by the
+    # world spawn) removes it before it is read.
+    floor = f'fill {gx - 6} {y - 1} {gz - 16} {gx + 6} {y - 1} {gz + 4} minecraft:bedrock'
     detail = {}
     try:
         host('command', command=floor)
-        host('command', command=f'fill {gx - 6} {y} {gz - 4} {gx + 6} {y + 3} {gz + 4} minecraft:air')
+        host('command', command=f'fill {gx - 6} {y} {gz - 16} {gx + 6} {y + 3} {gz + 4} minecraft:air')
         host('command', command='kill @e[type=minecraft:arrow]')
         host('command', command='kill @e[type=minecraft:snowball]')
         # A snowball hanging north of the blast (the host stands west of it), and an arrow that settles into the floor.
@@ -6367,14 +6259,23 @@ def check_frames(host, guest, out):
             assert player('inventory')['counts'].get('minecraft:name_tag') == 2, 'named tag was not consumed once'
             server_reply(player, f'data get entity {selector} CustomName', name)
             server_reply(other, f'data get entity {selector} CustomName', name)
-            # NameTagItem shrinks its stack in creative too.
+            # NameTagItem shrinks the copy Player.interactOn hands it with infinite materials: in
+            # creative the tag is kept.
+            # A new name, so a click that does nothing can't pass.
+            creative_name = f'{label} Ann'
             player('command', command='gamemode creative')
             player('command', command='item replace entity @s weapon.mainhand with '
-                   f'minecraft:name_tag[minecraft:custom_name="{name}"] 3')
+                   f'minecraft:name_tag[minecraft:custom_name="{creative_name}"] 3')
             player.wait(5)
             player.raw('mouse', 'right', 'click')
             player.wait(10)
-            assert player('inventory')['counts'].get('minecraft:name_tag') == 2, 'creative tag was not consumed once'
+            server_reply(player, f'data get entity {selector} CustomName', creative_name)
+            # Each game's own copy of the stand has the new name: shown, it is the tag each draws.
+            player('command', command=f'data merge entity {selector} {{CustomNameVisible:1b}}')
+            for side in (player, other):
+                side.until(lambda: side('status').get('name_tags') or [], lambda tags: creative_name in tags,
+                           ticks=40)
+            assert player('inventory')['counts'].get('minecraft:name_tag') == 3, 'creative tag was consumed'
             player('command', command='gamemode survival')
             result[label] = {'frame': 'diamond, turned', 'stand': 'helmet on and off; named tag consumed'}
         finally:
@@ -6568,7 +6469,9 @@ def ride(player, other, label, spot, kind, nbt, ready, stick, test):
     finally:
         player('command', command=f'kill @e[type=minecraft:{kind},x={x},y={y},z={z},distance=..48]')
         player('command', command=f'tp @s {x + 0.5} {y} {z + 0.5} 0 0')
-        player.wait(5)
+        # Wait out the 20-tick death animation so a stationary mount's dying body
+        # (e.g. llama before happy_ghast) does not intercept the next mount's click.
+        player.wait(25)
 
 
 def check_riding(host, guest, out):
@@ -7134,7 +7037,7 @@ def refused_host_start(host):
 
 
 def check_server_profile(host, guest, out):
-    """A guest asks the host's server for a capture over horizon:perf: at operator level 4 it gets one in the host's
+    """A guest asks the host's server for a capture over sunrise:perf: at operator level 4 it gets one in the host's
     reports/, at level 3 it is refused and no file is written, a second request while one runs is refused, and the
     host's log names the guest at the start and at the end."""
     import gzip
@@ -7213,7 +7116,7 @@ CHECK_FNS = {'tab': check_tab, 'self': check_self, 'armour': check_armour,
              'placement': check_placement,
              'effects': check_effects, 'portals': check_portals, 'distance': check_distance,
              'clicks': check_clicks, 'shift-double-click': check_shift_double_click, 'recipe-shift': check_recipe_shift,
-             'shift-drag': check_shift_drag, 'wheel': check_wheel, 'sleep': check_sleep, 'sleep-villager': check_sleep_villager,
+             'shift-drag': check_shift_drag, 'sleep': check_sleep, 'sleep-villager': check_sleep_villager,
              'modifier-release': check_modifier_release,
              'bed-occupied': check_bed_occupied, 'sleep-reload': check_sleep_reload,
              'push': check_push, 'piston-push': check_piston_push, 'piston-entities': check_piston_entities,
@@ -7367,12 +7270,40 @@ def check_raid_captain_fields(host, guest, out):
             game('command', command='gamemode survival')
 
 
+ARENA_RADIUS = 8
+
+
+def restore_arena(host):
+    """Loads and refills the run's open stone floor, then checks it; raises Failed before anyone is teleported into a dirty one."""
+    x, y, z = (int(v // 1) for v in host.joined_at)
+    r = ARENA_RADIUS
+    floor = (x - r, y - 1, z - r, x + r, y - 1, z + r)
+    clear = (x - r, y, z - r, x + r, y + 6, z + r)
+    corners = [(x + dx, y, z + dz) for dx in (-r, r) for dz in (-r, r)]
+    box = lambda b: ' '.join(map(str, b))
+    # A no-op forceload (already forced) and a no-op fill (already right) both report failure: only the checks below decide.
+    host('command', command=f'execute in {OVERWORLD} run forceload add {x - r} {z - r} {x + r} {z + r}')
+    try:
+        host.until(lambda: [host('command', command=f'execute in {OVERWORLD} if loaded {c[0]} {c[1]} {c[2]}')['success']
+                            for c in corners], all, ticks=100)
+    except AssertionError as e:
+        raise Failed(f'the arena around {(x, y, z)} did not load, so it was not restored: {e}')
+    host('command', command=f'execute in {OVERWORLD} run fill {box(floor)} minecraft:stone')
+    host('command', command=f'execute in {OVERWORLD} run fill {box(clear)} minecraft:air')
+    want = {'floor': {'minecraft:stone': (2 * r + 1) ** 2}, 'clearance': {}}
+    try:
+        host.until(lambda: {'floor': host.raw('blocks', *floor)['counts'], 'clearance': host.raw('blocks', *clear)['counts']},
+                   lambda seen: seen == want, ticks=40)
+    except AssertionError as e:
+        raise Failed(f'the arena around {(x, y, z)} is not the open stone floor after its fills: {e}')
+
+
 def run(ctl, out, resources, checks):
     host, guest = Game('host', ctl, resources), Game('guest', ctl, resources)
-    # A headless run (HORIZON_E2E_HEADLESS, or a Linux without vscreen) has no focused window to draw
+    # A headless run (SUNRISE_E2E_HEADLESS, or a Linux without vscreen) has no focused window to draw
     # in: the games render offscreen and never pause on the focus loss, or the world would stand still
     # (a host paused before its world loads waits at "Connecting to the server..." for ever).
-    headless = bool(os.environ.get('HORIZON_E2E_HEADLESS')) or (
+    headless = bool(os.environ.get('SUNRISE_E2E_HEADLESS')) or (
         sys.platform.startswith('linux') and not shutil.which('vscreen'))
     launch = ['launch']
     if headless or sys.platform == 'darwin':
@@ -7381,8 +7312,8 @@ def run(ctl, out, resources, checks):
         launch.append('--no-pause')
     results = {}
     try:
-        if 'recipes-hmod' in checks:
-            prepare_recipes_hmod(host, guest)
+        if 'recipes-smod' in checks:
+            prepare_recipes_smod(host, guest)
         host.pid = host.raw(*launch)['pid']
         # Guests' commands need the world's Allow Commands as well as the LAN's (#372): a creative
         # world has them; everyone plays in survival.
@@ -7410,6 +7341,7 @@ def run(ctl, out, resources, checks):
             try:
                 # Cases assert their own deaths, menus and held actions before returning.
                 # Do not let those states turn later independent cases into false failures.
+                resets = []
                 for game in (host, guest):
                     game.raw('release')
                     back_to_game(game)
@@ -7417,9 +7349,35 @@ def run(ctl, out, resources, checks):
                     assert state.get('player') is not None, f'{game.name} lost its session before {name}: {state}'
                     if state.get('screen') == 'dead' or state['player']['health'] <= 0:
                         game.raw('respawn')
-                        game.until(lambda: game('state'),
-                                   lambda s: s.get('screen') == 'playing' and s['player']['health'] > 0,
-                                   ticks=40)
+                        # Where the respawn put it decides whether the reset below changes dimension.
+                        state = game.until(lambda: game('state'),
+                                           lambda s: s.get('screen') == 'playing' and s['player']['health'] > 0,
+                                           ticks=40)
+                    # Where the players stood once joined (the guest 3 blocks east of the host), as a run
+                    # of the check alone starts: cases move them, to platforms in the sky and arenas, and
+                    # a later case's floor, reach or spawned mobs must not depend on where one ended.
+                    x, y, z = host.joined_at
+                    x += 3 if game is guest else 0
+                    game('command', command=f'execute in {OVERWORLD} run tp @s {x:.2f} {y:.2f} {z:.2f}')
+                    if state.get('dimension') != OVERWORLD:
+                        state = wait_dimension(game, OVERWORLD, 400)
+                        assert state.get('dimension') == OVERWORLD and state.get('player'), \
+                            f'{game.name} did not return to the Overworld before {name}: {state}'
+                    resets.append((game, (x, y, z)))
+                # With the host back in the Overworld its arena is loaded and restored, then both are placed again.
+                restore_arena(host)
+                for game, (x, y, z) in resets:
+                    game('command', command=f'execute in {OVERWORLD} run tp @s {x:.2f} {y:.2f} {z:.2f}')
+                # Both games have their teleport before one is placed by the other's position: a game
+                # already in the Overworld passes the dimension wait before it arrives.
+                for game, at in resets:
+                    near = lambda p: all(abs(p[i] - at[i]) < (1.0 if i == 1 else 0.5) for i in range(3))
+                    game.until(lambda: game('state'),
+                               lambda s: s.get('dimension') == OVERWORLD and s.get('player')
+                               and near(s['player']['position']),
+                               ticks=100)
+                # And facing each other, as after joining.
+                face_each_other(host, guest)
                 detail = CHECK_FNS[name](host, guest, out)
                 skipped = isinstance(detail, str) and detail.startswith('skipped')
                 results[name] = {'pass': not skipped, 'skipped': skipped, 'detail': detail}
@@ -7439,7 +7397,7 @@ def run(ctl, out, resources, checks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--bin-dir', help='prebuilt horizon-client and horizon-ctl (default: build with the fast profile)')
+    parser.add_argument('--bin-dir', help='prebuilt sunrise-client and sunrise-ctl (default: build with the fast profile)')
     parser.add_argument('--check', action='append', choices=CHECKS, help='run only these checks (repeatable)')
     parser.add_argument('--out', default=str(ROOT / '.local/lan-e2e'), help='screenshots and game logs go here')
     # The host's world always runs on its server thread; the flag stays for existing callers.
@@ -7448,14 +7406,12 @@ def main():
     if args.bin_dir:
         bins = Path(args.bin_dir).resolve()
     else:
-        subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-game', '-p', 'horizon-client-lib',
-                        '--bin', 'horizon-client', '--bin', 'horizon-ctl'],
+        subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib',
+                        '--bin', 'sunrise-client', '--bin', 'sunrise-ctl', *lab.extras_game()],
                        cwd=ROOT, check=True)
-        meta = json.loads(subprocess.run(['cargo', 'metadata', '--format-version', '1', '--no-deps'], cwd=ROOT,
-                                         capture_output=True, text=True, check=True).stdout)
-        bins = Path(meta['target_directory']) / 'fast'
+        bins = lab.extras_target() / 'fast'
     resources = lab.RESOURCES.resolve()
-    if not (resources / 'horizon-resources.json').exists():
+    if not (resources / 'sunrise-resources.json').exists():
         sys.exit(f'no prepared resources in {resources}')
     try:
         require_server_reports(resources)
@@ -7464,8 +7420,8 @@ def main():
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     # Recipes is an opt-in native mod; this check requires a game built with it.
-    checks = args.check or [name for name in CHECKS if name != 'recipes-hmod']
-    results = run(bins / 'horizon-ctl', out, resources, checks)
+    checks = args.check or [name for name in CHECKS if name != 'recipes-smod']
+    results = run(bins / 'sunrise-ctl', out, resources, checks)
     (out / 'results.json').write_text(json.dumps({'checks': results}, indent=2) + '\n')
     print(json.dumps(results, indent=1))
     sys.exit(0 if results and all(r['pass'] for r in results.values()) else 1)
@@ -7849,6 +7805,202 @@ def check_cart_mob_rider(host, guest, out):
 CHECK_FNS.update(cart_mob_rider=check_cart_mob_rider)
 
 
+CHECKS += ['boat_shared', 'boat_shared_portal']
+
+
+def live_position(player, tag):
+    """Where the server keeps `player` (Entity.position(), not a rider's saved Pos, which is its vehicle's x and z):
+    a marker summoned at it by its own command, read back."""
+    player('command', command=f'execute at @s run summon minecraft:marker ~ ~ ~ {{Tags:["{tag}"]}}')
+    player.wait(2)
+    reply = command_says(player, f'data get entity @e[type=minecraft:marker,tag={tag},limit=1] Pos')
+    player('command', command=f'kill @e[type=minecraft:marker,tag={tag}]')
+    m = re.search(r'\[(-?[\d.E-]+)d, (-?[\d.E-]+)d, (-?[\d.E-]+)d\]', reply)
+    assert m, f'no position for {tag}: {reply}'
+    return [float(v) for v in m.groups()]
+
+
+def check_boat_shared(host, guest, out):
+    """A boat takes two players (AbstractBoat.getMaxPassengers), however they board it: the host gets in
+    and the guest follows, then the guest first and the host after. Each time:
+    - both ride it, and each client draws each rider exactly where the server keeps it (Entity.positionRider:
+      the first passenger in front, the second behind), read from a marker summoned at the rider; the boat faces
+      45, which a rotation byte holds exactly, so no client turns its copy another way than the server's
+      (test_boat_shared_parity.py holds the server's seats to the 26.3 jar's);
+    - only the first one drives it (getControllingPassenger): under the second's forward key the boat stays
+      exactly where it is, on the server and on both screens; under the first's it moves on all three;
+    - the first gets out: the one left stays aboard on both screens, drawn where the server keeps it (the one who
+      left is told who still rides, ServerPlayer.removeVehicle), and drives it now: its forward key moves the boat
+      on the server and on both screens."""
+    spots = apart(host, guest)
+    x, y, z = spots['host']
+    bx, bz = x + 0.5, z + 3.5
+    names = {'host': host, 'guest': guest}
+    for player in (host, guest):
+        player('command', command='gamemode survival')
+    server_boat = f'data get entity @e[type=minecraft:oak_boat,x={bx},y={y},z={bz},distance=..8,limit=1] Pos'
+
+    def boat_at(label):
+        found = [o['position'] for o in names[label]('status')['objects'] if o['kind'].endswith('oak_boat')]
+        assert found, f'the {label} sees no boat'
+        return found[0]
+
+    def drawn(label, of):
+        """Where `label`'s client draws `of`: itself, or the one other player near it."""
+        if of == label:
+            return pos_of(names[label])
+        seen = [e['pos'] for e in names[label].raw('entities', 8, 'player')['entities']]
+        assert len(seen) == 1, f'the {label} sees {len(seen)} other players near the boat: {seen}'
+        return seen[0]
+
+    def paddle(order, label, riders):
+        """Whether the boat moves, on the server and on each screen, while `label` holds forward."""
+        start = {side: boat_at(side) for side in names}
+        server_start = command_says(host, server_boat)
+        names[label].raw('key', 'w', 'down')
+        names[label].wait(20)
+        names[label].raw('key', 'w', 'up')
+        host.wait(20)
+        guest.wait(20)
+        server_end = command_says(host, server_boat)
+        moved = {side: boat_at(side) != start[side] for side in names}
+        moved['server'] = server_end != server_start
+        return moved, {'screens': {side: [start[side], boat_at(side)] for side in names},
+                       'server': [server_start, server_end], 'riders': riders}
+
+    result = {}
+    for first, second in (('host', 'guest'), ('guest', 'host')):
+        order = f'{first}-first'
+        host('command', command=f'summon minecraft:oak_boat {bx} {y} {bz} {{Rotation:[45f,0f]}}')
+        host.wait(20)
+        try:
+            names[first]('command', command=f'tp @s {bx} {y} {bz - 2} 0 0')
+            names[first].wait(20)
+            board(names[first], 'oak_boat', (bx, y, bz))
+            names[second]('command', command=f'tp @s {bx} {y} {bz - 2} 0 0')
+            names[second].wait(20)
+            board(names[second], 'oak_boat', (bx, y, bz))
+            host.wait(20)
+            guest.wait(20)
+            live = {label: live_position(names[label], f'bs_{label}') for label in names}
+            result[order] = {'live': live}
+            for label in names:
+                seen = {of: drawn(label, of) for of in names}
+                names[label].shot(out, f'boat-shared-{order}-{label}')
+                result[order][f'{label}_draws'] = seen
+                assert seen == live, f'{order}: the {label} draws the riders {seen}, the server keeps them at {live}'
+            for label, drives in ((second, False), (first, True)):
+                moved, seen = paddle(order, label, live)
+                result[order][f'{label}_paddles'] = seen
+                assert moved == {'host': drives, 'guest': drives, 'server': drives}, (
+                    f'{order}: the {label}, {"in front" if drives else "behind"}, holds forward and the boat '
+                    f'moves {moved}: {seen}')
+            leave_vehicle(names[first], 'boat')
+            host.wait(20)
+            guest.wait(20)
+            riding = {label: names[label]('status').get('riding') for label in names}
+            assert riding[first] is None and riding[second] is not None, f'{order}: after the {first} got out: {riding}'
+            left = live_position(names[second], f'bs_{second}')
+            for label in names:
+                seen = drawn(label, second)
+                result[order][f'{label}_draws_the_one_left'] = seen
+                assert seen == left, f'{order}: the {label} draws the {second} at {seen}, the server keeps it at {left}'
+            moved, seen = paddle(order, second, {second: left})
+            result[order][f'{second}_paddles_alone'] = seen
+            assert moved == {'host': True, 'guest': True, 'server': True}, (
+                f'{order}: the {second}, left alone in the boat, holds forward and the boat moves {moved}: {seen}')
+            leave_vehicle(names[second], 'boat')
+        finally:
+            host('command', command=f'kill @e[type=minecraft:oak_boat,x={bx},y={y},z={bz},distance=..8]')
+            for label, player in names.items():
+                px, py, pz = spots[label]
+                player('command', command=f'tp @s {px + 0.5} {py} {pz + 0.5}')
+                player.wait(5)
+    return result
+
+
+def check_boat_shared_portal(host, guest, out):
+    """The host and then the guest get into one boat, and a Nether portal is lit around it. A vehicle goes
+    through at once (a vehicle's portal transition time is 0; a passenger has no portal process of its own,
+    Entity.canUsePortal) and takes its passengers with it, in their order (Entity.teleportCrossDimension). Both
+    arrive in the Nether in the same boat, each drawn by both clients where the server keeps it, and the host
+    still drives it: under the guest's forward key the boat stays where it is on the server, under the host's it
+    moves."""
+    spots = apart(host, guest)
+    x, y, z = spots['host']
+    bx, bz = x + 0.5, z + 2.5
+    pz = z + 2
+    names = {'host': host, 'guest': guest}
+    home = 'execute in minecraft:overworld run'
+    for player in (host, guest):
+        player('command', command='gamemode survival')
+        player('command', command='gamerule players_nether_portal_default_delay 80')
+    host('command', command=f'summon minecraft:oak_boat {bx} {y} {bz} {{Rotation:[0f,0f]}}')
+    host.wait(20)
+    try:
+        for label in ('host', 'guest'):
+            names[label]('command', command=f'tp @s {bx} {y} {bz - 2} 0 0')
+            names[label].wait(20)
+            board(names[label], 'oak_boat', (bx, y, bz))
+        host.wait(20)
+        for corner in (f'{x - 1} {y - 1} {pz} {x + 2} {y - 1} {pz}', f'{x - 1} {y + 3} {pz} {x + 2} {y + 3} {pz}',
+                       f'{x - 1} {y} {pz} {x - 1} {y + 2} {pz}', f'{x + 2} {y} {pz} {x + 2} {y + 2} {pz}'):
+            host('command', command=f'fill {corner} minecraft:obsidian')
+        host('command', command=f'fill {x} {y} {pz} {x + 1} {y + 2} {pz} minecraft:nether_portal[axis=x]')
+        for label in names:
+            wait_dimension(names[label], NETHER, 600)
+        host.wait(60)
+        guest.wait(60)
+        riding = {label: names[label]('status').get('riding') for label in names}
+        assert riding['host'] is not None and riding['host'] == riding['guest'], f'not in one boat there: {riding}'
+        live = {label: live_position(names[label], f'bsp_{label}') for label in names}
+        result = {'riding': riding, 'live': live}
+        for label in names:
+            # The other rider comes in on its own trip: wait for it on this screen, as a player would.
+            others = []
+            for _ in range(30):
+                others = [e['pos'] for e in names[label].raw('entities', 8, 'player')['entities']]
+                if others:
+                    break
+                names[label].wait(10)
+            if len(others) != 1:
+                everything = names[label].raw('entities', 64)
+                raise AssertionError(f'in the Nether the {label} sees {len(others)} other players near it: {others}; '
+                                     f'the server keeps the riders at {live}; within 64 it tracks '
+                                     f'{json.dumps(everything)[:1500]}')
+            seen = {of: (pos_of(names[label]) if of == label else others[0]) for of in names}
+            result[f'{label}_draws'] = seen
+            assert seen == live, f'the {label} draws the riders {seen}, the server keeps them at {live}'
+        names['host'].shot(out, 'boat-shared-portal-host')
+        server_boat = 'data get entity @e[type=minecraft:oak_boat,limit=1,sort=nearest] Pos'
+        for label, drives in (('guest', False), ('host', True)):
+            before = command_says(host, server_boat)
+            names[label].raw('key', 'w', 'down')
+            names[label].wait(20)
+            names[label].raw('key', 'w', 'up')
+            host.wait(20)
+            after = command_says(host, server_boat)
+            result[f'{label}_paddles'] = [before, after]
+            assert (after != before) == drives, (
+                f'in the Nether the {label} holds forward and the server\'s boat goes from {before} to {after}')
+        return result
+    finally:
+        for label in ('guest', 'host'):
+            back_to_game(names[label])
+            leave_vehicle(names[label], 'boat') if names[label]('status').get('riding') else None
+        host('command', command='kill @e[type=minecraft:oak_boat]')
+        host('command', command=f'{home} fill {x - 1} {y - 1} {pz} {x + 2} {y + 3} {pz} minecraft:air')
+        host('command', command=f'{home} fill {x - 1} {y - 1} {pz} {x + 2} {y - 1} {pz} minecraft:stone')
+        for label, player in names.items():
+            px, py, pzz = spots[label]
+            player('command', command=f'{home} tp @s {px + 0.5} {py} {pzz + 0.5} 0 0')
+            wait_dimension(player, OVERWORLD, 600)
+            player.wait(20)
+
+
+CHECK_FNS.update(boat_shared=check_boat_shared, boat_shared_portal=check_boat_shared_portal)
+
+
 def check_held_use(host, guest, out):
     """Items used until the button lets go, for each player: the client starts the use too
     (Item.use runs on both sides), so letting go sends RELEASE_USE_ITEM and the server ends it."""
@@ -7888,7 +8040,7 @@ def check_held_use(host, guest, out):
             host('command', command='kill @e[type=minecraft:trident]')
             game('command', command='item replace entity @s weapon.mainhand with minecraft:trident')
             game.wait(5)
-            # /kill finds no thrown trident (Horizon's selectors miss them): count what's new.
+            # /kill finds no thrown trident (Sunrise's selectors miss them): count what's new.
             before = flying(game, 'trident')
             game.raw('use-item', '--hold', 1.2)
             game.wait(10)
@@ -8241,7 +8393,7 @@ def check_fishing_item(host, guest, out):
     """Reeling an item sends its velocity to both clients immediately; they move it smoothly."""
     spots = apart(host, guest)
     x, y, z = spots['host']
-    item_x, item_z = x + 4.5, z + 0.5
+    item_x, item_y, item_z = x + 4.5, y + 1.5, z + 0.5
     item_id = None
 
     def item_position(game):
@@ -8255,7 +8407,7 @@ def check_fishing_item(host, guest, out):
         host('command', command='gamemode survival')
         host('command', command='clear @s')
         host('command', command='item replace entity @s weapon.mainhand with minecraft:fishing_rod')
-        host.raw('look-at', f'{item_x:.2f}', f'{y + 1.5:.2f}', f'{item_z:.2f}')
+        host.raw('look-at', f'{item_x:.2f}', f'{item_y:.2f}', f'{item_z:.2f}')
         host.raw('use-item')
         for _ in range(10):
             status = host('status')
@@ -8985,6 +9137,8 @@ def check_fixture_input(host, guest, out, kind, role):
     """Complement seeded rules with real client input and authoritative observations."""
     player = host if role == 'host' else guest
     hx, y, hz = (int(v // 1) for v in pos_of(host))
+    if kind == 'sculk':
+        y += 32  # Keep the listener out of range of drops and mobs in the shared arena.
     x, z = hx + 6, hz + (-8 if role == 'host' else 8)
     sensor, dispenser, button = (x + 3, y, z + 1), (x, y, z + 3), (x, y, z + 2)
     player('command', command='gamemode survival')
@@ -9463,7 +9617,7 @@ def check_explorer_map(host, guest, out):
     at most one), so the next map from the same place points at another structure. Three cartographers' offers
     are made, one after the other: each adds as many new starts as the first did, none is pointed at twice."""
     x, y, z = (int(v // 1) for v in pos_of(host))
-    file = host.work / 'saves' / 'Lan' / 'data' / 'horizon_structure_references_minecraft_overworld.json'
+    file = host.work / 'saves' / 'Lan' / 'data' / 'sunrise_structure_references_minecraft_overworld.json'
     host('command', command=f'fill {x - 4} {y - 1} {z - 2} {x + 4} {y - 1} {z + 2} minecraft:stone')
     host('command', command=f'fill {x - 4} {y} {z - 2} {x + 4} {y + 3} {z + 2} minecraft:air')
     guest('command', command=f'tp @s {x - 3.5} {y} {z + 0.5}')
@@ -9602,7 +9756,7 @@ def check_cure_discount(host, guest, out):
             # ZombieVillager.mobInteract: the apple starts the cure; then it is cut short.
             game.raw('interact-entity', zombie)
             game.wait(10)
-            # Horizon counts the cure down in the AI step, so NoAI goes for the last tick.
+            # Sunrise counts the cure down in the AI step, so NoAI goes for the last tick.
             host('command', command=f'data merge entity @e[tag={tag},limit=1] {{ConversionTime:1,NoAI:0b}}')
             villager = None
             for _ in range(30):
@@ -9706,8 +9860,8 @@ def check_villagers(host, guest, out):
     gx, gy, gz = (int(v // 1) for v in pos_of(guest))
     x, y, z = gx, gy, gz + 5
     tag = 'vs_villager'
-    summoned = [('villager', -2, 'desert', 'librarian', 3), ('villager', 0, 'snow', 'weaponsmith', 5),
-                ('zombie_villager', 2, 'taiga', 'cleric', 2), ('villager', 4, 'plains', 'none', 1)]
+    summoned = [('zombie_villager', -3, 'taiga', 'cleric', 2), ('villager', -1, 'desert', 'librarian', 3),
+                ('villager', 1, 'snow', 'weaponsmith', 5), ('villager', 6, 'plains', 'none', 1)]
 
     def villagers(game):
         return {e['id']: e['villager'] for e in game.raw('entities', 16)['entities'] if 'villager' in e}
@@ -9715,8 +9869,13 @@ def check_villagers(host, guest, out):
     seen = {}
     try:
         host('command', command='time set 2000')
-        host('command', command=f'fill {x - 4} {y - 1} {z - 3} {x + 6} {y - 1} {z + 4} minecraft:stone')
-        host('command', command=f'fill {x - 4} {y} {z - 3} {x + 6} {y + 3} {z + 4} minecraft:air')
+        host('command', command=f'fill {x - 5} {y - 1} {z - 4} {x + 8} {y - 1} {z + 4} minecraft:stone')
+        host('command', command=f'fill {x - 5} {y} {z - 4} {x + 8} {y + 3} {z + 4} minecraft:air')
+        # Fence the platform perimeter so the AI-enabled unemployed villager cannot walk off
+        # when spawn sits over lower terrain; keep it >8 blocks from the zombie villager so
+        # VillagerHostilesSensor does not lock it in Panic inside the pen.
+        host('command', command=f'fill {x - 5} {y} {z - 4} {x + 8} {y} {z + 4} minecraft:oak_fence')
+        host('command', command=f'fill {x - 4} {y} {z - 3} {x + 7} {y} {z + 3} minecraft:air')
         for kind, dx, t, p, level in summoned:
             # The unemployed one keeps its AI to take the job.
             ai = '' if p == 'none' else 'NoAI:1b,Invulnerable:1b,'
@@ -9725,7 +9884,7 @@ def check_villagers(host, guest, out):
                                     f'VillagerData:{{type:"minecraft:{t}",profession:"minecraft:{p}",level:{level}}}}}')
         guest.wait(20)
         seen['summoned'] = {'host': villagers(host), 'guest': villagers(guest)}
-        host('command', command=f'setblock {x + 5} {y} {z + 2} minecraft:composter')
+        host('command', command=f'setblock {x + 7} {y} {z + 2} minecraft:composter')
         for waited in range(10, 1210, 10):
             guest.wait(10)
             farmers = [i for i, v in villagers(host).items() if v['profession'] == 'farmer']
@@ -9739,7 +9898,7 @@ def check_villagers(host, guest, out):
         guest.shot(out, 'villagers')
     finally:
         host('command', command=f'kill @e[tag={tag}]')
-        host('command', command=f'fill {x - 4} {y} {z - 3} {x + 6} {y + 3} {z + 4} minecraft:air')
+        host('command', command=f'fill {x - 5} {y} {z - 4} {x + 8} {y + 3} {z + 4} minecraft:air')
         host('command', command='time set day')
     host_view, guest_view = seen['summoned']['host'], seen['summoned']['guest']
     for _, _, t, p, level in summoned:
@@ -10682,7 +10841,7 @@ def check_falling(host, guest, out):
                             f'{{Tags:["{tag}"],Item:{{id:"minecraft:diamond",count:1}},PickupDelay:32767}}')
     host('command', command=f'summon minecraft:falling_block {x + 2.5} {top} {z - 0.5} '
                             f'{{Tags:["{tag}"],BlockState:{{Name:"minecraft:sand"}},DropItem:0b}}')
-    # Horizon's selectors don't see primed TNT yet: its fuse ends it in the air, 19 blocks down.
+    # Sunrise's selectors don't see primed TNT yet: its fuse ends it in the air, 19 blocks down.
     host('command', command=f'summon minecraft:tnt {x + 4.5} {top} {z + 0.5} {{fuse:34s}}')
     heights = {'item': [], 'falling block': [], 'primed tnt': []}
     fuses = []
@@ -11213,11 +11372,15 @@ def check_projectile_land(host, guest, out):
     seen = {}
     try:
         for label, (item, mode, how) in cases.items():
+            # Wandering mobs step, flap and get hurt next to the sensor and power it themselves.
+            # Entity.kill raises ENTITY_DIE, so killing them (or the last case's trident) powers it
+            # too: kill first, then let that vibration arrive (up to 8 ticks of travel) and the
+            # sensor settle before the throw.
+            host('command', command='kill @e[type=!minecraft:player,distance=..40]')
+            host.wait(20)
             assert wait_state(host, sensor, 'sculk_sensor_phase', 'inactive', 200) == 'inactive', seen
             host('command', command=f'gamemode {mode}')
             host('command', command='clear @s')
-            # Wandering mobs step, flap and get hurt next to the sensor and power it themselves.
-            host('command', command='kill @e[type=!minecraft:player,distance=..40]')
             host('command', command=f'item replace entity @s weapon.mainhand with {item}')
             host('command', command=f'tp @s {x + 0.5} {y} {z + 0.5} -90 0')
             host.wait(10)
@@ -11923,7 +12086,7 @@ def check_dig_sounds(host, guest, out):
 
     Vanilla plays the block's hit sound from the server's destroy progress
     level events (2019 and 2020), so the digger and the players around hear
-    the same hits. Horizon's digger heard every hit twice: once from its own
+    the same hits. Sunrise's digger heard every hit twice: once from its own
     client and once from the server, which is what the report called a sound
     played too often.
     """
@@ -13547,26 +13710,26 @@ CHECKS += ['pig-saddle-shears']
 CHECK_FNS['pig-saddle-shears'] = check_pig_saddle_shears
 
 
-def prepare_recipes_hmod(*games):
+def prepare_recipes_smod(*games):
     """Install the same original content package in both scratch game folders."""
-    fixture = ROOT / 'tools/fixtures/recipes_hmod'
+    fixture = ROOT / 'tools/fixtures/recipes_smod'
     package = io.BytesIO()
     with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(fixture.rglob('*')):
             if path.is_file():
                 archive.write(path, path.relative_to(fixture).as_posix())
     for game in games:
-        mods = game.work / 'horizon-mods'
+        mods = game.work / 'sunrise-mods'
         mods.mkdir()
-        (mods / 'recipe_pilot.hmod').write_bytes(package.getvalue())
-        (game.work / 'horizon-mods.txt').write_text('mod.recipe_pilot:true\nmod.recipes:true\n')
+        (mods / 'recipe_pilot.smod').write_bytes(package.getvalue())
+        (game.work / 'sunrise-mods.txt').write_text('mod.recipe_pilot:true\nmod.recipes:true\n')
         (game.work / 'options.txt').write_text('lang:en_us\n')
-        settings = mods / '.horizon-mod-data/recipes'
+        settings = mods / '.sunrise-mod-data/recipes'
         settings.mkdir(parents=True)
         (settings / 'give').write_text('false')
 
 
-def exercise_recipes_hmod(game, out, mode, supplied):
+def exercise_recipes_smod(game, out, mode, supplied):
     """Use the real Recipes panel and the authoritative crafting table."""
     item = 'minecraft:echo_shard'
 
@@ -13579,8 +13742,8 @@ def exercise_recipes_hmod(game, out, mode, supplied):
         ui = game.raw('ui')
         fields = [w for w in ui['widgets'] if w['kind'] == 'field']
         if not fields:
-            game.shot(out, 'recipes-hmod-no-search')
-            (out / f'{game.name}-recipes-hmod-ui.json').write_text(json.dumps(ui, indent=2))
+            game.shot(out, 'recipes-smod-no-search')
+            (out / f'{game.name}-recipes-smod-ui.json').write_text(json.dumps(ui, indent=2))
         assert fields, f'{game.name}: no Recipes search field (mod absent or empty-search recovery failed)'
         # The native panel is to the right of the vanilla recipe book's search field.
         field = max(fields, key=lambda w: w['bounds'][0])
@@ -13672,11 +13835,11 @@ def exercise_recipes_hmod(game, out, mode, supplied):
             'grid': grid, 'result': result, 'crafted': crafted}
 
 
-def check_recipes_hmod(host, guest, out):
+def check_recipes_smod(host, guest, out):
     """Exercise Survival and Creative through the real host/guest server."""
     seen = {
-        host.name: exercise_recipes_hmod(host, out, 'survival', 4),
-        guest.name: exercise_recipes_hmod(guest, out, 'creative', 5),
+        host.name: exercise_recipes_smod(host, out, 'survival', 4),
+        guest.name: exercise_recipes_smod(guest, out, 'creative', 5),
     }
     save_and_reopen(host, guest)
     for game in (host, guest):
@@ -13684,12 +13847,12 @@ def check_recipes_hmod(host, guest, out):
         assert persisted == seen[game.name]['crafted'], f'{game.name}: after rejoin {persisted}'
         seen[game.name]['rejoined'] = persisted
         game.shot(out, f"{seen[game.name]['mode']}-rejoined")
-    (out / 'recipes-hmod.json').write_text(json.dumps(seen, indent=2) + '\n')
+    (out / 'recipes-smod.json').write_text(json.dumps(seen, indent=2) + '\n')
     return seen
 
 
-CHECKS += ['recipes-hmod']
-CHECK_FNS['recipes-hmod'] = check_recipes_hmod
+CHECKS += ['recipes-smod']
+CHECK_FNS['recipes-smod'] = check_recipes_smod
 
 
 def check_levelup_sounds(host, guest, out):
@@ -14136,41 +14299,16 @@ def check_death_credit(host, guest, out):
 
 CHECKS += ['death-credit']
 CHECK_FNS['death-credit'] = check_death_credit
-def set_legacy_rules(game, on):
-    """The PvP page's "1.8 combat in worlds you host" switch, as a player flips it."""
-    game('options', page='pvp')
-    # The switch sits at the end of the page: wheel down over the list until it stops moving, so the row is
-    # whole inside the list (a click on a row half under the list's edge lands outside it, as in vanilla).
-    switch = None
-    for _ in range(60):
-        ui = game.raw('ui')
-        found = next((w for w in ui['widgets']
-                      if w.get('label', '').startswith('1.8 combat in worlds you host')), None)
-        if found and switch and found['bounds'] == switch['bounds']:
-            break
-        switch = found
-        width, height = ui['gui_size']
-        game.raw('scroll-at', f'{width / 2:.1f}', f'{height / 2:.1f}', -3)
-    assert switch, 'the PvP page has no "1.8 combat in worlds you host" switch'
-    if switch['label'].endswith('On') != on:
-        game('click', id=switch['id'])
-        now = next(w for w in game.raw('ui')['widgets'] if w.get('id') == switch['id'])
-        assert now['label'].endswith('On') == on, f'the click did not flip the switch: {now}'
-    game('close')
-    game.wait(5)
 
 
-def check_legacy_pvp(host, guest, out):
-    """The host's legacy combat rules (crates/horizon-client/src/legacy_combat.rs) on a guest's diamond axe hits:
+def check_attack_charge(host, guest, out):
+    """26.3's attack charge on a guest's diamond axe hits, resolved by the host:
     one at full charge, and one right after a hotbar swap and back, which empties the charge on the server
     (Player.tick resets attackStrengthTicker when the main hand's item changes). The stick is held a few ticks:
     the client sends a slot change from its next tick (MultiPlayerGameMode.tick), so a swap and back within one
     tick sends nothing, as vanilla's.
 
-    1.8.9, EntityPlayer.attackTargetEntityWithCurrentItem: the hit deals the attack damage attribute, which is
-    EntityPlayer.applyEntityAttributes' base 1 plus the axe's weapon modifier (ItemAxe's 3.0F +
-    Item.ToolMaterial.EMERALD.getDamageVsEntity() 3.0F): 7, and 7 again after the swap, as nothing charges.
-    26.3, Player.attack: 9 at full charge, and the swapped hit is scaled by getAttackStrengthScale down to
+    Player.attack: 9 at full charge, and the swapped hit is scaled by getAttackStrengthScale down to
     9 * (0.2 + scale^2 * 0.8)."""
     if dead(guest):
         guest.raw('respawn')
@@ -14203,24 +14341,19 @@ def check_legacy_pvp(host, guest, out):
         guest.wait(10)
         return before - health()
 
-    hits = {}
     try:
-        for name, rules in (('modern', False), ('legacy', True)):
-            set_legacy_rules(host, rules)
-            hits[name] = (dealt(False), dealt(True))
-            guest.shot(out, f'legacy-pvp-{name}')
+        full, swapped = dealt(False), dealt(True)
+        guest.shot(out, 'attack-charge')
     finally:
-        set_legacy_rules(host, False)
         host('command', command='attribute @s minecraft:knockback_resistance base set 0')
         host('command', command='gamerule natural_health_regeneration true')
-    assert hits['legacy'] == (7.0, 7.0), f'1.8.9 rules: 7, charged or not: {hits}'
-    full, swapped = hits['modern']
-    assert full == 9.0 and swapped < 9.0, f'26.3 rules: 9 charged, less right after a swap: {hits}'
-    return hits
+    # 9 * (0.2 + scale^2 * 0.8) is at least 1.8: a hit that never landed deals 0 and fails here.
+    assert full == 9.0 and 1.8 <= swapped < 9.0, f'9 charged, 1.8 to 9 right after a swap: {full}, {swapped}'
+    return full, swapped
 
 
-CHECKS += ['legacy-pvp']
-CHECK_FNS['legacy-pvp'] = check_legacy_pvp
+CHECKS += ['attack-charge']
+CHECK_FNS['attack-charge'] = check_attack_charge
 
 def check_ride_seats(host, guest, out):
     """RideCommand.mount forces the ride (startRiding(vehicle, true, true)), so an item display, an

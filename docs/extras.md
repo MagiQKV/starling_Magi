@@ -1,6 +1,6 @@
-# Horizon extras
+# Sunrise extras
 
-Optional conveniences built into the client: fullbright, dynamic lights, your own name tag, hiding block-break particles, auto-reconnect,
+Optional conveniences built into the client: dynamic lights, your own name tag, hiding block-break particles, auto-reconnect,
 Mouse Tweaks-style inventory controls, inventory sorting, a smooth chat and a music page. **Every one is off by default**: a fresh
 install looks and behaves exactly like vanilla 26.3, and turning an extra off
 again restores vanilla's behaviour completely.
@@ -9,17 +9,15 @@ again restores vanilla's behaviour completely.
 
 | Part | Code |
 |---|---|
-| Settings, parsing and saving | `crates/horizon-client-render/src/extras.rs` |
+| Settings, parsing and saving | `crates/sunrise-client-render/src/extras.rs` |
 | FPS and click counters (for native mods) | `extras.rs` (pure logic, unit tested) |
-| Dynamic lights: item glow, nearest sources | `crates/horizon-client-render/src/dynamic_light.rs` (unit tested), `game/interface/dynamic_lights.rs`, `terrain.wgsl` and `entity.wgsl` (`dynamic_block_light`) |
-| HUD drawing (a native mod's minimap, corner stacking) | `crates/horizon-client/src/extras_hud.rs` |
-| Minimap colours, tiles and image (for the Minimap native mod) | `crates/horizon-client-render/src/minimap.rs` |
-| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`; its game glue (connect, join, leave, the countdown) in `game/interface/extras/reconnect.rs` |
-| Game glue (input hooks, per-frame update) | `crates/horizon-client/src/game/interface/extras.rs`; each extra's own glue in a child module, `game/interface/extras/` |
-| Mouse Tweaks-style controls, sort buttons | `crates/horizon-client/src/game/interface/extras/mouse_tweaks.rs`, `game/interface/extras/sorting.rs` |
-| Sort order and its clicks | `crates/horizon-client/src/inv_sort.rs` (pure, unit tested) |
-| The music page's rows, and the pools it filters | `options_ui.rs` (`Page::Music`), `crates/horizon-client/src/music.rs` (`track_groups`, `MusicManager::set_off`), `sound_events.rs` (`sound_except`) |
-| The settings page | `options_ui.rs` (`Page::Extras`): **Options → Horizon Settings... → Extras...**; fullbright, dynamic lights and hiding block-break particles are on the graphics screen's Quality page instead (`graphics_ui.rs`, **Options → Video Settings...**) |
+| Dynamic lights: item glow, nearest sources | `crates/sunrise-client-render/src/dynamic_light.rs` (unit tested), `game/interface/dynamic_lights.rs`, `terrain.wgsl` and `entity.wgsl` (`dynamic_block_light`) |
+| HUD drawing (mods' panels, corner stacking) | `crates/sunrise-client/src/extras_hud.rs` |
+| Auto-reconnect: its setting, its row, the policy and the backoff | crate `sunrise-reconnect`, which the official executable registers ([forking.md](forking.md#modding-and-rendering)); the engine shows its countdown and connects again when it asks (`Hooks::retry`, `game/network/remote/connection.rs`) |
+| Game glue (input hooks, per-frame update) | `crates/sunrise-client-gameplay/src/game/interface/extras.rs`; each extra's own glue in a child module, `crates/sunrise-client-gameplay/src/game/interface/extras/` |
+| Mouse Tweaks-style controls, sorting | built-in mod `extras/mods/inventory/` (`sunrise_inventory`, off by default, toggled from the launcher's Sunrise Extras menu) |
+| The music page's rows, and the pools it filters | `options_ui.rs` (`Page::Music`), `crates/sunrise-client/src/music.rs` (`track_groups`, `MusicManager::set_off`), `sound_events.rs` (`sound_except`) |
+| The settings page | `extras_ui.rs`, shown as **Options → Sunrise Settings... → Gameplay** (`sunrise_ui.rs`); dynamic lights and hiding block-break particles are on its Quality page instead (`graphics_ui.rs`), the shader pack key on its Shaders page, No AI on its AI Agent page (Tools) |
 
 The settings are grouped by extra, under a header each, one to a row, and the strip
 under the list says what the row in focus or under the pointer does. An
@@ -31,12 +29,12 @@ extras stay out of the way of other input and options work.
 
 ## Options storage
 
-`horizon-extras.txt` beside `options.txt`, in the same `key:value` format as
-`horizon-graphics.txt`. `options.txt` is untouched, so a vanilla client can share
+`sunrise-extras.txt` beside `options.txt`, in the same `key:value` format as
+`sunrise-graphics.txt`. `options.txt` is untouched, so a vanilla client can share
 the folder. Unknown or broken lines fall back to the defaults.
 
-Extras' keys (the sort key) are Horizon settings stored in that file and bound on
-the Extras page, not in vanilla's Key Binds screen: Horizon has no Horizon category
+Extras' keys (the sort key) are Sunrise settings stored in that file and bound on
+Sunrise Settings' Gameplay page, not in vanilla's Key Binds screen: Sunrise has no Sunrise category
 in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
 
 ## The extras
@@ -48,15 +46,6 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   needed. `--pregen` still enables it for the whole run. Dedicated servers use their own property.
 - Turning it off hides the command without cancelling an existing task; turn it on again to manage
   that task, or cancel it first. See [pregeneration](pregeneration.md).
-
-### Fullbright (`fullbright`, default off)
-- Displays blocks and entities with a fully bright lightmap, including in dark caves.
-- Turning it off restores the normal lightmap using the current brightness,
-  time of day and effects. The brightness slider keeps its normal range.
-- Held off on another's server (#3823): a multiplayer server or another player's LAN world draws the normal
-  lightmap and the graphics screen hides the row, while the saved choice stays for the next world. Single
-  player, a LAN host, a splitscreen seat in P1's world and Replay Studio keep it (`fullbright_held`,
-  `game/options.rs`).
 
 ### Dynamic lights (`dynamicLights`, default off)
 - A light source held by a player or mob (main or off hand), dropped as an item, or an entity on
@@ -73,24 +62,21 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
 - Off: nothing is gathered and the shaders' loop runs zero times (the count is 0), so it costs
   nothing measurable (numbers in the pull request, #814).
 
+### Mod audio streams (`modAudioStreams`, default on)
+- Mods can play audio by supplying a native source to `ClientHost::open_audio_stream`
+  ([the how-to](modding/src/how-to/client/audio-streams.md)).
+  Off, the mixer still consumes each stream's audio at its own pace, but none of it is heard.
+- The one extra that is on by default; its line is written to `sunrise-extras.txt` only while it is off. It lives in
+  `crates/sunrise-official/src/mod_audio.rs` and sets the engine's mod-stream gain (`sunrise_platform::sound`).
+
 ### Moved to native mods
 
-The **FPS counter**, **Keystrokes**, **Zoom** and the **Minimap** are official native mods now (in
-horizon-rust/horizon-mods under `native/<name>/`, [mods.md](modding/src/start/installing.md#horizons-official-mods)), with the same look and
+The **FPS counter**, **Keystrokes** and **Zoom** are official native mods now (in
+horizon-rust/horizon-mods under `native/<name>/`, [mods.md](modding/src/players/installing-mods.md#sunrises-own-mods)), with the same look and
 options. Players install them from the launcher's Mods page, and the launcher builds them into the game
 ([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)). The game keeps
-the hook points they use (`crates/horizon-client/src/game/native_hooks/`), and `horizon-extras.txt` keeps the old
-keys and `movedToMods`. The Extras page keeps a **Zoom** row: the mod's switch and Settings button when
-it is built in, else a note saying to install it from the Mods page.
-
-The game still draws the minimap, for the native mod (`native_minimap` in `native_hooks/`, [mods.md](modding/src/how-to/content-mods.md)):
-- a corner map (top right by default), square or round, small/medium/large, zoom 0.5 to 4 blocks per pixel, rotating
-  with the player or north up, with the player arrow (vanilla's map decoration sprite);
-- vanilla's `MapColor` per block, as map items use, with the map item's height shading and water-depth dithering;
-- underground, in the Nether and under any roof, the floor around the player's height instead of the top block;
-- one cached 16x16 tile per loaded chunk (packed map colour and height), filled nearest first and refreshed when
-  blocks change within 0.3 ms a frame; the 128x128 image is recomposed only when the view moved or a tile changed, and
-  uploaded into a dedicated atlas slot. With no mod showing a map, nothing runs.
+the hook points they use (`crates/sunrise-gameplay-common/src/game/native_hooks/`, `crates/sunrise-gameplay/src/game/native_hooks/`, and `crates/sunrise-client-gameplay/src/game/native_hooks/`). Zoom is one of them: install it from the launcher's registry and use its Config entry on the
+in-game Mods screen.
 
 ### Own name tag (`ownNameTag`, default off)
 - In third person (F5, either view), the player's own name shows above its head,
@@ -124,6 +110,8 @@ The game still draws the minimap, for the native mod (`native_minimap` in `nativ
 - Online-mode servers: the retry joins with the account the game signed in
   with, held in memory for the whole run (`auth::current()`); nothing is
   written to disk.
+- Only in the official executable (`sunrise-official`), which registers it: sunrise-client's own executable has
+  no such row or setting, and never connects again by itself.
 
 ### Keep channels for UI sounds (`uiSoundReserve`, default off)
 - Positional sounds (a block breaking, a mob, an explosion) start only while at
@@ -133,54 +121,65 @@ The game still draws the minimap, for the native mod (`native_minimap` in `nativ
   hundreds of blocks at once) then can't stop the pause menu's clicks.
 - Vanilla 26.3 gives all 247 to whatever starts first
   (`Library.acquireChannel` returns null once the pool is full); with the
-  extra off Horizon does exactly that. Below 231 sounds at once nothing
+  extra off Sunrise does exactly that. Below 231 sounds at once nothing
   changes either way. Streaming sounds (music, records) are untouched
   (`sound_engine.rs`, `listener_reserve`). Client-only.
 
-### Mouse Tweaks controls (`mouseTweaks`, default off; `mouseTweaksWheel`, default on)
-In the player inventory, chest-like containers (chests, barrels, ender chests,
-shulker boxes, hoppers, dispensers and droppers), furnaces (also blast furnaces
-and smokers) and crafting tables, in singleplayer and on servers. Anvils,
-enchanting tables, merchants, beacons, brewing stands, crafters and the other
-workstations keep vanilla's controls:
-- Right-drag holding a stack: one item goes into each slot entered, at once
-  (slots holding another item, or full, are skipped).
-- Left-drag holding a stack: each slot entered that holds the same item is
-  gathered into the hand, when it all fits. This takes over only while
-  vanilla's drag covers one slot, so a left-drag across empty slots still
-  splits the stack as vanilla does.
-- Shift + left-drag: every slot entered is quick-moved (with a stack in hand,
-  only the slots of its item).
-- The wheel over a slot, with an empty hand (`mouseTweaksWheel`): down moves
-  one item where a Shift click would send it (vanilla's `quickMoveStack`: fuel
-  to the fuel slot, a smeltable to the input, into the crafting grid, across a
-  container, between hotbar and main inventory, an armour piece onto the
-  player), up brings one of the same item from the other side.
-- Nothing goes into a result slot. The wheel down over one takes one craft, or a
-  furnace's whole output, to the inventory when it all fits (a result can't be
-  split or put back); the wheel up over one does nothing, and it isn't a source
-  for the wheel up elsewhere. A right-drag skips it, and a right press on it is
-  vanilla's.
+### Mouse Tweaks and Sorting (`sunrise_inventory` built-in mod, default off)
+Moved out of the engine into the built-in client mod [`extras/mods/inventory/`](../extras/mods/inventory/)
+(`id = "sunrise_inventory"`, `default_enabled = false`), toggled from the launcher
+or the Mods screen. Existing players who previously opted into `mouseTweaks` or
+`sort` in `sunrise-extras.txt` have the mod enabled automatically on first boot
+with only the feature(s) they had enabled turned on; fresh installs start off.
 
-Every action is ordinary slot clicks (`ContainerClick` on a server), so a
-vanilla server sees nothing unusual. With the extra off, the hooks return at
-once and the screens click exactly as vanilla's (`tools/test_menu_click_parity.py`
-and the container screen tests are unchanged).
+Inside the mod's own settings (`mouse_tweaks`, `mouse_tweaks_wheel`, `sort`, and
+the `sunrise_inventory.key.sort` keybind):
+- **Mouse Tweaks** (player inventory, chest-like containers, furnaces/blast
+  furnaces/smokers, and crafting tables):
+  - Right-drag holding a stack: one item goes into each slot entered, at once
+    (slots holding another item, or full, are skipped).
+  - Left-drag holding a stack: each slot entered that holds the same item is
+    gathered into the hand, when it all fits. This takes over only while
+    vanilla's drag covers one slot, so a left-drag across empty slots still
+    splits the stack as vanilla does.
+  - Shift + left-drag: every slot entered is quick-moved (with a stack in hand,
+    only the slots of its item).
+  - Wheel over a slot with an empty hand (`mouse_tweaks_wheel`): down sends one
+    item to the other side (following Mouse Tweaks' destination search: furnace
+    fuel/input, crafting grid, armour slot, container ↔ inventory, hotbar ↔
+    main inventory), up pulls one matching item back.
+  - Result slots are never destinations; wheel down over a result slot takes one
+    craft or furnace output to the inventory when it fits.
+- **Sorting** (`sort` + `sunrise_inventory.key.sort`):
+  - Adds small sort buttons over storage slots and beside the "Inventory" label,
+    using the typed `MenuRef` slot-kind API (`SlotKind`), on the player inventory
+    and the `generic_9x*` and shulker box menus only; hoppers, dispensers, mount
+    chests and other mods' menus are not covered.
+  - Merges partial stacks and orders by creative tab order then item name, full
+    stacks before partials, empty slots last, using ordinary left clicks planned
+    in `extras/mods/inventory/src/plan.rs` so vanilla servers accept every click.
 
-### Sorting (`sort`, default off; `sortKey`, unbound)
-- On every menu screen, by its slots' roles (`native_slot_roles`): a small
-  button over the top right of its storage slots (chests, barrels, ender
-  chests, shulker boxes, hoppers, dispensers, a mount's chest, a mod menu
-  type's linked slots) and one right of the "Inventory" line (the main
-  inventory; the hotbar is left alone), crafting tables and workstations
-  included. The key, when bound on the Extras page, sorts the part under the
-  cursor (the storage when over no slot).
-- Partial stacks of one item merge, then the stacks go in creative tab order
-  (the search tab's), then by name; full stacks before the partial one,
-  empty slots last. It needs an empty hand.
-- Done with ordinary left clicks planned by `inv_sort::plan`, so a vanilla
-  server accepts it; a unit test replays the planned clicks through the menu
-  engine on random chests.
+Every action uses ordinary `ContainerClick` packets via the typed mod API. With
+the built-in mod disabled (the default), no container input or screen hooks run
+and screens behave identically to vanilla 26.3.
+
+### Shader pack key (`shaderPackKey`, `K` by default; `lastShaderPack`, none picked)
+
+- The key on Sunrise Settings' Shaders page for the shader pack pick: press it and the running pack turns off, press it again and
+  the same pack runs again. Click the row, then press a key to rebind it (Escape unbinds); it is not a vanilla
+  key binding, so it never collides with one.
+- Turning off writes the pick to `lastShaderPack`, so the pack stays off across restarts until the key is
+  pressed again. The menu's second click on the picked pack does the same through the same pick.
+- A pack whose owning mod is off can't run: the key reports that instead of claiming it turned on.
+
+### Chat options (default off)
+
+| Option | Key | What it does |
+|---|---|---|
+| Timestamps | `chatTimestamps` | The local time a message came in, before it, in grey (`sunrise.chat.timestamp`). |
+| Compact chat | `chatCompact` | A message equal to the one before it (same text, kind and tag, neither signed) raises that one's count, "(x3)", instead of adding lines. |
+| Copy on click | `chatCopy` | In the open chat, a click on a message where the click has no action of its own copies the message's text (without time or count). |
+| Chat search | `chatSearch` | Ctrl+F in the open chat: the box takes a query and only the messages holding it (any case) show. Enter, Esc or Ctrl+F again stops. |
 
 ### Smooth chat (`chatAnimation`, default off; `chatIndicator`, default on)
 - A new chat line slides in from the left while it fades in over a quarter of
@@ -202,55 +201,9 @@ and the container screen tests are unchanged).
 - On, the wheel over a button in a list changes the button's value too, and a button focused with
   the keyboard or a pad steps on the wheel wherever the cursor is. Client-only.
 
-### Splitscreen (`splitscreen`, default off)
+### Local multiplayer
 
-**Options → Horizon Settings... → Splitscreen...** turns local joining on or off at once.
-In P1's single-player world, a controller P1 isn't using can press a button, then A to join
-(or Y to play as P1, while P1 has no controller). Each
-player picks an instance-local profile with its own options and saved progress. LB/RB on
-the profile page move the view between shared positions, a new window or another monitor.
-A joined player's **Splitscreen Settings** in the pause menu switches profiles in place;
-Cancel keeps the current one. The switch is disabled while another player is joined; once
-P1 is alone, turning it off restores the normal controller reader. Leaving it on while
-alone keeps watching for joins without a compositor.
-
-When Splitscreen is enabled, Play in the launcher also hands over its other signed-in
-Microsoft accounts. They appear first in the profile picker, marked **(Microsoft)**, and
-connect with their own sessions, skins and secure-chat keys. An account whose session is
-unavailable appears as **(Offline)**: sign in again in the launcher and restart the game to
-use it on an online-mode server. Launcher accounts cannot be forgotten from this page.
-
-`HORIZON_SPLIT=N` remains a testing shortcut to enable it and add N-1 players.
-The Setup map previews the monitors, windows and player views. Click a player (its name turns
-yellow) and choose a window or monitor, or drag its tile onto a window, a place among another
-window's players, or a monitor; then **Apply** to move the actual views. **Revert** and
-**Done** discard unapplied moves. An emptied window closes only on Apply. A player joining or
-leaving resets the draft so it cannot apply a move to the wrong seat. P1's pause-menu shortcut
-opens Setup; another player's shortcut opens their profiles.
-
-While a window has two or three players, a square at the bottom picks how they share it
-(two: Auto, side by side, top and bottom; three: one wide on top, one tall on the left, side
-by side); Apply saves it (`splitscreenTwo`, `splitscreenThree`). **Names** (top left,
-`splitscreenNames`, on by default) keeps each player's name in the corner of their view; off,
-it shows only for a moment when something changes. **Identify** makes every view say which
-window it is in.
-
-With a controller, A on a player's tile picks it up: left and right (or LB and RB) cycle where
-it goes, the map showing it there, A drops it, B puts it back. **Give Up Pad** (top, while P1
-has a controller in a world) frees P1's controller and offers it to join, for a friend to
-press A; if nobody joins, the offer runs out, or it's declined, it drives P1 again. A player
-whose controller disconnected shows "(no controller)" on its tile. Other players' pause menus
-say **Leave** for disconnecting. `HORIZON_SPLIT_STATS=1` logs every 5 s where a frame's time
-goes (each player's turn and render, the presents, the GPU wait) and each player's frame rate.
-On a server P1 joined on this computer or its local network (a dedicated server, another
-computer's LAN world: a loopback, private or link-local address, after the SRV redirect) the
-others join the same server, each as its own profile. Anywhere else (a public server, even in
-offline mode, or a friend's invite) an offline profile can't join: everyone who plays there owns
-the game, so each player needs its own signed-in account. A name already on the server can't be
-picked, and an online-mode server refuses offline profiles; both are said on the profile page
-before it tries. A player the server turns away as it comes in picks again, told why; one kicked later
-leaves; when P1 leaves the server, everyone does. The server's resource packs are asked once,
-of P1: the others follow P1's answer.
+Splitscreen is temporarily unavailable; it returns as an official mod.
 
 ### Music page (`musicPage`, default off; `musicOff`, none off by default)
 - An extra like the rest: off, Music & Sounds is exactly vanilla's page and every
@@ -267,15 +220,15 @@ of P1: the others follow P1's answer.
 - **On/Off** at the right of a row takes a track out of every pool it plays in, so
   a situation with all its tracks off plays nothing. Every track is on by default,
   so vanilla's random selection is unchanged; the off ones are `musicOff` in
-  `horizon-extras.txt`.
+  `sunrise-extras.txt`.
 - The pools are filtered where they are picked (`sound_except` in
   `sound_events.rs`), the manager is `music.rs`, and the page is in `options_ui.rs`.
 
 ### Modded splashes (`skipModdedSplashesIfVanillaModified`, default on)
-- NeoForge's client setting of the same name, with no Extras page entry. On, a
+- NeoForge's client setting of the same name, with no Gameplay page entry. On, a
   resource pack or a mod that provides `minecraft:texts/splashes.txt` replaces
   the title screen's whole splash pool; off, every namespace's
-  `texts/splashes.txt` joins it (`crates/horizon-client/src/splashes.rs`). Read
+  `texts/splashes.txt` joins it (`crates/sunrise-client/src/splashes.rs`). Read
   on each resource reload.
 
 ## Shared rules
@@ -284,11 +237,9 @@ of P1: the others follow P1's answer.
   the world, like vanilla's HUD. Extras in the top left corner give way to the
   debug screen (F3), which shows the FPS anyway.
 - Corners stack: extras placed in the same corner stack downward (top corners)
-  or upward (bottom corners) in the order a mod's minimap, then mods' panels. The top
+  or upward (bottom corners) in draw order. The top
   right corner starts below the status effect icons.
 
 ## Perf budget
 
 Off: a flag check per frame per extra (no allocations, no world access).
-A mod's minimap stays under 0.3 ms of CPU
-per frame (tile budget) plus a 64 KiB texture upload when its image changes.

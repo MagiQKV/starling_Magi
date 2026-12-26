@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Хулганы Tweaks удирдлага",
+  "sunrise_inventory.category.sorting": "Эрэмбэлэх товчлуурууд",
+  "sunrise_inventory.setting.mouse_tweaks": "Хулганы Tweaks удирдлага",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Баруун тийш чирвэл нэг үүрэнд нэгийг байрлуулна, зүүн тийш чирвэл барьж байгаа зүйлээ цуглуулна, Shift + зүүн тийш чирнэ үү.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Гүйлгэх дугуй нь зүйлсийг хөдөлгөдөг",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Доош нь үүрний нэг зүйлийг нөгөө тал руу илгээж, дээш нь нэгийг буцаана.",
+  "sunrise_inventory.setting.sort": "Эрэмбэлэх товчлуурууд",
+  "sunrise_inventory.setting.sort.tooltip": "Бараа материал, авдар, торх, баррель хайрцаг, хайрцгийг бүтээлч табын дарааллаар эрэмбэлж, стекүүдийг нэгтгэнэ.",
+  "sunrise_inventory.setting.sort_key": "Эрэмбэлэх түлхүүр",
+  "sunrise_inventory.setting.sort_key.tooltip": "Курсорын доорх хэсгийг эрэмбэлнэ. товшиж, дараа нь товчлуурыг дарна уу; Зугтах нь үүнийг тайлдаг."
+}

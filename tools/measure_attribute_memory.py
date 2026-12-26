@@ -2,10 +2,11 @@
 """Measure held-live attribute storage RSS on Linux; not a frame-rate benchmark."""
 import argparse,json,os,platform,statistics,subprocess
 from pathlib import Path
-try:
-    from . import lab,test_rust_parity as base
-except ImportError:
-    import lab,test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -14,9 +15,9 @@ def main():
     args=parser.parse_args()
     if platform.system()!='Linux':raise SystemExit('This measurement uses Linux /proc status.')
     build=lab.LOCAL/'rust-attribute-memory';build.mkdir(exist_ok=True,parents=True)
-    sources=[Path(__file__),lab.ROOT/'Cargo.toml',lab.ROOT/'Cargo.lock',lab.ROOT/'crates/horizon-world/src/attributes/entity.rs',lab.ROOT/'crates/horizon-world/src/attributes/mod.rs',lab.ROOT/'crates/horizon-world/examples/attribute_memory.rs']
+    sources=[Path(__file__),lab.ROOT/'Cargo.toml',lab.ROOT/'Cargo.lock',lab.ROOT/'crates/sunrise-world/src/attributes/entity.rs',lab.ROOT/'crates/sunrise-world/src/attributes/mod.rs',lab.ROOT/'crates/sunrise-world/examples/attribute_memory.rs']
     hashes=base.source_hashes(sources);catalog_hash=lab.digest(args.catalog,'sha256')
-    with (build/'compile.log').open('w') as log:base.run(['cargo','build','--release','-p','horizon-world','--example','attribute_memory'],stdout=log,stderr=subprocess.STDOUT)
+    with (build/'compile.log').open('w') as log:base.run(['cargo','build','--release','-p','sunrise-world','--example','attribute_memory'],stdout=log,stderr=subprocess.STDOUT)
     metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True))
     binary=Path(metadata['target_directory'])/'release/examples/attribute_memory'
     results=[]

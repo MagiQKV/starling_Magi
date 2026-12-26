@@ -1,0 +1,12 @@
+sunrise-client cut_layout::game::slot_pickup_tests::a_drag_and_a_creative_clone_never_ask_the_pickup_rule lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::a_drag_that_ends_on_one_slot_is_a_pickup_click_and_asks lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::a_quick_move_without_menu_quick_move_asks_once lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::a_refused_pickup_click_takes_and_merges_nothing_and_the_slot_is_sent_back lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::a_refused_quick_move_moves_nothing_and_asks_before_menu_quick_move lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::a_refused_swap_keeps_both_stacks lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::a_refused_throw_drops_nothing lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::a_result_slot_gives_all_or_nothing_to_a_matching_cursor lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::an_allowed_pickup_takes_the_stack_on_both_sides lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::an_ordinary_slot_gives_on_every_path_as_predicted lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::each_path_asks_the_rule_once_per_slot_and_stack_on_both_sides lib daily resources
+sunrise-client cut_layout::game::slot_pickup_tests::pick_all_on_a_refusing_slot_gathers_from_the_others_and_skips_it lib daily resources

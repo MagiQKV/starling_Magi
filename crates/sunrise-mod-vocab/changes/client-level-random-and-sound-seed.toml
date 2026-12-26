@@ -1,0 +1,23 @@
+ids = [
+    "handle:LevelRef::with_random",
+    "handle:SoundPlay::with_seed",
+    "trait:LevelRandomAccess",
+    "type:HostSide",
+    "type:SoundPlay.seed",
+]
+why = """\
+`LevelRef::with_random` now accepts `ServerHost`, `ClientHost`, or `HostSide` (via `LevelRandomAccess`), \
+lending the client level's live `ClientLevel.random` stream on the client in vanilla's order just as it \
+lends `ServerLevel.random` on the server. `SoundPlay` gains `seed: Option<i64>` and `SoundPlay::with_seed(seed)`: \
+`ClientHost::play_local_sound` seeds the sound instance with `RandomSource.create(seed)` without drawing when \
+`Some(seed)`, draws `ClientLevel.random.nextLong()` at the call for unseeded positioned plays (`!relative`) in \
+a loaded client level (matching `ClientLevel.playLocalSound`), and uses an unseeded random for unseeded \
+listener-relative plays (`relative`, matching `SimpleSoundInstance.forUI`).\
+"""
+migrate = """\
+Existing `level.with_random(server_host, |rng| ...)` calls compile unchanged; rebuild native mods against the \
+new `LevelRef::with_random` signature and `SoundPlay` layout (`SoundPlay` is non-exhaustive, and `SoundPlay::ui` \
+/ `SoundPlay::at` initialize `seed` to `None`). On the client (or in a `HostSide` hook), call \
+`level.with_random(host, |rng| ...)` to borrow `ClientLevel.random`, and optionally pass `.with_seed(seed)` on \
+`SoundPlay` to supply the variant seed yourself.\
+"""

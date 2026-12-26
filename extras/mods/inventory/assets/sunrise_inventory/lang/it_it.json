@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Controlli per le modifiche del mouse",
+  "sunrise_inventory.category.sorting": "Ordina i pulsanti",
+  "sunrise_inventory.setting.mouse_tweaks": "Controlli per le modifiche del mouse",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Il trascinamento con il tasto destro ne posiziona uno per slot, il trascinamento con il tasto sinistro raccoglie l'oggetto trattenuto, Maiusc + il trascinamento con il tasto sinistro sposta ogni slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "La rotella di scorrimento sposta gli elementi",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Giù manda un oggetto dello slot dall'altra parte, su ne riporta uno indietro.",
+  "sunrise_inventory.setting.sort": "Ordina i pulsanti",
+  "sunrise_inventory.setting.sort.tooltip": "Ordina l'inventario, i forzieri, i barili, i forzieri finali e le scatole degli shulker in un ordine di schede creativo, unendo le pile.",
+  "sunrise_inventory.setting.sort_key": "Chiave di ordinamento",
+  "sunrise_inventory.setting.sort_key.tooltip": "Ordina la parte sotto il cursore. Fare clic, quindi premere un tasto; La fuga lo scioglie."
+}

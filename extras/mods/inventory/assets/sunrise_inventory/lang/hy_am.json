@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks-ի վերահսկում",
+  "sunrise_inventory.category.sorting": "Տեսակավորել կոճակները",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks-ի վերահսկում",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Աջ քաշելով տեղադրում է մեկը յուրաքանչյուր բնիկում, ձախից քաշում հավաքում է պահված տարրը, Shift + ձախ քաշում տեղափոխում է յուրաքանչյուր բնիկ:",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Ոլորման անիվը տեղափոխում է տարրերը",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Ներքևն ուղարկում է անցքի մեկ տարրը մյուս կողմ, վերև՝ մեկը հետ է բերում:",
+  "sunrise_inventory.setting.sort": "Տեսակավորել կոճակները",
+  "sunrise_inventory.setting.sort.tooltip": "Տեսակավորում է գույքագրումը, սնդուկները, տակառները, ներդիրները և շալկերային տուփերը ստեղծագործական ներդիրներով՝ միաձուլելով կույտերը:",
+  "sunrise_inventory.setting.sort_key": "Տեսակավորելու բանալի",
+  "sunrise_inventory.setting.sort_key.tooltip": "Տեսակավորում է կուրսորի տակ գտնվող մասը: Սեղմեք, ապա սեղմեք ստեղնը; Փախուստը արձակում է այն:"
+}

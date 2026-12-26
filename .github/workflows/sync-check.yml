@@ -1,6 +1,6 @@
 name: sync-check
 # Temporary, for the sync with Ari's fork of Horizon (sync-horizon-7): a pushed commit of this branch gets the Python
-# tests, `cargo check` of the workspace and of horizon-android for arm64-v8a, each on its runner, and each step
+# tests, `cargo check` of the workspace and of sunrise-android for arm64-v8a, each on its runner, and each step
 # summary lists the errors, cut short. With workflow_dispatch `full`, also clippy (warnings denied, as ci.yml) and the
 # Rust tests. The PC has no build and there is no VM. Delete before the branch merges.
 
@@ -21,21 +21,26 @@ on:
         description: Only the Rust tests, on a runner of their own (they outlast ci.yml's 45 minutes cold)
         type: boolean
         default: false
+      spirv_bless:
+        description: Only write the SPIR-V dump manifests again (spirv_dump.rs), as an artifact to commit
+        type: boolean
+        default: false
 
 concurrency:
-  group: sync-check-${{ github.event_name }}-${{ inputs.compat }}-${{ inputs.tests }}
+  # Per branch: a sync's branches (its WIP and a port beside it) are checked side by side.
+  group: sync-check-${{ github.ref }}-${{ github.event_name }}-${{ inputs.compat }}-${{ inputs.tests }}-${{ inputs.spirv_bless }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
-  HORIZON_TELEMETRY_URL: "off"
+  SUNRISE_TELEMETRY_URL: "off"
   CARGO_TERM_COLOR: never
 
 jobs:
   python:
-    if: ${{ !inputs.compat && !inputs.tests }}
+    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -48,7 +53,7 @@ jobs:
       - name: Python tests
         run: |
           set +e
-          python -m unittest discover -s tests > py.log 2>&1
+          python tools/starling/py_tests.py > py.log 2>&1
           code=$?
           {
             echo "## Python tests: exit $code"
@@ -67,7 +72,7 @@ jobs:
           retention-days: 7
 
   check:
-    if: ${{ !inputs.compat && !inputs.tests }}
+    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -106,7 +111,7 @@ jobs:
           set +e
           {
             cargo clippy --workspace --all-targets --keep-going --message-format=short -- -D warnings
-            cargo clippy -p horizon-client -p horizon-game -p horizon-mod-host --all-targets --no-default-features --keep-going --message-format=short -- -D warnings
+            cargo clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features --keep-going --message-format=short -- -D warnings
           } > clippy.log 2>&1
           code=$?
           {
@@ -122,7 +127,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           set +e
-          cargo build -p horizon-mod-package --features runtime-process --example holder_actor > test.log 2>&1
+          cargo build -p sunrise-mod-package --features runtime-process --example holder_actor > test.log 2>&1
           # A test that hangs ends here, not at the job's timeout, so the log still uploads.
           timeout 200m cargo test --workspace --lib --bins --tests --no-fail-fast >> test.log 2>&1
           code=$?
@@ -146,7 +151,7 @@ jobs:
           retention-days: 7
 
   android:
-    if: ${{ !inputs.compat && !inputs.tests }}
+    if: ${{ !inputs.compat && !inputs.tests && !inputs.spirv_bless }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -161,17 +166,19 @@ jobs:
         with:
           shared-key: android-arm64-v8a
           save-if: false
-      - name: cargo ndk check (horizon-android, arm64-v8a)
+      - name: cargo ndk check (sunrise-android, arm64-v8a)
         env:
           CARGO_PROFILE_DEV_DEBUG: 0
         run: |
           set +e
-          cargo ndk -t arm64-v8a check -p horizon-android --keep-going --message-format=short > android.log 2>&1
+          cargo ndk -t arm64-v8a check -p sunrise-android --keep-going --message-format=short > android.log 2>&1
           code=$?
-          # The 32-bit APKs (armeabi-v7a, x86): code that assumes a 64-bit usize shows here.
-          cargo ndk -t armeabi-v7a check -p horizon-android --keep-going --message-format=short >> android.log 2>&1 || code=1
+          # The 32-bit APKs (armeabi-v7a, x86): code that assumes a 64-bit usize shows here. Checked
+          # as the APK builds it (`fast`, a release profile): code a release build needs that only
+          # `debug_assertions` builds have shows here too (the APK of 63059fc3c76 stopped on two).
+          cargo ndk -t armeabi-v7a check -p sunrise-android --profile fast --keep-going --message-format=short >> android.log 2>&1 || code=1
           if [ $code = 0 ] && [ "${{ github.event_name == 'workflow_dispatch' && inputs.full }}" = true ]; then
-            cargo ndk -t arm64-v8a clippy -p horizon-android --message-format=short -- -D warnings >> android.log 2>&1
+            cargo ndk -t arm64-v8a clippy -p sunrise-android --message-format=short -- -D warnings >> android.log 2>&1
             code=$?
           fi
           {
@@ -214,7 +221,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: |
           set +e
-          cargo build -p horizon-mod-package --features runtime-process --example holder_actor > test.log 2>&1
+          cargo build -p sunrise-mod-package --features runtime-process --example holder_actor > test.log 2>&1
           # A test that hangs ends here, not at the job's timeout, so the log still uploads.
           timeout 200m cargo test --workspace --lib --bins --tests --no-fail-fast >> test.log 2>&1
           code=$?
@@ -227,7 +234,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit $code
       # As ci.yml's `checks` does after its tests, which there run out of time first: the audit reads
-      # horizon-mod-vocab's generated signatures from the build the tests made.
+      # sunrise-mod-vocab's generated signatures from the build the tests made.
       - name: Check generated mod API signatures
         if: always()
         run: python3 tools/ci/check_api_boundary.py
@@ -236,4 +243,33 @@ jobs:
         with:
           name: test-log
           path: test.log
+          retention-days: 7
+
+  # The daily spirv_dump test compares each committed pack's SPIR-V dump with its manifest; a change to
+  # the translator (sync 3 keeps Starling's LOD, whose hz_uv_scale the Sunrise manifests lack) needs
+  # them written again. The test only creates a manifest that is missing: remove them, run it blessing,
+  # and hand the new ones over to commit.
+  spirv-bless:
+    if: ${{ inputs.spirv_bless }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust and the ALSA and udev headers the client links against
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+          bash tools/ci/rustup_install.sh --profile minimal
+      - name: Write the manifests again
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          SUNRISE_BLESS_SPIRV_DUMP: "1"
+        working-directory: crates/sunrise-render-shaderpack
+        run: |
+          rm -f tests/spirv_dump/seeds.txt tests/spirv_dump/geometry.txt tests/spirv_dump/subgroups.txt
+          cargo test --test spirv_dump -- --ignored --exact spirv_dump_matches_the_committed_manifests 2>&1 | tail -n 40
+          ls -l tests/spirv_dump/*.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spirv-manifests
+          path: crates/sunrise-render-shaderpack/tests/spirv_dump/*.txt
           retention-days: 7

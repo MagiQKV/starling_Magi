@@ -3,17 +3,19 @@
 a mod builds against them with no game source and no generator run.
 
     python3 tools/sdk_api_source.py build OUT    # write the API source for this checkout's commit into OUT
-    python3 tools/sdk_api_source.py check OUT    # check the starter mod against OUT alone, host and wasm32
+    python3 tools/sdk_api_source.py check OUT    # check the starter mod against OUT alone
     python3 tools/sdk_api_source.py archive OUT ARCHIVE  # OUT as the SDK's api-source.tar.xz (its root is OUT's)
 
-`build` takes the generated files from the in-tree build scripts' own output (`cargo check` for the host, for
-wasm32 and with every feature the API source keeps) and refuses when they differ between those builds. Each crate
-carries exactly the source files rustc read for its library (its dep-info), its manifest with workspace keys
+`build` takes the generated files from the in-tree build scripts' own output (`cargo check` with the default
+features and all kept features) and refuses when they differ between those builds. Each crate
+carries exactly the source files rustc read for its library (its dep-info, whose paths are DOS or verbatim
+(`\\\\?\\`) on Windows: both spell the same path), its manifest with workspace keys
 resolved and no dev- or build-dependencies, and, for a crate whose build script runs the generator, a build script
 that copies `generated/` into `OUT_DIR`. The generated files name source files by absolute path; the checkout's
-root is written as ROOT_TOKEN and the build script puts the API source's own root in its place. `build` runs on a
-POSIX host (CI's Linux leg): it relocates `/`-separated paths only. `Cargo.lock` pins
-the versions the game's lockfile has. Same commit, same bytes.
+root is written as ROOT_TOKEN and the build script puts the API source's own root in its place. `build` runs on
+Linux and on Windows (fn-replace-windows.yml): the checkout's root is matched in its `/`-separated form, which is how
+the generated files name it on every host, and the build script writes the API source's root `/`-separated too.
+`Cargo.lock` pins the versions the game's lockfile has. Same commit, same bytes.
 """
 
 import argparse
@@ -22,7 +24,9 @@ import hashlib
 import io
 import json
 import lzma
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -32,22 +36,19 @@ import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 # Beside this file: a module of the `tools` package when imported, a plain module when run as a script.
-if __package__:
-    from . import prebuilt_game
-else:
-    import prebuilt_game
-
 ROOT = Path(__file__).resolve().parent.parent
-API = "horizon-mod-api"
-WASM = "wasm32-unknown-unknown"
+sys.path.insert(0, str(ROOT))
+from tools import prebuilt_game
+
+API = "sunrise-mod-api"
 GENERATED = "generated"
-ROOT_TOKEN = "{horizon-api-source-root}"
-TEMPLATE = ROOT / "crates/cargo-horizon-mod/template/native"
-# Where a mod finds the API source (design: the SDK fetched into the mod's `.horizon/sdk/`).
-MOD_PATH = ".horizon/sdk/api"
+ROOT_TOKEN = "{sunrise-api-source-root}"
+TEMPLATE = ROOT / "crates/cargo-sunrise-mod/template/native"
+# Where a mod finds the API source (design: the SDK fetched into the mod's `.sunrise/sdk/`).
+MOD_PATH = ".sunrise/sdk/api"
 # Marks a scratch folder `check` made, which a later check may empty.
 SCRATCH_MARK = ".sdk-api-source-check"
 # The build script of a crate whose generated files come with it. Paths become `/`-separated, valid in Rust
@@ -93,15 +94,15 @@ def run(command: list[str], **kwargs) -> str:
     return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE, **kwargs).stdout
 
 
-def closure(metadata: dict, root: str = API) -> list[Crate]:
-    """The workspace crates the API's library needs: its normal dependencies, transitively, proc macros and
+def closure(metadata: dict, roots: tuple[str, ...] = (API,)) -> list[Crate]:
+    """The workspace crates the roots' libraries need: their normal dependencies, transitively, proc macros and
     theirs included. Build-dependencies are not followed: a crate's build script either runs the generator, whose
     output the API source carries, or is refused."""
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    start = [package["id"] for package in metadata["packages"] if package["name"] == root and package["source"] is None]
-    if len(start) != 1:
-        raise Refusal("E_API_ROOT", f"expected one workspace package named {root}")
+    start = [package["id"] for package in metadata["packages"] if package["name"] in roots and package["source"] is None]
+    if len(start) != len(roots):
+        raise Refusal("E_API_ROOT", f"expected one workspace package named each of {', '.join(roots)}")
     workspace = Path(metadata["workspace_root"])
     pending, seen, crates = start, set(), []
     while pending:
@@ -115,7 +116,7 @@ def closure(metadata: dict, root: str = API) -> list[Crate]:
         build = any("custom-build" in target["kind"] for target in package["targets"])
         directory = Path(package["manifest_path"]).parent.relative_to(workspace).as_posix()
         if build and not any(dependency["kind"] == "build" and dependency.get("path")
-                             and dependency["name"] == "horizon-mod-api-gen" for dependency in package["dependencies"]):
+                             and dependency["name"] == "sunrise-mod-api-gen" for dependency in package["dependencies"]):
             raise Refusal("E_BUILD_SCRIPT", f"{package['name']} has a build script that is not the generator")
         if build and directory.count("/") != 1:
             # The build script names the workspace root as `../..` from the crate.
@@ -284,12 +285,19 @@ def requested_features(metadata: dict, crate: Crate, manifest: dict,
     externs = {dependency["name"]: packages[dependency["pkg"]] for dependency in node["deps"]
                if any(kind["kind"] is None for kind in dependency["dep_kinds"])}
     requested = {}
+    # A dependency only a cfg-gated table names resolves where the cfg applies: nothing to pin on this host,
+    # and the dep writes through as the crate declared it.
+    target_only = {name for target in manifest.get("target", {}).values()
+                   for name in target.get("dependencies", {})}
+    target_only -= set(manifest.get("dependencies", {}))
     for name in normal_dependencies(manifest):
         dependency = externs.get(name.replace("-", "_"))
         if dependency is None or dependency["source"] is None:
             continue
         key = f"{dependency['name']} {dependency['version']}"
         if key not in game:
+            if name in target_only:
+                continue
             raise Refusal("E_FEATURES", f"the game's build does not resolve {key}, which {crate.name} uses")
         requested[name] = (game[key], "default" in game[key] or "default" not in dependency["features"])
     return requested
@@ -309,7 +317,7 @@ def dep_info(path: Path) -> list[str]:
 
 def root_forms(roots: list[Path], crate: Crate) -> list[str]:
     """How the in-tree build script names the checkout: through the crate (`<root>/<crate>/../..`) or directly."""
-    forms = {f"{root}/{crate.directory}/../.." for root in roots} | {str(root) for root in roots}
+    forms = {f"{root.as_posix()}/{crate.directory}/../.." for root in roots} | {root.as_posix() for root in roots}
     return sorted(forms, key=len, reverse=True)
 
 
@@ -319,21 +327,60 @@ def relocate(code: str, forms: list[str]) -> str:
     return code
 
 
-def check_files(files: dict[str, bytes], crates: list[Crate], tracked: set[str], forbidden: list[str]) -> list[str]:
+def plain_path(path: os.PathLike | str) -> PurePath:
+    r"""`path` in its host's plain form, `normpath`ed. On Windows rustc names a file by its DOS path (`D:\a`) or its
+    verbatim one (`\\?\D:\a`, `\\?\UNC\host\share` for `\\host\share`): the prefix goes, so both compare as one path
+    and a different drive or share stays a different one. A Windows path is read as one on every host."""
+    text = re.sub(r"^\\\\\?\\(UNC\\)?", lambda prefix: "\\\\" if prefix[1] else "", os.fspath(path))
+    if re.match(r"[A-Za-z]:[\\/]|\\\\", text):
+        return PureWindowsPath(ntpath.normpath(text))
+    return PurePosixPath(posixpath.normpath(text))
+
+
+def source_key(read: PurePath, workspace_root: PurePath, crate: Crate, out_dir: PurePath | None) -> str | None:
+    """The API source's `/`-separated path of a file rustc read for `crate`'s library, or None for a file directly in
+    the build script's OUT_DIR, whose generated files the API source carries instead. A read outside the crate is
+    refused."""
+    path = plain_path(read)
+    if out_dir is not None and path.parent == plain_path(out_dir):
+        return None
+    if not path.is_relative_to(plain_path(workspace_root / crate.directory)):
+        raise Refusal("E_SOURCE_OUTSIDE_CRATE", f"{crate.name} reads {read}")
+    return path.relative_to(plain_path(workspace_root)).as_posix()
+
+
+def check_files(
+    files: dict[str, bytes],
+    crates: list[Crate],
+    tracked: set[str],
+    forbidden: list[str],
+    builtin_dirs: dict[str, str] | None = None,
+) -> list[str]:
     """The packing list: every path relative and in its place, every source file tracked by git, no file naming
     a local folder. Sorted, so the same files always give the same list."""
     directories = {crate.directory: crate for crate in crates}
+    builtins = builtin_dirs or {}
     for path, data in files.items():
         if path.startswith("/") or "\\" in path or ".." in path.split("/"):
             raise Refusal("E_PATH", f"{path} is not a plain relative path")
         if path not in ("Cargo.toml", "Cargo.lock"):
             crate = next((crate for directory, crate in directories.items()
                           if path.startswith(directory + "/")), None)
-            rest = path[len(crate.directory) + 1:] if crate else ""
-            allowed = crate is not None and (
-                rest == "Cargo.toml"
-                or (crate.generated and (rest == "build.rs" or re.fullmatch(rf"{GENERATED}/[\w.-]+\.rs", rest)))
-                or (not rest.startswith(GENERATED + "/") and path in tracked))
+            if crate is not None:
+                rest = path[len(crate.directory) + 1:]
+                allowed = (
+                    rest == "Cargo.toml"
+                    or (crate.generated and (rest == "build.rs" or re.fullmatch(rf"{GENERATED}/[\w.-]+\.rs", rest)))
+                    or (not rest.startswith(GENERATED + "/") and path in tracked))
+            else:
+                builtin = next(((dst, src) for dst, src in builtins.items()
+                                if path.startswith(dst + "/")), None)
+                if builtin is not None:
+                    dst, src = builtin
+                    rest = path[len(dst) + 1:]
+                    allowed = rest == "Cargo.toml" or f"{src}/{rest}" in tracked
+                else:
+                    allowed = False
             if not allowed:
                 raise Refusal("E_STRAY_FILE", f"{path} is no part of the API source")
         for folder in forbidden:
@@ -367,17 +414,18 @@ def lock_disagreements(slice_lock: dict, game_lock: dict) -> list[str]:
 
 
 def build_messages(arguments: list[str], target_dir: Path) -> list[dict]:
-    output = run(["cargo", "check", "--locked", "-p", API, "--message-format", "json", *arguments], cwd=ROOT,
+    output = run(["cargo", "check", "--locked", "-p", API, "--message-format", "json",
+                  *arguments], cwd=ROOT,
                  env={**os.environ, "CARGO_TARGET_DIR": str(target_dir)})
     return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
 
 
 def collect(crates: list[Crate], features: dict[str, dict], workspace_root: Path) -> dict[str, bytes]:
     """The generated files, the same from every build, and every file rustc read for the crates' libraries, over
-    the host, wasm32 and all kept features. A read outside its crate is refused."""
+    the default and all kept features. A read outside its crate is refused."""
     by_directory = {(workspace_root / crate.directory).resolve(): crate for crate in crates}
     every = [f"{crate.name}/{feature}" for crate in crates for feature in sorted(features[crate.name])]
-    builds = {"host": [], WASM: ["--target", WASM], "host, all features": ["--features", ",".join(every)]}
+    builds = {"host": [], "host, all features": ["--features", ",".join(every)]}
     files: dict[str, bytes] = {}
     generated: dict[str, tuple[str, dict[str, bytes]]] = {}
     # A target folder of its own, fresh: no build script output folder holds a file an older generator wrote.
@@ -428,12 +476,46 @@ def collect_build(messages: list[dict], label: str, by_directory: dict[Path, Cra
         info = artifact.parent / f"{message['target']['name'].replace('-', '_')}-{digest}.d"
         for read in dep_info(info):
             path = Path(os.path.normpath(workspace_root / read))
-            if out_dir is not None and path.parent == out_dir:
-                continue
-            if not path.is_relative_to(workspace_root / crate.directory):
-                raise Refusal("E_SOURCE_OUTSIDE_CRATE", f"{crate.name} reads {path}")
-            files[path.relative_to(workspace_root).as_posix()] = path.read_bytes()
+            key = source_key(path, workspace_root, crate, out_dir)
+            if key is not None:
+                files[key] = path.read_bytes()
     print(f"{label}: {len(files)} files so far", flush=True)
+
+
+def stage_builtin_libraries(
+    metadata: dict,
+    workspace: dict,
+    by_name: dict[str, Crate],
+    game: dict[str, set[str]],
+    workspace_root: Path,
+    commit: str,
+) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Stage every built-in library (`library = true`) under `builtin/<package>/` in the SDK API
+    source so `discover_sdk_builtins` and native mods' `.sunrise/sdk/api/builtin/<package>` path
+    dependencies resolve in a real SDK."""
+    staged_files: dict[str, bytes] = {}
+    builtin_dirs: dict[str, str] = {}
+    for lib in prebuilt_game.discover_builtin_libraries(metadata):
+        src_dir = lib["dir"]
+        dst_dir = f"builtin/{lib['package']}"
+        builtin_dirs[dst_dir] = src_dir
+        manifest = tomllib.loads((workspace_root / src_dir / "Cargo.toml").read_text())
+        crate = Crate(lib["package"], dst_dir, False)
+        staged_files[f"{dst_dir}/Cargo.toml"] = normalise_manifest(
+            manifest,
+            workspace,
+            crate,
+            by_name,
+            [],
+            requested_features(metadata, crate, manifest, game),
+        ).encode()
+        wanted = [f"{src_dir}/src", f"{src_dir}/sunrise-mod.toml"]
+        if (workspace_root / src_dir / "LICENSE").is_file():
+            wanted.append(f"{src_dir}/LICENSE")
+        for rel_path, blob in prebuilt_game.tracked_blobs(workspace_root, commit, tuple(wanted)):
+            suffix = rel_path[len(src_dir) + 1:]
+            staged_files[f"{dst_dir}/{suffix}"] = blob
+    return staged_files, builtin_dirs
 
 
 def build(out: Path) -> dict[str, bytes]:
@@ -463,12 +545,17 @@ def build(out: Path) -> dict[str, bytes]:
             requested_features(metadata, crate, manifests[crate.name], game)).encode()
         if crate.generated:
             files[f"{crate.directory}/build.rs"] = BUILD_SCRIPT.encode()
+    builtin_files, builtin_dirs = stage_builtin_libraries(
+        metadata, workspace, by_name, game, workspace_root, commit,
+    )
+    files.update(builtin_files)
     resolver = workspace.get("workspace", {}).get("resolver", "2")
+    members = [crate.directory for crate in crates] + sorted(builtin_dirs)
     files["Cargo.toml"] = ("# The mod API's source with its generated code, for one game build.\n"
                            + table("workspace", {"resolver": resolver,
-                                                 "members": [crate.directory for crate in crates]})).encode()
+                                                 "members": members})).encode()
     forbidden = forbidden_folders(workspace_root)
-    check_files(files, crates, tracked, forbidden)
+    check_files(files, crates, tracked, forbidden, builtin_dirs=builtin_dirs)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=f".{out.name}.") as staging:
         staged = Path(staging) / "api"
@@ -483,7 +570,7 @@ def build(out: Path) -> dict[str, bytes]:
                                          tomllib.loads((workspace_root / "Cargo.lock").read_text()))
         if disagreeing:
             raise Refusal("E_LOCK", "pinned differently from the game: " + ", ".join(disagreeing))
-        check_files(files, crates, tracked, forbidden)
+        check_files(files, crates, tracked, forbidden, builtin_dirs=builtin_dirs)
         if out.exists():
             out.rmdir()
         staged.rename(out)
@@ -518,22 +605,59 @@ def archive_sizes(folder: Path) -> dict[str, int]:
 
 
 def starter_mod(folder: Path) -> None:
-    """The native template as `cargo horizon-mod new` writes it, with the API dependency in the path form."""
+    """The native template as `cargo sunrise-mod new` writes it, with a path to the API source."""
+
     def fill(text: str) -> str:
         return text.replace("{id}", "starter").replace("{name}", "Starter")
 
-    manifest, count = re.subn(r"^horizon-mod-api = .*$", f'horizon-mod-api = {{ path = "{MOD_PATH}/crates/{API}" }}',
+    manifest, count = re.subn(r"^sunrise-mod-api = .*$", f'sunrise-mod-api = {{ path = "{MOD_PATH}/crates/{API}" }}',
                               fill((TEMPLATE / "api.toml").read_text()), flags=re.MULTILINE)
     if count != 1:
-        raise Refusal("E_TEMPLATE", "the template names horizon-mod-api once")
+        raise Refusal("E_TEMPLATE", "the template names sunrise-mod-api once")
     # Its own workspace: cargo must not climb to a folder above it.
     (folder / "src").mkdir(parents=True)
     (folder / "Cargo.toml").write_text(manifest + "\n[workspace]\n")
     (folder / "src/lib.rs").write_text(fill((TEMPLATE / "lib.rs").read_text()))
 
 
+def check_root(game: dict, ours: dict, root: str, game_tree: str, consumer_tree: str, consumer: str) -> int:
+    """One API root's closure and features: the prebuilt game's against the API source's, and `consumer`'s own
+    resolution (its `cargo tree`) against the game's. Returns the closure's size. The API source
+    may resolve fewer packages and features than the game: Cargo unifies features over the game's whole workspace, and
+    its other crates turn on features of packages a root reaches (`sunrise-client` asks `digest` for `mac` and
+    `crypto-common` for `getrandom`), which the API source does not have. It must still resolve nothing, and turn on no feature, that the game does not.
+    So a package a root reaches only through another crate need not have exactly the game's features (fewer, never
+    more); a registry dependency an API crate names itself has exactly them, because `build` writes it so
+    (`requested_features`).
+    The root itself is exact: a mod's local check sees the surface the
+    launcher binds."""
+
+    def closure(metadata: dict) -> set[tuple[str, str]]:
+        packages = {package["id"]: package for package in metadata["packages"]}
+        return {(packages[package]["name"], packages[package]["version"])
+                for package in prebuilt_game.runtime_packages(metadata, root)}
+
+    if not closure(ours) <= closure(game):
+        raise Refusal("E_CLOSURE", f"the API source's {root} closure holds {sorted(closure(ours) - closure(game))}, "
+                                   "which the prebuilt game's does not")
+    game_features, own_features = target_features(game_tree), target_features(consumer_tree)
+    # The consumer turns on no feature the game does not: the game's others may add features, never the reverse.
+    differing = [f"{key}: game {sorted(game_features.get(key, set()) - {'default'})}, "
+                 f"ours {sorted(features - {'default'})}"
+                 for key, features in sorted(own_features.items())
+                 if key in game_features and features - game_features[key]]
+    # The root is the surface a mod names: exactly the game's, as the launcher binds it.
+    named = {f"{name} {version}" for name, version in closure(game) if name == root}
+    differing += [line for line in feature_disagreements(game_features, own_features, named)
+                  if line not in differing]
+    if differing:
+        raise Refusal("E_FEATURES", f"{consumer} compiles {root} with other features than the game: "
+                      + "; ".join(differing))
+    return len(closure(ours))
+
+
 def check(api: Path, scratch: Path) -> None:
-    """The starter mod checks against the API source alone, for the host and wasm32, offline after one fetch; the
+    """The starter mod checks against the API source alone, offline after one fetch; the
     API source's crates are the prebuilt game's API closure at the game's versions."""
     if scratch.exists() and any(scratch.iterdir()):
         if not (scratch / SCRATCH_MARK).is_file():
@@ -556,7 +680,6 @@ def check(api: Path, scratch: Path) -> None:
     timings = {}
     for label, command, folder in (
             ("starter, host", ["cargo", "check", "--offline"], mod),
-            ("starter, wasm32", ["cargo", "check", "--offline", "--target", WASM], mod),
             ("API source, host, all features", ["cargo", "check", "--offline", "--locked", "--workspace",
                                                 "--all-features"], mod / MOD_PATH)):
         started = time.monotonic()
@@ -566,25 +689,14 @@ def check(api: Path, scratch: Path) -> None:
     ours = json.loads(run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
                           cwd=mod / MOD_PATH, env=environment))
 
-    def api_closure(metadata: dict) -> set[tuple[str, str]]:
-        packages = {package["id"]: package for package in metadata["packages"]}
-        return {(packages[package]["name"], packages[package]["version"])
-                for package in prebuilt_game.runtime_packages(metadata, API)}
-
-    if api_closure(game) != api_closure(ours):
-        raise Refusal("E_CLOSURE", f"the prebuilt game's API closure {sorted(api_closure(game) - api_closure(ours))} "
-                                   f"against the API source's {sorted(api_closure(ours) - api_closure(game))}")
-    closure_keys = {f"{name} {version}" for name, version in api_closure(game)}
-    differing = feature_disagreements(target_features(tree(ROOT, prebuilt_game.GAME)),
-                                      target_features(tree(mod, "mod-starter", environment)), closure_keys)
-    if differing:
-        raise Refusal("E_FEATURES", "the starter compiles the API with other features than the game: "
-                      + "; ".join(differing))
+    game_tree = tree(ROOT, prebuilt_game.GAME)
+    name = "mod-starter"
+    size = check_root(game, ours, API, game_tree, tree(mod, name, environment), name)
     disagreeing = lock_disagreements(tomllib.loads((mod / "Cargo.lock").read_text()),
                                      tomllib.loads((ROOT / "Cargo.lock").read_text()))
-    if disagreeing != ["mod-starter 0.1.0"]:
-        raise Refusal("E_LOCK", "the starter resolves differently from the game: " + ", ".join(disagreeing))
-    print(f"API closure: {len(api_closure(ours))} crates, as the prebuilt game's, with its features and versions")
+    if disagreeing != [f"{name} 0.1.0"]:
+        raise Refusal("E_LOCK", f"{name} resolves differently from the game: " + ", ".join(disagreeing))
+    print(f"{API}: {size} crates at the prebuilt game's features and versions")
     for label, seconds in timings.items():
         print(f"cargo check, {label}: {seconds:.1f}s")
     print("size: " + ", ".join(f"{kind} {size}" for kind, size in archive_sizes(api).items()))
@@ -605,7 +717,7 @@ def main() -> None:
         if args.command == "build":
             build(args.out.resolve())
         elif args.command == "archive":
-            # The package's own archive form: a mod's `.horizon/sdk/api` is this folder unpacked.
+            # The package's own archive form: a mod's `.sunrise/sdk/api` is this folder unpacked.
             prebuilt_game.tar_xz(args.out, prebuilt_game.tree(args.out), args.archive)
         else:
             target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))

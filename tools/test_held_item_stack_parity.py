@@ -3,11 +3,12 @@
 import itertools
 import json
 
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab
-    import oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 
 def make_input(build):
@@ -26,9 +27,9 @@ def main():
         'model resolution is recorded, not rendered. Covers empty hands and both main arms. '
         'Off-hand components are outside this identity-only regression.',
         sources=[lab.ROOT / 'tools/test_held_item_stack_parity.py',
-                 lab.ROOT / 'crates/horizon-client/src/mobs/render.rs',
-                 lab.ROOT / 'crates/horizon-client/src/mobs.rs',
-                 lab.ROOT / 'crates/horizon-client/src/game/mobs/mob_blocks.rs'], expected_lines=100)
+                 lab.ROOT / 'crates/sunrise-client/src/mobs/render.rs',
+                 lab.ROOT / 'crates/sunrise-sim/src/mobs.rs',
+                 lab.ROOT / 'crates/sunrise-client-gameplay/src/game/mobs/mob_blocks.rs'], expected_lines=100)
 
 
 if __name__ == '__main__':

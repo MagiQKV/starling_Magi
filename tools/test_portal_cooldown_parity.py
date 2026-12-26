@@ -10,13 +10,13 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
 
-TEST = 'game::nether_portal::cooldown_tests::portal_contact_and_waiting_handoff_match_vanilla_counters'
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
+
+TEST = 'cut_layout::game::server_side::nether_portal::cooldown_tests::portal_contact_and_waiting_handoff_match_vanilla_counters'
 
 
 def main():
@@ -30,7 +30,7 @@ def main():
     lock, jars, libraries = base.verify_artifacts()
     classes = build / 'classes'
     classes.mkdir(exist_ok=True)
-    source = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaPortalCooldownOracle.java'
+    source = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaPortalCooldownOracle.java'
     reference = build / 'reference.json'
     dependency_path = os.pathsep.join(map(str, [jars['server'], *libraries]))
     def run(command, name, env=None):
@@ -40,7 +40,7 @@ def main():
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none',
          '-cp', dependency_path, '-d', classes, source], 'compile-java')
     run(['java', '-Xmx512M', '-cp', str(classes) + os.pathsep + dependency_path,
-         'dev.horizonlab.parity.VanillaPortalCooldownOracle', reference], 'java')
+         'dev.sunriselab.parity.VanillaPortalCooldownOracle', reference], 'java')
     observed = json.loads(reference.read_text())
     if len(observed['contact']) != 5 or any(len(row) != 4 for row in observed['contact']):
         raise SystemExit('actual vanilla reference shape failed')
@@ -48,20 +48,13 @@ def main():
     if args.reference_only:
         return
     inherited = dict(os.environ)
-    for key in ('HORIZON_HOME', 'HORIZON_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'):
+    for key in ('SUNRISE_HOME', 'SUNRISE_LAUNCHER_HOME', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME'):
         inherited.pop(key, None)
-    env = lab.game_env(inherited, HORIZON_TELEMETRY_URL="off", HORIZON_TEST_RESOURCES=args.resources.resolve(strict=True),
-                       HORIZON_PORTAL_REFERENCE=reference.resolve(),
-                       HORIZON_PORTAL_REPORT=(build / 'native.json').resolve())
-    run(['cargo', 'test', '-p', 'horizon-client', '--lib', '--no-run',
-         '--message-format=json'], 'build-native', env)
-    records = (json.loads(line) for line in (build / 'build-native.log').read_text(encoding='utf-8').splitlines()
-               if line.startswith('{'))
-    executables = [row['executable'] for row in records if row.get('reason') == 'compiler-artifact'
-                   and row.get('executable') and row.get('profile', {}).get('test')]
-    if len(executables) != 1:
-        raise SystemExit(f'expected one production test binary, got {executables}')
-    with tempfile.TemporaryDirectory(prefix='horizon-portal-cooldown-') as scratch:
+    env = lab.game_env(inherited, SUNRISE_TELEMETRY_URL="off", SUNRISE_TEST_RESOURCES=args.resources.resolve(strict=True),
+                       SUNRISE_PORTAL_REFERENCE=reference.resolve(),
+                       SUNRISE_PORTAL_REPORT=(build / 'native.json').resolve())
+    executables = [lab.parity_fixtures()]
+    with tempfile.TemporaryDirectory(prefix='sunrise-portal-cooldown-') as scratch:
         with (build / 'native.log').open('w', encoding='utf-8') as log:
             subprocess.run([executables[0], TEST, '--ignored', '--exact', '--nocapture'],
                            cwd=scratch, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)

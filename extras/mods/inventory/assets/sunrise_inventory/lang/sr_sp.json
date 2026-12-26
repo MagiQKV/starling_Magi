@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Контроле подешавања миша",
+  "sunrise_inventory.category.sorting": "Дугмад за сортирање",
+  "sunrise_inventory.setting.mouse_tweaks": "Контроле подешавања миша",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Превлачењем удесно поставља по једну по утору, превлачењем улево скупља задржану ставку, Схифт + превлачење улево помера сваки слот.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Точкић за померање помера ставке",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Доле шаље једну ставку утора на другу страну, горе враћа једну назад.",
+  "sunrise_inventory.setting.sort": "Дугмад за сортирање",
+  "sunrise_inventory.setting.sort.tooltip": "Сортира инвентар, сандуке, бурад, ендер сандуке и кутије за шулкере у креативном редоследу картица, спајајући гомиле.",
+  "sunrise_inventory.setting.sort_key": "Кључ за сортирање",
+  "sunrise_inventory.setting.sort_key.tooltip": "Сортира део испод курсора. Кликните, а затим притисните тастер; Есцапе га одвезује."
+}

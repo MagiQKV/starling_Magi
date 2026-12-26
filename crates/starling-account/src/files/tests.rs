@@ -253,7 +253,7 @@ fn a_file_that_is_not_the_listed_one_is_refused() {
 fn starlings_pins_are_the_research_lock() {
     let pins = Pins::starling();
     assert_eq!(pins.version, "26.3");
-    // The pinned version JSON, then every republished one the lock accepts (Horizon adds them).
+    // The pinned version JSON, then every republished one the lock accepts (Sunrise adds them).
     let lock: serde_json::Value =
         serde_json::from_str(include_str!("../../../../research-lock.json")).unwrap();
     let accepted = lock["minecraft"]["accepted_manifest_sha1"]
@@ -261,4 +261,42 @@ fn starlings_pins_are_the_research_lock() {
         .map_or(0, Vec::len);
     assert_eq!(pins.manifests.len(), 1 + accepted);
     assert!(pins.client_sha1.len() == 40 && pins.server_sha1.len() == 40);
+}
+
+#[test]
+fn an_earlier_preparations_assets_are_taken_and_not_downloaded() {
+    let f = fake();
+    let base = std::env::temp_dir().join(format!("starling-files-reuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (root, old) = (base.join("minecraft"), base.join("resources"));
+    // The old resources hold the language file as it should be, and the sound with other bytes.
+    std::fs::create_dir_all(old.join("assets/minecraft/lang")).unwrap();
+    std::fs::create_dir_all(old.join("assets/minecraft/sounds")).unwrap();
+    std::fs::write(old.join("assets/minecraft/lang/x.json"), b"object one").unwrap();
+    std::fs::write(old.join("assets/minecraft/sounds/y.ogg"), b"object 2!!").unwrap();
+    let got = download_reusing(
+        &sources(&f),
+        &f.pins,
+        &root,
+        ALL,
+        Some(&old),
+        &|_| {},
+        &|| false,
+    )
+    .unwrap();
+    // The language file moved into the store; the sound, whose hash differs, was downloaded.
+    assert_eq!(got.reused_assets, (1, 10));
+    assert!(!old.join("assets/minecraft/lang/x.json").exists());
+    assert!(old.join("assets/minecraft/sounds/y.ogg").exists());
+    let h1 = sha1_hex(b"object one");
+    let h2 = sha1_hex(b"object two");
+    assert_eq!(
+        std::fs::read(root.join("assets/objects").join(&h1[..2]).join(&h1)).unwrap(),
+        b"object one"
+    );
+    assert_eq!(
+        std::fs::read(root.join("assets/objects").join(&h2[..2]).join(&h2)).unwrap(),
+        b"object two"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

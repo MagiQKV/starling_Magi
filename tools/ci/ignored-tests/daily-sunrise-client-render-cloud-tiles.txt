@@ -1,0 +1,3 @@
+# #7406: the tiled cloud mesh keeps the untiled draw order along every ray, and fs_cloud_plain writes HDR light like the entity cloud path.
+sunrise-client-render clouds::tests::tiled_cloud_draw_order_matches_the_untiled_snapped_origin_order_along_every_ray lib daily slow
+sunrise-client-render gfx::hdr::written_tests::actual_cloud_plain_matches_entity_cloud_pixels lib daily gpu

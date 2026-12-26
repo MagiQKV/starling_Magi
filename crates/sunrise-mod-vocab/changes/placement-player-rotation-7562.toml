@@ -1,0 +1,9 @@
+ids = [
+    "hook:placement_context",
+    "hook:state_for_placement",
+    "type:world::snapshots::PlacementSource",
+    "type:world::snapshots::PlacementSource.Player",
+    "type:world::snapshots::PlacementContext",
+]
+why = "PlacementSource::Player carries an optional `rotation` override: the `getRotation` a fake player's placement reports, in degrees, when it differs from its yaw (as in AE2's `PlaneDirectionalPlaceContext.getRotation`, matching vanilla's `UseOnContext.getRotation` contract). Before this, a fake player's yaw and its placement rotation were the same value, so a standing sign, banner or skull placed by one could not face a direction other than its yaw. `None` reads `yaw`, as every real player's context does. Only `getRotation` reads it: `horizontal_direction` and the nearest-looking directions stay derived from `yaw` and `pitch`, as `BlockPlaceContext` derives them. A non-finite override is refused at the boundary like a non-finite view angle. The `placement_context` hook is version 4 and `state_for_placement` is version 5, and both now document the override."
+migrate = "Rebuild against the updated SDK. Match `PlacementSource::Player { yaw, pitch, sneaking, rotation }` and add `rotation: None` when you construct a player source for a real player. Set `rotation: Some(degrees)` only to make `getRotation` differ from `yaw`; the horizontal and nearest-looking directions keep following `yaw` and `pitch`, so a standing sign or banner faces the override while stairs and trapdoors retain their existing facing rules."

@@ -1,0 +1,3 @@
+sunrise-client cut_layout::game::server_side::enchant_pick_parts_tests::short_enchantment_item_holders_bind_for_both_selectors lib daily resources
+sunrise-client cut_layout::game::server_side::enchant_pick_parts_tests::support_resolves_once_against_the_tags_published_by_world_open_and_play_packets lib daily resources
+sunrise-client cut_layout::game::server_side::enchant_pick_parts_tests::support_snapshot_reaches_both_anvils_and_enchant_without_dispatching_inside_them lib daily resources

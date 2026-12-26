@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Сысҡандың идара итеү элементтарын үҙгәртә",
+  "sunrise_inventory.category.sorting": "Сортлау төймәләре",
+  "sunrise_inventory.setting.mouse_tweaks": "Сысҡандың идара итеү элементтарын үҙгәртә",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Уң-һөйрәп урындар бер слот, һул-һөйрәп йыя үткәрелгән әйбер, Shift + һул-һөйрәп һәр слот күсә.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Прокрутка тәгәрмәсе әйберҙәрҙе күсерә",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Аҫҡа слоттың бер әйберен икенсе яҡҡа ебәрә, өҫкә бер кире килтерә.",
+  "sunrise_inventory.setting.sort": "Сортлау төймәләре",
+  "sunrise_inventory.setting.sort.tooltip": "Сортировать инвентарь, һандыҡтар, бочкалар, эндер һандыҡтар һәм шулкер йәшниктәр ижади вкладка тәртибендә, стека берләштереү.",
+  "sunrise_inventory.setting.sort_key": "Сортлау асҡысы",
+  "sunrise_inventory.setting.sort_key.tooltip": "Курсор аҫтындағы өлөштө сорттарға бүлә. Баҫығыҙ, һуңынан бер төймәгә баҫығыҙ; Ҡасыу уны сисеп ебәрә."
+}

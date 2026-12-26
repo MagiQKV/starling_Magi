@@ -41,9 +41,11 @@ public final class DiagnosticsActivity extends Activity {
      * marker of a start that died in the driver goes too, or that start would turn the choice back
      * into OpenGL ES (graphics.rs `RENDERER_MARKER`, `after_driver_crash`).
      */
-    private static final String GRAPHICS_FILE = "horizon-graphics.txt";
+    private static final String GRAPHICS_FILE = "sunrise-graphics.txt";
     private static final String GRAPHICS_KEY = "graphicsApi:";
-    private static final String RENDERER_MARKER = "horizon-renderer-pending";
+    private static final String RENDERER_MARKER = "sunrise-renderer-pending";
+    /** The launcher's own (ha_launcher/mod.rs `graphics_startup::MARKER`), beside android-launcher.json. */
+    private static final String LAUNCHER_MARKER = "sunrise-launcher-renderer-pending";
     private static final String[] APIS = {"auto", "vulkan", "opengl"};
     private static final int[] API_LABELS = {
         R.string.diagnostics_api_auto, R.string.diagnostics_api_vulkan, R.string.diagnostics_api_opengl,
@@ -196,9 +198,30 @@ public final class DiagnosticsActivity extends Activity {
     private File gameFolder() {
         return GameFolder.choose(getFilesDir(), StarlingActivity.sharedFolder(this)).root();
     }
-    /** `graphicsApi` in the game folder's settings file; Auto without one, as the game reads it. */
+    /**
+     * The instance the game plays in, where its settings and renderer marker are: the game folder
+     * for the launcher's first profile, `profiles/profile-N` for another (`profile` in
+     * `android-launcher.json`, as `ha_launcher::chosen_instance` reads it).
+     */
+    private File instanceFolder() {
+        File root = gameFolder();
+        StringBuilder text = new StringBuilder();
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(new FileInputStream(new File(root, "android-launcher.json")), StandardCharsets.UTF_8))) {
+            for (String line = in.readLine(); line != null; line = in.readLine()) text.append(line).append('\n');
+        } catch (IOException missing) {
+            return root;
+        }
+        int profile;
+        try {
+            profile = new org.json.JSONObject(text.toString()).optInt("profile", 0);
+        } catch (org.json.JSONException unreadable) {
+            return root;
+        }
+        return profile <= 0 ? root : new File(new File(root, "profiles"), "profile-" + profile);
+    }
+    /** `graphicsApi` in the instance's settings file; Auto without one, as the game reads it. */
     private String graphicsApi() {
-        File file = new File(gameFolder(), GRAPHICS_FILE);
+        File file = new File(instanceFolder(), GRAPHICS_FILE);
         try (BufferedReader in = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
             for (String line = in.readLine(); line != null; line = in.readLine()) {
                 if (line.startsWith(GRAPHICS_KEY)) return line.substring(GRAPHICS_KEY.length()).trim();
@@ -213,7 +236,7 @@ public final class DiagnosticsActivity extends Activity {
     }
     /** Writes `api` as the settings file's `graphicsApi` (every other line kept) and drops the marker. */
     private void chooseApi(String api) {
-        File folder = gameFolder();
+        File folder = instanceFolder();
         File file = new File(folder, GRAPHICS_FILE);
         StringBuilder text = new StringBuilder();
         boolean found = false;
@@ -236,6 +259,8 @@ public final class DiagnosticsActivity extends Activity {
                 out.write(text.toString().getBytes(StandardCharsets.UTF_8));
             }
             new File(folder, RENDERER_MARKER).delete();
+            new File(gameFolder(), LAUNCHER_MARKER).delete();
+            chooseLauncherRenderer(api);
         } catch (IOException error) {
             status.setText(getString(R.string.diagnostics_failed, String.valueOf(error.getMessage())));
             return;
@@ -243,6 +268,52 @@ public final class DiagnosticsActivity extends Activity {
         showApi(api);
         for (int i = 0; i < APIS.length; i++) {
             if (APIS[i].equals(api)) status.setText(getString(R.string.diagnostics_api_set, getString(API_LABELS[i])));
+        }
+    }
+    /**
+     * The launcher's own renderer (`renderer` in `android-launcher.json`, ha_launcher/catalog.rs's
+     * `RendererMode`) to go with `api`: the launcher draws with it, and Play writes it into the instance
+     * again. A launcher on OpenGL ES that draws black (a Mali-G52, 29/11) was out of reach: Vulkan chosen
+     * here changed only the game's file. OpenGL ES here is the launcher's "open-gl"; Auto or Vulkan takes
+     * it off "open-gl" (to its default, "vulkan-compatibility") and leaves the Vulkan modes as they are.
+     */
+    private void chooseLauncherRenderer(String api) throws IOException {
+        File file = new File(gameFolder(), "android-launcher.json");
+        StringBuilder text = new StringBuilder();
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            for (String line = in.readLine(); line != null; line = in.readLine()) text.append(line).append('\n');
+        } catch (FileNotFoundException missing) {
+            // No launcher settings yet: the launcher starts on its default, Vulkan, unless OpenGL ES is chosen
+            // here (a launcher whose driver dies before it saves anything, a PowerVR BXM on 29/11).
+            if (!"opengl".equals(api)) return;
+            text.append("{}");
+        }
+        org.json.JSONObject config;
+        try {
+            config = new org.json.JSONObject(text.toString());
+        } catch (org.json.JSONException unreadable) {
+            return;
+        }
+        // No renderer saved: the launcher is not on OpenGL ES, and its own default (from gpu_batching, the ABI) stays.
+        if (!config.has("renderer") && !"opengl".equals(api)) return;
+        String now = config.optString("renderer", "vulkan-compatibility");
+        String next = "opengl".equals(api) ? "open-gl" : "open-gl".equals(now) ? "vulkan-compatibility" : now;
+        if (next.equals(now) && config.has("renderer")) return;
+        String written;
+        try {
+            config.put("renderer", next);
+            written = config.toString(2);
+        } catch (org.json.JSONException impossible) {
+            return;
+        }
+        File part = new File(file.getParentFile(), "android-launcher.partial");
+        file.getParentFile().mkdirs();
+        try (OutputStream out = new FileOutputStream(part)) {
+            out.write(written.getBytes(StandardCharsets.UTF_8));
+        }
+        if (!part.renameTo(file)) {
+            part.delete();
+            throw new IOException("could not write " + file.getName());
         }
     }
     private void report(final boolean export) {
@@ -255,7 +326,7 @@ public final class DiagnosticsActivity extends Activity {
             @Override public void run() {
                 try {
                     // Lazy: even a broken native library cannot prevent the system window opening.
-                    System.loadLibrary("horizon_android");
+                    System.loadLibrary("sunrise_android");
                     final String result = makeReport(privateFolder, game, export);
                     runOnUiThread(new Runnable() {
                         @Override public void run() {

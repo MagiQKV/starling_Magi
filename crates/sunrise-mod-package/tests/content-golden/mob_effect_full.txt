@@ -1,0 +1,107 @@
+manifest:
+Manifest {
+    id: "mob_effect_full",
+    name: "Mob effect full",
+    version: Version {
+        major: 1,
+        minor: 2,
+        patch: 3,
+    },
+    description: "",
+    authors: [],
+    license: "",
+    license_url: None,
+    credits: "",
+    homepage: None,
+    issues: None,
+    api: "0.2",
+    side: Client,
+    capabilities: [
+        Registries,
+    ],
+    namespaces: [],
+    served_by: None,
+    dependencies: {},
+    incompatible: {},
+    discouraged: {},
+    load_before: [],
+    jar: [],
+    native: None,
+    builtin: false,
+    library: false,
+    default_enabled: true,
+    legacy_enabled_from: [],
+    runtime: None,
+    internals: [],
+    properties: {},
+}
+
+icon:
+None
+
+content:
+Content {
+    source: Dir(
+        "tests/content-corpus/mob_effect_full",
+    ),
+    files: [
+        "data/mob_effect_full/sunrise/mob_effect/observant.json",
+        "data/mob_effect_full/sunrise/mob_effect/rested.json",
+        "data/mob_effect_full/sunrise/mob_effect/startled.json",
+    ],
+    blocks: [],
+    items: [],
+    effects: [
+        MobEffect {
+            id: "mob_effect_full:observant",
+            category: Neutral,
+            color: 37,
+            sort_order: None,
+            attribute_modifiers: [],
+        },
+        MobEffect {
+            id: "mob_effect_full:rested",
+            category: Beneficial,
+            color: 174253,
+            sort_order: None,
+            attribute_modifiers: [],
+        },
+        MobEffect {
+            id: "mob_effect_full:startled",
+            category: Harmful,
+            color: 11246608,
+            sort_order: Some(
+                -8,
+            ),
+            attribute_modifiers: [
+                EffectAttributeModifier {
+                    attribute: "minecraft:movement_speed",
+                    id: "mob_effect_full:effect/startled_speed",
+                    amount: -1.0,
+                    operation: AddMultipliedTotal,
+                },
+                EffectAttributeModifier {
+                    attribute: "minecraft:jump_strength",
+                    id: "mob_effect_full:effect/startled_jump",
+                    amount: -0.5,
+                    operation: AddMultipliedBase,
+                },
+                EffectAttributeModifier {
+                    attribute: "minecraft:max_absorption",
+                    id: "mob_effect_full:effect/startled_absorption",
+                    amount: 1.0,
+                    operation: AddValue,
+                },
+            ],
+        },
+    ],
+    creative_tabs: [],
+    fluids: [],
+    fluid_interactions: [],
+    entity_types: [],
+    block_entity_types: [],
+    menu_types: [],
+    namespaces: [
+        "mob_effect_full",
+    ],
+}

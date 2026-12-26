@@ -1,0 +1,2 @@
+# #7118: block-maps behaviour test uses an isolated Fixture loaded from prepared resources.
+sunrise-world level::tick::block_maps_tests::the_block_maps_drive_fire_weathering_waxing_and_scraping_until_a_reload_removes_them lib daily resources

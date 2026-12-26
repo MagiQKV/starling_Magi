@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Horizon's client on a vanilla 26.3 dedicated server, end to end.
+"""Sunrise's client on a vanilla 26.3 dedicated server, end to end.
 
-A vanilla server (the pinned server jar, offline mode, a flat world) and one Horizon game joined to it,
-driven by horizon-ctl. The server's console does what a server or its plugins do; the checks read what
+A vanilla server (the pinned server jar, offline mode, a flat world) and one Sunrise game joined to it,
+driven by sunrise-ctl. The server's console does what a server or its plugins do; the checks read what
 the game shows and what reaches the server (its console and, for custom click actions, its debug log).
 
     python3 tools/server_e2e.py --bin-dir target/fast             # every check
@@ -26,7 +26,7 @@ Checks:
 - dialog_text: custom click events inherited by message text and inline sprites send their id and
                optional payload, with the dialog's none/close/wait_for_response screen behaviour.
 
-The game runs offscreen with fresh HORIZON_HOME, launcher and XDG folders and without audio. Screenshots and both
+The game runs offscreen with fresh SUNRISE_HOME, launcher and XDG folders and without audio. Screenshots and both
 logs go to --out.
 """
 import argparse
@@ -41,14 +41,13 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-import test_rust_parity as base  # noqa: E402
-from agent_control_e2e import Failed  # noqa: E402
-from lan_e2e import Game  # noqa: E402
-from test_dedicated_server_parity import Server  # noqa: E402
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
+from tools.agent_control_e2e import Failed
+from tools.lan_e2e import Game
+from tools.test_dedicated_server_parity import Server  # noqa: E402
+
 PLAYER = 'Steve'
 PROPERTIES = {
     'online-mode': 'false',
@@ -174,7 +173,7 @@ def check_dialog_close(server, game, out, proxy):
         'can_close_with_escape': False, 'pause': False, 'columns': 1,
         'after_action': 'wait_for_response',
         'actions': [{'label': 'Close', 'width': 20,
-                     'action': {'type': 'minecraft:custom', 'id': 'horizon:close_dialog'}}],
+                     'action': {'type': 'minecraft:custom', 'id': 'sunrise:close_dialog'}}],
     }
 
     def show(data=dialog):
@@ -194,7 +193,7 @@ def check_dialog_close(server, game, out, proxy):
     # WAIT_FOR_RESPONSE must survive clear_dialog, but not container_close.
     show()
     game.raw('click', 'close')
-    server.wait_for(r'Received custom click action horizon:close_dialog', timeout=30)
+    server.wait_for(r'Received custom click action sunrise:close_dialog', timeout=30)
     assert game('state')['dialog']['screen'] == 'waiting_for_response'
     server.console(f'dialog clear {PLAYER}')
     game.wait(10)
@@ -292,9 +291,9 @@ def check_dialog(server, game, out):
         'actions': [
             {'label': 'Send', 'action': {'type': 'minecraft:dynamic/run_command',
                                          'template': 'trigger answer set $(number)$(agree)'}},
-            {'label': 'Submit', 'action': {'type': 'minecraft:dynamic/custom', 'id': 'horizon:e2e',
+            {'label': 'Submit', 'action': {'type': 'minecraft:dynamic/custom', 'id': 'sunrise:e2e',
                                            'additions': {'tag': 'x'}}},
-            {'label': 'Wait', 'action': {'type': 'minecraft:dynamic/custom', 'id': 'horizon:wait'}},
+            {'label': 'Wait', 'action': {'type': 'minecraft:dynamic/custom', 'id': 'sunrise:wait'}},
         ],
         'after_action': 'none',
         'pause': False,  # a pausing dialog must close after an action
@@ -318,8 +317,8 @@ def check_dialog(server, game, out):
     shown['trigger'] = 41
     # A custom action: its additions and every input's tag.
     game.raw('click', 'submit')
-    server.wait_for(r'Received custom click action horizon:e2e with payload', timeout=30)
-    line = next(l for l in server.lines if 'horizon:e2e' in l)
+    server.wait_for(r'Received custom click action sunrise:e2e with payload', timeout=30)
+    line = next(l for l in server.lines if 'sunrise:e2e' in l)
     shown['custom'] = line.split('payload ', 1)[1]
     for part in ('agree:1b', 'number:"4"', 'tag:"x"'):
         assert part in shown['custom'], shown
@@ -331,7 +330,7 @@ def check_dialog(server, game, out):
     server.console(f'dialog show {PLAYER} {snbt(dict(dialog, after_action="wait_for_response"))}')
     game.raw('wait-for', 'screen', 'dialog', '--timeout', 30)
     game.raw('click', 'wait')
-    server.wait_for(r'Received custom click action horizon:wait', timeout=30)
+    server.wait_for(r'Received custom click action sunrise:wait', timeout=30)
     shown['waiting'] = game('state')['dialog']['screen']
     game.shot(out, 'waiting')
     assert shown['waiting'] == 'waiting_for_response', shown
@@ -401,7 +400,7 @@ def check_dialog_text(server, game, out):
     """Custom component clicks (including an inherited inline sprite) reach the real server."""
     results = {}
     for after in ('none', 'close', 'wait_for_response'):
-        event = {'action': 'custom', 'id': f'horizon:text_{after}'}
+        event = {'action': 'custom', 'id': f'sunrise:text_{after}'}
         if after != 'none':
             event['payload'] = {'shop': 'potions', 'amount': 3}
         dialog = {
@@ -471,10 +470,10 @@ def run(bins, out, checks):
     server = Server(['java', '-Xmx2g', f'-Dlog4j.configurationFile={work / "log4j2.xml"}', '-cp', classpath,
                      'net.minecraft.server.Main', 'nogui'], directory, 'vanilla')
     proxy = PacketProxy(port) if 'book_menu' in checks or 'dialog_close' in checks else None
-    game = Game('client', bins / 'horizon-ctl', lab.RESOURCES.resolve())
-    for key in ('XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'HORIZON_LAUNCHER_HOME'):
+    game = Game('client', bins / 'sunrise-ctl', lab.RESOURCES.resolve())
+    for key in ('XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'SUNRISE_LAUNCHER_HOME'):
         game.d.env[key] = str(game.work / key.lower())
-    game.d.env['HORIZON_LAUNCHER_NO_SELF_UPDATE'] = '1'
+    game.d.env['SUNRISE_LAUNCHER_NO_SELF_UPDATE'] = '1'
     results = {}
     try:
         server.wait_for(r'Done \(')
@@ -505,14 +504,14 @@ def run(bins, out, checks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--bin-dir', help='prebuilt horizon-client and horizon-ctl (default: build with the fast profile)')
+    parser.add_argument('--bin-dir', help='prebuilt sunrise-client and sunrise-ctl (default: build with the fast profile)')
     parser.add_argument('--check', action='append', choices=list(CHECKS), help='run only these checks (repeatable)')
     parser.add_argument('--out', default=str(ROOT / '.local/server-e2e'), help='screenshots and logs go here')
     args = parser.parse_args()
     if args.bin_dir:
         bins = Path(args.bin_dir).resolve()
     else:
-        subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-game', '-p', 'horizon-client-lib', '--bins'],
+        subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib', '--bins'],
                        cwd=ROOT, check=True)
         bins = ROOT / 'target/fast'
     out = Path(args.out)

@@ -31,10 +31,10 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <!-- Horizon Android, now part of Starling: the setup offers to bring its worlds and packs
-         over when it is installed (HorizonImport), which Android 11 and up only tell an app that
+         over when it is installed (SunriseImport), which Android 11 and up only tell an app that
          names it here. -->
     <queries>
-        <package android:name="dev.horizon.android" />
+        <package android:name="dev.sunrise.android" />
     </queries>
     <application
         android:label="@LABEL@"
@@ -53,7 +53,8 @@
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
-            <!-- Packs, worlds, shader packs, mods and prepared resources as .zip, opened with
+            <!-- Packs, worlds, shader packs, mods and prepared resources as .zip, and other
+                 launchers' touch layouts as .json (Zalith Launcher 2, MojoLauncher), opened with
                  or shared to Starling. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -63,9 +64,10 @@
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/json" />
             </intent-filter>
             <!-- Starling's own extension (.starling: any of them, told apart by what it holds),
-                 Horizon's mods (.hmod) and GPU driver packages (.adpkg), by name as Bedrock does
+                 Sunrise's mods (.smod) and GPU driver packages (.adpkg), by name as Bedrock does
                  .mcpack: a file manager that does not know them offers the apps that do. The extra
                  patterns let the path hold dots before the name. -->
             <intent-filter>
@@ -78,9 +80,9 @@
                 <data android:pathPattern=".*\\.starling" />
                 <data android:pathPattern=".*\\..*\\.starling" />
                 <data android:pathPattern=".*\\..*\\..*\\.starling" />
-                <data android:pathPattern=".*\\.hmod" />
-                <data android:pathPattern=".*\\..*\\.hmod" />
-                <data android:pathPattern=".*\\..*\\..*\\.hmod" />
+                <data android:pathPattern=".*\\.smod" />
+                <data android:pathPattern=".*\\..*\\.smod" />
+                <data android:pathPattern=".*\\..*\\..*\\.smod" />
                 <data android:pathPattern=".*\\.hnmod" />
                 <data android:pathPattern=".*\\..*\\.hnmod" />
                 <data android:pathPattern=".*\\..*\\..*\\.hnmod" />
@@ -95,6 +97,7 @@
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/json" />
             </intent-filter>
         </activity>
         <!-- Keep the 0.2.3 home-screen component, but route before native loading. -->
@@ -115,7 +118,7 @@
             android:resizeableActivity="false"
             android:theme="@style/Starling.Game"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode|fontWeightAdjustment|grammaticalGender">
-            <meta-data android:name="android.app.lib_name" android:value="horizon_android" />
+            <meta-data android:name="android.app.lib_name" android:value="sunrise_android" />
             <!-- Hands over to a build with native mods when the activity loaded one
                  (android_lib.rs). -->
             <meta-data android:name="android.app.func_name" android:value="starling_on_create" />

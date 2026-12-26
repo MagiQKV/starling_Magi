@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "การควบคุมการปรับแต่งเมาส์",
+  "sunrise_inventory.category.sorting": "ปุ่มเรียงลำดับ",
+  "sunrise_inventory.setting.mouse_tweaks": "การควบคุมการปรับแต่งเมาส์",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "ลากขวาวางหนึ่งรายการต่อช่อง การลากซ้ายรวบรวมรายการที่ค้างไว้ Shift + ลากซ้ายจะย้ายทุกช่อง",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "ล้อเลื่อนจะย้ายรายการต่างๆ",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "ลงส่งรายการหนึ่งของช่องไปอีกด้านหนึ่ง ขึ้นนำรายการหนึ่งกลับมา",
+  "sunrise_inventory.setting.sort": "ปุ่มเรียงลำดับ",
+  "sunrise_inventory.setting.sort.tooltip": "จัดเรียงสินค้าคงคลัง หีบ บาร์เรล หีบเอนเดอร์ และกล่อง shulker ตามลำดับแท็บสร้างสรรค์ การรวมสแต็ค",
+  "sunrise_inventory.setting.sort_key": "คีย์การเรียงลำดับ",
+  "sunrise_inventory.setting.sort_key.tooltip": "จัดเรียงส่วนที่อยู่ใต้เคอร์เซอร์ คลิก จากนั้นกดปุ่ม หลบหนีปลดมันออก"
+}

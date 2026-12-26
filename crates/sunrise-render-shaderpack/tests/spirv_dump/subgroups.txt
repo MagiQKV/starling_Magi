@@ -1,0 +1,458 @@
+options defaults {}
+subgroups false
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+subgroups true
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+options profile.high {"BLUR_STEPS": "8", "EXTRA_PASS": "true"}
+subgroups false
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+subgroups true
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 67df19d37db24a104468243da060e712b815a52fe9572f21ec4a449cba19aebb words 1781
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+options profile.odd {"EXTRA_PASS": "true"}
+subgroups false
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv df9de9d49446748f1b22cb351644dc776107f92225c10b6743f41c2a11bb2a03 words 1605
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+subgroups true
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 3e9fe7d95509c65004861b042042fb7c5823b757baa332d141badc87dba89d57 words 1785
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+options profile.subgroups
+subgroups false
+  absent
+subgroups true
+  options with subgroups {"BLUR_STEPS": "2", "EXTRA_PASS": "true"}
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 7d2dbc063992bbb0aa10f90c7a18704f1ab4772792e69d80b529d2841ea7cb89 words 1777
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 7d2dbc063992bbb0aa10f90c7a18704f1ab4772792e69d80b529d2841ea7cb89 words 1777
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 7d2dbc063992bbb0aa10f90c7a18704f1ab4772792e69d80b529d2841ea7cb89 words 1777
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 38ae39e2aa2e1910387f35cab74711b6b6a5d4d052fb5bb4417817813f81018a words 1881
+      fragment spirv a74a97f288740e89e6fdb75e1db035ab000f253b1a41381e122051be870dfb0a words 2013
+      interface c88a0059a8670cf3da906d01f82dc8fd33e4941df66f9a6b4c80ddab84eae17a
+    program 1 composite1 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite1 spirv 4ea5d044a1a6ec207243b1e4fd0f394507e8f9aaba04935d1e76ea95e326e435 words 1621
+      compute composite1 interface b1270b29bda95e3fc66615acbe64fd11d4e8c72af994f3f8045a851e9fa8a6fe
+    program 2 composite2 Composite
+      settings ec6427c4bfd50a624fed52dab2996771432a329535a37968de29164c244ecf87
+      compute composite2 spirv 7d2dbc063992bbb0aa10f90c7a18704f1ab4772792e69d80b529d2841ea7cb89 words 1777
+      compute composite2 interface 2cbd61c5757ea87a96168f937237edb947b237551b80e211da6df0eba2214a0f

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Элементы кіравання Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Кнопкі сартавання",
+  "sunrise_inventory.setting.mouse_tweaks": "Элементы кіравання Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Перацягванне правай кнопкай мышы змяшчае па адным у слот, перацягванне левай кнопкай збірае ўтрымоўваны прадмет, Shift + перацягванне левай кнопкай мышы перамяшчае кожны слот.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Кола пракруткі перамяшчае элементы",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Уніз адпраўляе адзін элемент слота на другі бок, уверх вяртае адзін назад.",
+  "sunrise_inventory.setting.sort": "Кнопкі сартавання",
+  "sunrise_inventory.setting.sort.tooltip": "Сартуе інвентар, куфры, бочкі, эндэрскія куфры і шулкерныя скрыні ў творчым парадку ўкладак, аб'ядноўваючы стосы.",
+  "sunrise_inventory.setting.sort_key": "Ключ сартавання",
+  "sunrise_inventory.setting.sort_key.tooltip": "Сартуе частку пад курсорам. Націсніце, затым націсніце клавішу; Уцёкі развязвае яго."
+}

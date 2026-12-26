@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Rheolaethau Llygoden Tweaks",
+  "sunrise_inventory.category.sorting": "Botymau didoli",
+  "sunrise_inventory.setting.mouse_tweaks": "Rheolaethau Llygoden Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Mae llusgo dde yn gosod un fesul slot, mae llusgiad chwith yn casglu'r eitem a ddelir, mae Shift + llusgo chwith yn symud pob slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Olwyn sgrolio yn symud eitemau",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Mae Down yn anfon un eitem o'r slot i'r ochr arall, i fyny yn dod ag un yn ôl.",
+  "sunrise_inventory.setting.sort": "Botymau didoli",
+  "sunrise_inventory.setting.sort.tooltip": "Trefnu'r rhestr eiddo, cistiau, casgenni, cistiau ender a blychau shulker yn nhrefn tabiau creadigol, gan uno staciau.",
+  "sunrise_inventory.setting.sort_key": "Allwedd didoli",
+  "sunrise_inventory.setting.sort_key.tooltip": "Didoli'r rhan o dan y cyrchwr. Cliciwch, yna pwyswch allwedd; Mae dianc yn ei ddadrwymo."
+}

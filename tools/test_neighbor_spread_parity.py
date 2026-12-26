@@ -2,10 +2,12 @@
 """Compare origin placement and exactly-one-neighbor spread behavior."""
 import itertools
 import json
-try:
-    from . import test_simple_block_parity as harness
-except ImportError:
-    import test_simple_block_parity as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_simple_block_parity as harness
 
 
 def corpus(facts,placement):
@@ -21,7 +23,7 @@ def corpus(facts,placement):
         yield case(spread(attempts=attempts),states=initial,fail=fail,reject=reject)
     for index,state in enumerate(states):
         yield case(spread(accepted_neighbors=['stone','water','oak_log','oak_leaves']),states=[[0,63,0,index]],repeats=1)
-    providers=[{'id':'stone'},{'type':'random_block','blocks':[]},{'type':'random_block','blocks':['stone','water']},{'type':'rotated','state':{'id':'oak_log'}},'horizon:stone']
+    providers=[{'id':'stone'},{'type':'random_block','blocks':[]},{'type':'random_block','blocks':['stone','water']},{'type':'rotated','state':{'id':'oak_log'}},'sunrise:stone']
     for provider,accepted,legacy,seed,fail,reject in itertools.product(providers,['stone',[],['air','stone'],'#minecraft:logs','#minecraft:leaves'],[False,True],[0,-1,0x123456789abcdef],[-1,0,1,4,9],[0,1,3]):
         yield case(spread(provider,accepted_neighbors=accepted,attempts={'type':'uniform','min_inclusive':1,'max_inclusive':12},xz_offset={'type':'uniform','min_inclusive':-2,'max_inclusive':2},y_offset={'type':'uniform','min_inclusive':-2,'max_inclusive':2}),legacy=legacy,seed=seed,fail=fail,reject=reject)
     for allowed in [{'type':'not','predicate':{'type':'true'}},{'type':'matching_blocks','blocks':'air'},{'type':'would_survive','state':'pale_moss_carpet'},{'type':'solid'},{'type':'has_sturdy_face','direction':'up'}]:
@@ -35,7 +37,7 @@ def corpus(facts,placement):
     for legacy,seed,fail in itertools.product([False,True],[0,-1,0x123456789abcdef],[-1,0,3,8]):
         placed={'feature':spread(attempts=5,xz_offset={'type':'uniform','min_inclusive':-1,'max_inclusive':1}),'placement':[{'type':'count','count':2}]}
         yield case(placed,mode='placed',legacy=legacy,seed=seed,fail=fail)
-        yield case({'type':'sequence','features':[placed,{'feature':'horizon:moss','placement':[]}]},legacy=legacy,seed=seed,fail=fail)
+        yield case({'type':'sequence','features':[placed,{'feature':'sunrise:moss','placement':[]}]},legacy=legacy,seed=seed,fail=fail)
 
 
 if __name__=='__main__':

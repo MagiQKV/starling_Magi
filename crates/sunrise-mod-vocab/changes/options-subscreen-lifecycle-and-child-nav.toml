@@ -1,0 +1,12 @@
+ids = [
+  "hook:screen_opening",
+  "hook:screen_closing",
+  "hook:screen_init_pre",
+  "hook:screen_init_post",
+  "type:ScreenTarget.VideoSettings",
+  "type:ScreenTarget.HdrCalibration",
+  "method:prelude::ScreensClientHost::mod_screen_open_child",
+  "method:prelude::ScreensClientHost::open_vanilla_screen_child",
+]
+why = "Vanilla Options subscreens now announce distinct `ScreenView.id` values (`options`, `video_settings`, `sound_options`, `controls`, `key_binds`, `mouse_settings`, `chat_options`, `accessibility_options`, `language_select`, `font_options`, `resource_packs`, `skin_customization`, `online_options`, `credits_and_attribution`, `hdr_calibration`) through the existing `screen_opening` / `screen_closing` / `screen_init_pre` / `screen_init_post` transition path. Adds ordinary child-screen navigation (`mod_screen_open_child`, `open_vanilla_screen_child`) preserving the actual parent screen, and extends `ScreenTarget` with `VideoSettings` and `HdrCalibration`."
+migrate = "Listeners that previously matched `screen.id == \"options\"` for Video Settings or other vanilla Options subscreens should match the specific subscreen id (such as `video_settings`). Use `mod_screen_open_child` / `open_vanilla_screen_child` when opening a child screen that should return to its actual parent on Done/Escape."

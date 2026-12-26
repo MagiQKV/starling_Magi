@@ -1,0 +1,118 @@
+#![allow(dead_code, unused_variables, non_snake_case)]
+#[derive(Clone, Copy, Default)]
+pub struct Vec3 { pub x: f64, pub y: f64, pub z: f64 }
+impl Vec3 {
+    pub fn new(x: f64, y: f64, z: f64) -> Self { Self { x, y, z } }
+    pub fn is_finite(&self) -> bool { self.x.is_finite() && self.y.is_finite() && self.z.is_finite() }
+}
+#[derive(PartialEq)]
+enum Species { SulfurCube, Ordinary }
+struct Attributes { knockback_resistance: f64 }
+#[derive(Clone)]
+pub struct Random;
+impl sunrise_core::random::RandomSource for Random {
+    fn next_double(&mut self) -> f64 { panic!("nonzero fixture direction must not draw randomness") }
+}
+// The paths the real `Knock::apply` and player entry name.
+extern crate self as sunrise_core;
+extern crate self as sunrise_world;
+extern crate self as sunrise_gameplay_common;
+pub mod geometry { pub use super::Vec3; }
+pub mod random {
+    pub trait RandomSource { fn next_double(&mut self) -> f64; }
+    pub type EntityRandom = super::Random;
+}
+pub mod attribute_map { pub enum ValueKind { Computed } }
+struct Mob {
+    extra: Extra, attrs: Attributes,
+    needs_sync: bool, random: Random, velocity: Vec3, ground: Ground,
+}
+// An ungeared fixture mob reads its own attribute; geared resistance is the game's tests'.
+struct Extra { gear_knockback: Option<Box<GearKnockback>> }
+struct GearKnockback { modifiers: Vec<(f64, finalize::Op)> }
+mod finalize {
+    #[derive(Clone, Copy)]
+    pub enum Op { AddValue }
+    pub enum Attr { KnockbackResistance }
+    pub fn value_with(_: &super::Mob, _: Attr, _: impl Iterator<Item = (f64, Op)>) -> f64 {
+        unreachable!("the fixture mob wears nothing")
+    }
+}
+impl Mob {
+    fn species(&self) -> Species { Species::Ordinary }
+    fn new() -> Self {
+        Self {
+            extra: Extra { gear_knockback: None },
+            attrs: Attributes { knockback_resistance: 0.0 },
+            needs_sync: false,
+            random: Random,
+            velocity: Vec3::default(),
+            ground: Ground { on_ground: true },
+        }
+    }
+}
+struct Damage { attacker: Option<()>, from: Option<[f64; 3]> }
+pub struct DamageLevel<'a> { heard: &'a mut usize, scale: f64, cancel: bool }
+impl DamageLevel<'_> {
+    fn knockback_canceled(&mut self, _: health::Hurting<'_>, knock: &mut health::Knock) -> bool { *self.heard += 1; knock.strength *= self.scale; self.cancel }
+}
+mod health {
+    pub struct Knock { pub strength: f64, pub x: f64, pub z: f64 }
+    pub enum Hurting<'a> { Mob(&'a super::Mob, &'a super::Damage), Player(i32, super::HurtSource<'a>) }
+    pub use super::DamageLevel;
+}
+mod sulfur_cube {
+    pub fn has_body(_: &super::Mob) -> bool { false }
+    pub fn knockback(_: &mut super::Mob, _: (f64, f64), _: Option<[f64; 3]>, _: f32, _: Option<f64>) { panic!("ordinary mob") }
+}
+extern crate self as sunrise_sim;
+use health::{Knock, Hurting};
+#[derive(Clone, Copy)]
+struct HurtSource<'a>(&'a str);
+struct Attack { attacker: i32 }
+enum Who { Mob(u32) }
+struct Ground { on_ground: bool }
+mod motion {
+    use super::*;
+    pub struct PlayerMotion {
+        pub velocity: Vec3, pub ground: Ground, pub entity_id: i32,
+        pub attributes: Attributes, pub random: Random,
+    }
+    // A player with no knockback resistance; the movement write is the real one.
+    pub struct Attributes;
+    impl Attributes {
+        pub fn key(&self, _: &str) -> () {}
+        pub fn value(&self, _: (), _: sunrise_world::attribute_map::ValueKind) -> Option<f64> { Some(0.0) }
+    }
+}
+// Attribution is a world/context service, not part of the physical push tested here.
+struct KnockbackCreditPlan;
+impl KnockbackCreditPlan { fn lend(&self, _: &mut ()) {} }
+struct ServerState { last_hurt_by_player: () }
+struct CommonGame { player: Option<motion::PlayerMotion> }
+struct ServerGame<'a> { common: CommonGame, level: DamageLevel<'a>, server: ServerState }
+impl std::ops::Deref for ServerGame<'_> {
+    type Target = CommonGame;
+    fn deref(&self) -> &Self::Target { &self.common }
+}
+impl ServerGame<'_> {
+    fn prepare_knockback_credit(&self, _: i32, _: Option<()>, _: &Attack) -> KnockbackCreditPlan { KnockbackCreditPlan }
+    fn player_hurt_by(&self) -> Option<(Who, ())> { None }
+    fn attack_of(&self, _: i32) -> Attack { Attack { attacker: 0 } }
+}
+#[macro_export]
+macro_rules! damage_level_of { ($game:ident, $attack:ident, $credit:expr, $registry:expr) => { &mut $game.level }; }
+mod game {
+    pub(crate) use crate::ServerGame;
+    pub mod server_side {
+        pub mod entity_server { pub(crate) use crate::damage_level_of; }
+    }
+    pub use server_side::entity_server;
+    pub mod creatures {
+        pub mod knockback { pub(crate) use crate::player_entries::apply_player_knockback; }
+    }
+}
+mod creaking {
+    pub fn is_creaking(_: &super::Mob) -> bool { false }
+    pub fn can_move(_: &super::Mob) -> bool { true }
+}

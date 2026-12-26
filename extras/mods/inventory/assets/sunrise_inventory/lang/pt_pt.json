@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Controlos Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Botões de ordenação",
+  "sunrise_inventory.setting.mouse_tweaks": "Controlos Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Arrastar com o botão direito coloca um por ranhura, arrastar com o esquerdo apanha o item seguro, Shift + arrastar com o esquerdo move todas as ranhuras.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "A roda do rato move itens",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Para baixo envia um item da ranhura para o outro lado, para cima traz um de volta.",
+  "sunrise_inventory.setting.sort": "Botões de ordenação",
+  "sunrise_inventory.setting.sort.tooltip": "Ordena o inventário, baús, barris, baús do fim e shulker boxes na ordem do separador criativo, fundindo pilhas.",
+  "sunrise_inventory.setting.sort_key": "Tecla de ordenação",
+  "sunrise_inventory.setting.sort_key.tooltip": "Ordena a parte sob o cursor. Clica e depoisprime uma tecla; Escape desassocia-a."
+}

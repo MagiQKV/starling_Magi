@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "마우스 트윅 컨트롤",
+  "sunrise_inventory.category.sorting": "정렬 버튼",
+  "sunrise_inventory.setting.mouse_tweaks": "마우스 트윅 컨트롤",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "우클릭 드래그로 슬롯당 하나씩 배치, 좌클릭 드래그로 들고 있는 아이템 수집, Shift + 좌클릭으로 모든 슬롯 이동.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "스크롤 휠로 아이템 이동",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "아래로 스크롤하면 슬롯의 아이템 하나를 반대편으로 보내고, 위로 스크롤하면 하나를 가져옵니다.",
+  "sunrise_inventory.setting.sort": "정렬 버튼",
+  "sunrise_inventory.setting.sort.tooltip": "크리에이티브 탭 순서대로 인벤토리, 상자, 통, 엔더 상자, 셜커 상자를 정렬하고 스택을 병합합니다.",
+  "sunrise_inventory.setting.sort_key": "정렬 키",
+  "sunrise_inventory.setting.sort_key.tooltip": "커서가 위치한 부분을 정렬합니다. 클릭 후 키를 누르세요. Esc로 바인딩을 해제할 수 있습니다."
+}

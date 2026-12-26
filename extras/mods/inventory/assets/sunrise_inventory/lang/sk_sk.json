@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Ovládacie prvky Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Tlačidlá triedenia",
+  "sunrise_inventory.setting.mouse_tweaks": "Ovládacie prvky Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Potiahnutím pravým tlačidlom umiestnite jednu na každý slot, potiahnutím ľavým zhromažďujete zadržanú položku, Shift + potiahnutím vľavo posuniete každý slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Rolovacie koliesko posúva položky",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Dole pošle jednu položku slotu na druhú stranu, hore jednu vráti späť.",
+  "sunrise_inventory.setting.sort": "Tlačidlá triedenia",
+  "sunrise_inventory.setting.sort.tooltip": "Triedi inventár, truhlice, sudy, ender truhlice a škatuľky shulker v kreatívnom poradí záložiek a spája hromádky.",
+  "sunrise_inventory.setting.sort_key": "Kľúč na triedenie",
+  "sunrise_inventory.setting.sort_key.tooltip": "Zoradí časť pod kurzorom. Kliknite a potom stlačte kláves; Escape to rozviaže."
+}

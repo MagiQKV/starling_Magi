@@ -5,8 +5,10 @@ import json
 from pathlib import Path
 import sys
 import zipfile
-import test_command_exec_parity as driver
-from selector_criterion_corpus import criterion_selectors, ROOT, MISSING, UUID
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_command_exec_parity as driver
+from tools.selector_criterion_corpus import criterion_selectors, ROOT, MISSING, UUID
 
 if __name__=='__main__':
     full='--full-diagnostic' in sys.argv
@@ -21,10 +23,10 @@ if __name__=='__main__':
     sys.argv.append('--allow-gaps')
     driver.main()
     # Actual shared vanilla definition, independent of selector/progress results.
-    with zipfile.ZipFile(driver.lab.LOCAL/'minecraft/26.3/jars/server-game.jar') as jar:
+    with zipfile.ZipFile(driver.lab.GAME / 'jars/server-game.jar') as jar:
         definition=json.loads(jar.read('data/minecraft/advancement/story/root.json'))
     assert set(definition['criteria'])=={'crafting_table'} and MISSING not in definition['criteria']
-    path=driver.lab.LOCAL/'horizon-client/26.3/data/minecraft/advancement/story/root.json'
+    path=driver.lab.RESOURCES / 'data/minecraft/advancement/story/root.json'
     prepared=json.loads(path.read_text())
     assert prepared['criteria']==definition['criteria'] and prepared['requirements']==definition['requirements']
     (build/'definition-witness.json').write_text(json.dumps({'id':ROOT,'criteria':list(prepared['criteria']),'requirements':prepared['requirements'],'prepared_sha256':hashlib.sha256(path.read_bytes()).hexdigest()},indent=2)+'\n')

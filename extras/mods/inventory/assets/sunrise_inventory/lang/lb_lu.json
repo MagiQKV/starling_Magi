@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Maus Tweaks Kontrollen",
+  "sunrise_inventory.category.sorting": "Knäppercher sortéieren",
+  "sunrise_inventory.setting.mouse_tweaks": "Maus Tweaks Kontrollen",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Riets-Drag plazéiert een pro Slot, lénks-Drëg sammelt den ofgehalenen Element, Shift + lénks-Drag bewegt all Slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Scrollrad beweegt Elementer",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down schéckt een Element vum Slot op déi aner Säit, erop bréngt een zréck.",
+  "sunrise_inventory.setting.sort": "Knäppercher sortéieren",
+  "sunrise_inventory.setting.sort.tooltip": "Sortéiert den Inventar, Kommouden, Fässer, Ender Kommouden a Shulker Këschte a kreativ Tab Uerdnung, fusionéiert Stacks.",
+  "sunrise_inventory.setting.sort_key": "Zortéieren Schlëssel",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sortéiert den Deel ënner dem Cursor. Klickt, dréckt dann e Schlëssel; Flucht unbindt et."
+}

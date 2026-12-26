@@ -45,6 +45,22 @@ impl ParsingContext<'_> {
         terminator: &mut Option<usize>,
         is_inside_loop: bool,
     ) -> Result<Option<Span>> {
+        let meta = self
+            .peek(frontend)
+            .map(|t| t.meta)
+            .unwrap_or(self.last_meta);
+        self.track_recursion(meta, |this| {
+            this.parse_statement_inner(frontend, ctx, terminator, is_inside_loop)
+        })
+    }
+
+    fn parse_statement_inner(
+        &mut self,
+        frontend: &mut Frontend,
+        ctx: &mut Context,
+        terminator: &mut Option<usize>,
+        is_inside_loop: bool,
+    ) -> Result<Option<Span>> {
         // Type qualifiers always identify a declaration statement
         if self.peek_type_qualifier(frontend) {
             return self.parse_declaration(frontend, ctx, false, is_inside_loop);
@@ -134,22 +150,28 @@ impl ParsingContext<'_> {
                 };
                 self.expect(frontend, TokenValue::RightParen)?;
 
+                // A name declared in the if-statement or the else-statement is scoped to its
+                // end, braced or not (GLSL 4.60, 4.2.2).
                 let accept = ctx.new_body(|ctx| {
+                    ctx.symbol_table.push_scope();
                     if let Some(more_meta) =
                         self.parse_statement(frontend, ctx, &mut None, is_inside_loop)?
                     {
                         meta.subsume(more_meta);
                     }
+                    ctx.symbol_table.pop_scope();
                     Ok(())
                 })?;
 
                 let reject = ctx.new_body(|ctx| {
                     if self.bump_if(frontend, TokenValue::Else).is_some() {
+                        ctx.symbol_table.push_scope();
                         if let Some(more_meta) =
                             self.parse_statement(frontend, ctx, &mut None, is_inside_loop)?
                         {
                             meta.subsume(more_meta);
                         }
+                        ctx.symbol_table.pop_scope();
                     }
                     Ok(())
                 })?;
@@ -189,6 +211,9 @@ impl ParsingContext<'_> {
                 let mut default_present = false;
 
                 self.expect(frontend, TokenValue::LeftBrace)?;
+                // The switch's body is one nested scope, shared by all its cases (GLSL 4.60,
+                // 4.2.2 and 6.2).
+                ctx.symbol_table.push_scope();
                 loop {
                     let value = match self.expect_peek(frontend)?.value {
                         TokenValue::Case => {
@@ -198,6 +223,7 @@ impl ParsingContext<'_> {
                                 frontend,
                                 ctx.module,
                                 ctx.global_expression_kind_tracker,
+                                ctx.enclosing.unwrap_or(&ctx.symbol_table),
                             )?;
 
                             match ctx.module.global_expressions[const_expr] {
@@ -232,6 +258,7 @@ impl ParsingContext<'_> {
                         }
                         TokenValue::RightBrace => {
                             end_meta = self.bump(frontend)?.meta;
+                            ctx.symbol_table.pop_scope();
                             break;
                         }
                         _ => {
@@ -362,9 +389,12 @@ impl ParsingContext<'_> {
 
                     meta.subsume(expr_meta);
 
+                    // The loop's body is scoped to the loop, braced or not (GLSL 4.60, 4.2.2).
+                    ctx.symbol_table.push_scope();
                     if let Some(body_meta) = self.parse_statement(frontend, ctx, &mut None, true)? {
                         meta.subsume(body_meta);
                     }
+                    ctx.symbol_table.pop_scope();
                     Ok(())
                 })?;
 
@@ -384,6 +414,10 @@ impl ParsingContext<'_> {
 
                 let loop_body = ctx.new_body(|ctx| {
                     let mut terminator = None;
+                    // A name the body declares, braced or not, is gone after the statement
+                    // (GLSL 4.60, 4.2.2); an unbraced body's is still seen by the condition, as
+                    // before.
+                    ctx.symbol_table.push_scope();
                     self.parse_statement(frontend, ctx, &mut terminator, true)?;
 
                     let mut stmt = ctx.stmt_ctx();
@@ -418,6 +452,7 @@ impl ParsingContext<'_> {
                     if let Some(idx) = terminator {
                         ctx.body.cull(idx..)
                     }
+                    ctx.symbol_table.pop_scope();
                     Ok(())
                 })?;
 

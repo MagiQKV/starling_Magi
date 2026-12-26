@@ -6,12 +6,11 @@ import os
 from pathlib import Path
 import platform
 import subprocess
-try:
-    from . import lab, test_rust_parity as base, test_worldgen_parity as worldgen
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import test_worldgen_parity as worldgen
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_worldgen_parity as worldgen
 
 
 def corpus(facts):
@@ -36,14 +35,14 @@ def main():
     lock, jars, libraries = base.verify_artifacts()
     build = lab.LOCAL/'rust-suffocation-parity';build.mkdir(exist_ok=True)
     report_path = build/'report.json';report_path.unlink(missing_ok=True)
-    oracle = lab.ROOT/'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaSuffocationOracle.java'
+    oracle = lab.ROOT/'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaSuffocationOracle.java'
     helpers = [oracle.with_name(name+'.java') for name in
                ['VanillaHeightmapOracle', 'VanillaCollisionOracle', 'VanillaBlockStateCodecOracle']]
     sources = [oracle, *helpers, Path(__file__), lab.ROOT/'tools/test_rust_parity.py',
                lab.ROOT/'tools/test_worldgen_parity.py', lab.ROOT/'tools/lab.py',
                lab.ROOT/'Cargo.toml', lab.ROOT/'Cargo.lock',
-               lab.ROOT/'crates/horizon-world/examples/probe/suffocation_fixture.rs']
-    for crate in ['horizon-core', 'horizon-world']:
+               lab.ROOT/'crates/sunrise-world/examples/probe/suffocation_fixture.rs']
+    for crate in ['sunrise-core', 'sunrise-world']:
         sources += [lab.ROOT/'crates'/crate/'Cargo.toml',
                     *sorted((lab.ROOT/'crates'/crate/'src').rglob('*.rs'))]
     tested = base.source_hashes(sources)
@@ -56,11 +55,11 @@ def main():
         with (build/(name+'.log')).open('w') as log:
             subprocess.run(list(map(str, command)), cwd=lab.ROOT, check=True, timeout=3600,
                            stdout=log, stderr=subprocess.STDOUT)
-    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/horizon/src/test/java'), '-cp',
+    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/sunrise/src/test/java'), '-cp',
          str(jars['server'])+os.pathsep+dependencies, '-d', classes, oracle, *helpers], 'compile-java')
     def java(side, mode):
         run(['java', '-Xmx768M', '-cp', os.pathsep.join([str(classes), str(jars[side]), dependencies]),
-             'dev.horizonlab.parity.VanillaSuffocationOracle', mode, build], side+'-'+mode)
+             'dev.sunriselab.parity.VanillaSuffocationOracle', mode, build], side+'-'+mode)
     java('server', 'export')
     facts = json.loads((build/'facts.json').read_text())
     if len(facts['states']) != 35723:raise AssertionError('Incomplete pinned registry')
@@ -72,7 +71,7 @@ def main():
     fixture_paths = [build/name for name in ['inputs.txt', 'facts.json', 'definitions.json',
                                             'block-registry.nbt', 'cached-collision.nbt', 'tags.json']]
     fixtures = base.source_hashes(fixture_paths)
-    run(['cargo', 'build', '--locked', '--release', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
+    run(['cargo', 'build', '--locked', '--release', '-p', 'sunrise-world', '--example', 'world_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
     binary = Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
     run([binary, 'suffocation_fixture', build], 'rust');references = []

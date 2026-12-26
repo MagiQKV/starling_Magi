@@ -1,0 +1,5 @@
+# Chunk sending in vanilla's order (#5719): a viewed-level swap and an own-level area need the network fixture.
+sunrise-sim lan::viewed_levels::tests::a_swap_forgets_the_views_chunks_past_the_players_view lib daily network
+sunrise-sim lan::viewed_levels::tests::an_own_level_area_sends_its_columns_though_its_ticket_only_loads_them lib daily network
+sunrise-sim lan::hub::tests::a_ticking_column_waits_for_full_neighbours_past_the_ticket_map lib daily resources
+sunrise-gameplay game::server_side::dedicated::transfer::tests::a_held_players_import_in_a_parked_level_forgets_as_a_vanilla_move_does lib daily resources

@@ -1,0 +1,27 @@
+ids = [
+  "hook:register_render_controls",
+  "method:Hooks::register_render_controls",
+  "type:HookId.RegisterRenderControls",
+  "type:RegisterRenderControlsEvent",
+  "type:AntiAliasingMode",
+  "type:UpscalingMode",
+  "type:FrameGenerationMode",
+  "type:GpuCullingOption",
+  "type:GpuCullingSupport",
+  "type:EntityCullingOption",
+  "type:ParticleCullingOption",
+  "type:LeafCullingOption",
+  "type:PresentModeOption",
+  "type:FramePacingOption",
+  "type:HdrOutputOption",
+  "type:RenderControlCapabilities",
+  "type:RenderControlsState",
+  "type:RenderControlsChange",
+  "type:VanillaVideoOptionsChange",
+  "method:prelude::ClientOptionsClientHost::render_controls",
+  "method:prelude::ClientOptionsClientHost::render_control_capabilities",
+  "method:prelude::ClientOptionsClientHost::apply_render_controls",
+  "method:prelude::ClientOptionsClientHost::apply_vanilla_video_options",
+]
+why = "Exposes one typed read/change path on `ClientOptionsClientHost` for actual user-adjustable renderer controls (`sunrise-graphics.txt`) and writable vanilla video options (`options.txt`), plus read-only device capability queries and a unit-answer registration-phase `register_render_controls` collect hook: answering the hook claims saved non-vanilla render overrides before worker pool and renderer creation, otherwise engine defaults apply."
+migrate = "Nothing to change for existing mods. Rebuild native mods against the updated SDK to read/update renderer controls or answer `register_render_controls`."

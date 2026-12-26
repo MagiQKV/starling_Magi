@@ -1,0 +1,19 @@
+# The move check of a player a moving collider carries, on the hub with real collision data.
+sunrise-sim lan::hub::tests::carried_check_tests::a_changing_age_cannot_hide_a_large_local_move_behind_a_small_world_one lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::a_commit_stopped_by_a_wall_in_the_current_frame_is_what_a_correction_returns_to lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::a_disassembled_collider_and_a_teleport_let_the_rider_go lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::a_refused_rider_is_corrected_under_the_transform_now_and_an_accepted_one_is_kept_there lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::a_refused_rider_is_not_counted_toward_the_flying_kick lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::a_second_position_report_in_a_tick_is_refused_by_the_real_guard lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::an_attached_jump_across_a_grid_cell_boundary_stays_carried lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::an_attaching_player_is_stopped_by_another_collider_across_its_path lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::an_honest_rider_at_train_speed_is_never_rejected lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::an_honest_rider_on_a_curve_is_never_rejected lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::an_honest_rider_on_a_rising_pitching_and_rolling_deck_is_never_refused lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::braking_a_stall_with_a_burst_and_a_wrong_estimate_still_pass lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::jumping_onto_a_deck_at_two_blocks_a_tick_attaches_on_landing lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::past_a_second_of_round_trip_the_rider_is_no_longer_carried lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::stepping_between_colliders_hands_the_player_over_each_way lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::the_costly_paths_are_timed_on_a_collider_at_the_box_cap lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::walking_from_one_box_into_another_is_a_new_collision_even_when_already_inside_one lib daily resources
+sunrise-sim lan::hub::tests::carried_check_tests::walls_beside_the_track_and_the_deck_itself_still_stop_an_honest_rider lib daily resources

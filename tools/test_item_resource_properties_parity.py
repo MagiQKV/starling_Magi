@@ -4,12 +4,12 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import tempfile
-try:
-    from . import lab, oracle_harness as harness, test_rust_parity as base, integration_env
-except ImportError:
-    import lab, oracle_harness as harness, test_rust_parity as base, integration_env
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness, test_rust_parity as base, integration_env
 
 
 def read_rows(path):
@@ -35,8 +35,8 @@ def main():
     golden = fixture.with_name('item_resource_properties_expected.jsonl')
     source_paths = [Path(__file__), fixture, golden,
         lab.ROOT / 'tests/fixture_support/item_resource_properties.rs',
-        lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaItemResourcePropertiesOracle.java',
-        lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/ParityData.java',
+        lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaItemResourcePropertiesOracle.java',
+        lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/ParityData.java',
         lab.ROOT / 'Cargo.toml', lab.ROOT / 'Cargo.lock',
         lab.ROOT / 'tools/oracle_harness.py', lab.ROOT / 'tools/test_rust_parity.py',
         lab.ROOT / 'tools/lab.py', lab.ROOT / 'tools/integration_env.py']
@@ -62,34 +62,19 @@ def main():
         if expected is not None:
             assert values == expected, 'Vanilla client/server outcomes differ'
         expected = values
-    # Parse Cargo's artifact stream instead of guessing its target directory or binary hash.
-    harness.run_logged(['cargo', 'test', '--locked', '-p', 'horizon-client',
-        '--no-default-features', '--lib', '--no-run', '--message-format=json'],
-        build, 'compile-rust', timeout=3600)
-    artifacts = [json.loads(line) for line in (build / 'compile-rust.log').read_text().splitlines()
-                 if line.startswith('{')]
-    executables = {record['executable'] for record in artifacts
-        if record.get('reason') == 'compiler-artifact' and record.get('executable')
-        and record.get('profile', {}).get('test') and record['target']['name'] == 'horizon_client'
-        and 'lib' in record['target']['kind']}
-    assert len(executables) == 1, executables
-    executable = executables.pop()
-    with tempfile.TemporaryDirectory(prefix='horizon-item-properties-') as scratch:
+    executable = lab.parity_fixtures()
+    with tempfile.TemporaryDirectory(prefix='sunrise-item-properties-') as scratch:
         env = integration_env.game_environment(os.environ, scratch)
-        for key in ('XDG_CACHE_HOME', 'HORIZON_LAUNCHER_TRASH', 'HORIZON_LAUNCHER_CLIPBOARD',
-                    'HORIZON_LAUNCHER_DESKTOP', 'TMPDIR'):
+        for key in ('XDG_CACHE_HOME', 'SUNRISE_LAUNCHER_TRASH', 'SUNRISE_LAUNCHER_CLIPBOARD',
+                    'SUNRISE_LAUNCHER_DESKTOP', 'TMPDIR'):
             directory = Path(scratch) / key
             directory.mkdir()
             env[key] = str(directory)
-        env.update(HORIZON_TEST_RESOURCES=str(lab.RESOURCES),
-                   HORIZON_ITEM_PROPERTIES_CASES=str(inputs),
-                   HORIZON_ITEM_PROPERTIES_EXPECTED=str(build / 'server-expected.jsonl'))
-        with (build / 'rust.log').open('w') as output:
-            subprocess.run([executable, 'item_resource_property_tests',
-                            '--ignored', '--test-threads=1', '--nocapture'],
-                           cwd=scratch, env=env, stdout=output, stderr=subprocess.STDOUT,
-                           check=True, timeout=900)
-        text = (build / 'rust.log').read_text()
+        env.update(SUNRISE_TEST_RESOURCES=str(lab.RESOURCES),
+                   SUNRISE_ITEM_PROPERTIES_CASES=str(inputs),
+                   SUNRISE_ITEM_PROPERTIES_EXPECTED=str(build / 'server-expected.jsonl'))
+        text = harness.run_tests([executable, 'item_resource_property_tests', '--ignored', '--test-threads=1',
+                                  '--nocapture'], build, 'rust', cwd=scratch, env=env)
         assert re.search(r'^test result: ok\. 2 passed;', text, re.MULTILINE), text
     base.ensure_sources_unchanged(source_paths, hashes)
     assert lab.digest(inputs, 'sha256') == input_hash, 'Inputs changed during validation'
@@ -102,7 +87,7 @@ def main():
         scope='Seven effective ItemResource reads against real client/server ItemStacks with '
               'loaded registry defaults and tags. Rust uses a resource-backed Game and its existing '
               'duration, damageability, glint, rarity and repair consumers; changed-default HUD calculations and '
-              'patched mod-item use completion. Bar colors are RGB24. Does not draw a GUI or exercise guest transport.'))
+              'patched mod-item use completion. Bar colors are RGB24. Does not draw a GUI.'))
     print(f'{len(rows)} effective item property cases match both vanilla jars: {report}', flush=True)
 
 

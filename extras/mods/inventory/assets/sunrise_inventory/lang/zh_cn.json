@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "鼠标调整控制",
+  "sunrise_inventory.category.sorting": "排序按钮",
+  "sunrise_inventory.setting.mouse_tweaks": "鼠标调整控制",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "右键拖动每次放一个物品，左键拖动合并手持物品，Shift + 左键拖动移动所有槽位。",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "滚轮移动物品",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "向下把槽位中的一个物品送到另一侧，向上取回一个。",
+  "sunrise_inventory.setting.sort": "排序按钮",
+  "sunrise_inventory.setting.sort.tooltip": "按创造模式标签页顺序排序物品栏、箱子、木桶、末影箱和潜影盒，并合并堆叠。",
+  "sunrise_inventory.setting.sort_key": "排序快捷键",
+  "sunrise_inventory.setting.sort_key.tooltip": "排序光标下的部分。点击后按一个键；按 Escape 取消绑定。"
+}

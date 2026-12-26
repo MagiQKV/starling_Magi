@@ -1,0 +1,5 @@
+sunrise-client cut_layout::game::server_side::native_player_level_tests::a_give_command_in_a_transaction_for_a_borrowed_player_lands_in_their_level lib daily resources
+sunrise-client cut_layout::game::server_side::native_player_level_tests::a_give_to_a_player_in_another_level_keeps_their_open_menu lib daily resources
+sunrise-client cut_layout::game::server_side::native_player_level_tests::a_throw_or_break_for_a_player_in_another_level_changes_nothing lib daily resources
+sunrise-client cut_layout::game::server_side::native_player_level_tests::an_inventory_reward_for_a_player_in_another_level_waits_for_their_own_tick lib daily child-process
+sunrise-client cut_layout::game::server_side::native_player_level_tests::give_to_oneself_under_execute_in_another_level_drops_in_the_players_level lib daily resources

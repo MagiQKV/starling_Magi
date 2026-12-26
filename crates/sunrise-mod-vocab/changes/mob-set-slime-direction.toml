@@ -1,0 +1,3 @@
+ids = ["handle:MobRef::set_slime_direction"]
+why = "A slime, magma cube or sulfur cube ignores `set_wanted_position` and `move_to`: its move control hops by the yaw and speed `SlimeMoveControl.setDirection` and `setWantedMovement` set. `MobRef::set_slime_direction` sets them, so a mod that pulls mobs toward a point (Ender IO's attractor obelisk) can steer them."
+migrate = "Additive: call `mob.set_slime_direction(host, yaw, aggressive, speed)` for a cube mob, with yaw in degrees toward the point (`atan2(-dx, dz)` in degrees, vanilla's `getYRot` convention); it returns false for any other mob. Nothing to change in existing mods."

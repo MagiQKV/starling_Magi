@@ -1,0 +1,7 @@
+sunrise-gameplay game::server_side::general_server::hurt_tests::a_burning_row_takes_fire_damage_through_its_part lib daily resources
+sunrise-gameplay game::server_side::general_server::hurt_tests::a_fire_immune_row_refuses_fire_damage lib daily resources
+sunrise-gameplay game::server_side::general_server::hurt_tests::an_arrow_hits_a_pickable_row_and_calls_the_part lib daily resources
+sunrise-gameplay game::server_side::general_server::hurt_tests::an_explosion_calls_the_part lib daily resources
+sunrise-gameplay game::server_side::general_server::hurt_tests::an_invulnerability_check_veto_skips_the_part lib daily resources
+sunrise-gameplay game::server_side::general_server::hurt_tests::an_invulnerable_row_refuses_what_vanilla_refuses lib daily resources
+sunrise-gameplay game::server_side::general_server::hurt_tests::the_parts_accepted_is_the_hits_result lib daily resources

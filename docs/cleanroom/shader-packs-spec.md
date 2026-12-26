@@ -50,7 +50,7 @@ may depend on. "Implementer decides" means the documentation is silent; see sect
 
 ### 0.4 Out of scope
 
-Mod integrations described by `[IR:Mod Support/*]` (Distant Horizons `dh*` programs and keys, Voxy `voxy.json`,
+Mod integrations described by `[IR:Mod Support/*]` (Distant Sunrises `dh*` programs and keys, Voxy `voxy.json`,
 Vivecraft, Photonics, Colorwheel `colorwheel.properties`), resource-pack custom skies and connected textures.
 Packs that ship such files must still load; the extra files are ignored. `[PACK]` shows `voxy.json`,
 `colorwheel.properties`, `pack.json` and `dh*` keys in real packs.
@@ -194,7 +194,7 @@ Option macros (section 8) are also defined, with the values the player chose.
 - Fragment outputs: index n of the output list (section 6.1.4) is written through `gl_FragData[n]`, through
   `out vec4 outColor<n>` (GLSL 130+), or through `layout(location = n) out` (330+). `[OF-SH Color Attachments]`, `[IR:Constants/rendertargets]`
 - `[IR:Misc/patcher]` warns that its implementation reserves identifiers starting `iris_`, `irisMain`, `moj_import`;
-  packs avoid them. Horizon may reserve its own prefix in the same way.
+  packs avoid them. Sunrise may reserve its own prefix in the same way.
 - Packs rely on driver leniency that the GLSL spec does not allow (implicit int→float casts, non-constant `const`,
   constant arguments used in constant expressions, functions called at global scope). `[SL:Compiler_Behavior_Notes]` lists them per vendor. OQ-29.
 
@@ -285,7 +285,7 @@ column, recursively. `[OF-SH Shader Programs]`, `[IR:Programs/gbuffers]`
 | `gbuffers_line` | block outline, fishing line | `gbuffers_basic` | `[OF-SH]`, `[IR]` |
 | `gbuffers_textured` | particles (unlit) | `gbuffers_basic` | `[IR]` also lists the world border here |
 | `gbuffers_textured_lit` | lit particles (most particles) | `gbuffers_textured` | `[OF-SH]` lists the world border here. OQ-4 |
-| `gbuffers_skybasic` | sky colour / horizon, stars, void | `gbuffers_basic` | |
+| `gbuffers_skybasic` | sky colour / sunrise, stars, void | `gbuffers_basic` | |
 | `gbuffers_skytextured` | sun, moon | `gbuffers_textured` | |
 | `gbuffers_clouds` | vanilla clouds | none `[OF-SH]` / `gbuffers_textured` `[IR]`, `[SL]` | OQ-3 |
 | `gbuffers_terrain` | terrain blocks: solid and cutout | `gbuffers_textured_lit` | |
@@ -406,7 +406,7 @@ Defaults marked "true" for the shadow-content keys are not stated by `[OF-SP]`; 
 |---|---|---|---|---|
 | `clouds` | `fast`, `fancy`, `off` | overrides the player's cloud setting (`[OF-SP]`: the video setting wins) | player's choice | A `[OF-SP]`, `[IR:features]`; precedence OQ-20 |
 | `moon`, `sun` | bool | draw the moon / sun texture | on (implied, not stated) | A |
-| `sky`, `stars` | bool | draw the vanilla sky (disc, horizon, void) / the stars | on (implied) | E |
+| `sky`, `stars` | bool | draw the vanilla sky (disc, sunrise, void) / the stars | on (implied) | E |
 | `underwaterOverlay` | bool | the water overlay when the camera is under water | on (implied) | A |
 | `vignette` | bool | vanilla vignette | on (implied) | A |
 | `oldHandLight` | bool | `heldBlockLightValue` (and `heldItemId`) take the hand with the higher light value; the player can override | true `[IR]`, false `[SD]` | A; OQ-21 |
@@ -422,8 +422,8 @@ Defaults marked "true" for the shadow-content keys are not stated by `[OF-SP]`; 
 | Key | Value | Meaning | Tier / source |
 |---|---|---|---|
 | `alphaTest.<program>` | `off` or `<func> <ref>`; func ∈ `NEVER LESS EQUAL LEQUAL GREATER NOTEQUAL GEQUAL GL_ALWAYS` | alpha test of a gbuffers program. With `gl_FragColor`/`gl_FragData` output the loader applies it to output 0; with `out` variables only `alphaTestRef` is passed and the pack discards itself | A `[OF-SP]`, `[IR:rendering]`, `[IR:Uniforms/rendering]` |
-| `blend.<program>` | `off` or `<src> <dst> <srcA> <dstA>` | blend factors of a gbuffers program; factors: `ZERO ONE SRC_COLOR ONE_MINUS_SRC_COLOR DST_COLOR ONE_MINUS_DST_COLOR SRC_ALPHA ONE_MINUS_SRC_ALPHA DST_ALPHA ONE_MINUS_DST_ALPHA SRC_ALPHA_SATURATE` | A |
-| `blend.<program>.<buffer>` | same | per output buffer (`colortex5`...); others keep the program's | A (`PER_BUFFER_BLENDING` E queries support) |
+| `blend.<program>` | `off` or `<src> <dst> <srcA> <dstA>` | blend factors of a gbuffers program; for composite-style programs see below the table; factors: `ZERO ONE SRC_COLOR ONE_MINUS_SRC_COLOR DST_COLOR ONE_MINUS_DST_COLOR SRC_ALPHA ONE_MINUS_SRC_ALPHA DST_ALPHA ONE_MINUS_DST_ALPHA SRC_ALPHA_SATURATE` | A |
+| `blend.<program>.<buffer>` | same | per output buffer (`colortex5`...) of a gbuffers program; others keep the program's. For composite-style programs see below the table | A (`PER_BUFFER_BLENDING` E queries support) |
 | `scale.<program>` | `<s>` or `<s> <ox> <oy>`, each 0..1 | viewport of a composite-style program within its output: only the region is drawn, buffer size unchanged | A `[OF-SP]`, `[IR:rendering]`; `[SD]` says offsets unsupported, OQ-22 |
 | `flip.<program>.<buffer>` | bool | force or suppress the main/alt flip of that buffer after that program (6.1.6) | A |
 | `size.buffer.<buffer>` | `<w> <h>`: integers = pixels, decimals = fraction of the render size | fixed size of a colortex buffer; gbuffers programs cannot render to it; one program renders only to buffers of one size | A `[OF-SP]`, `[IR:rendering]` |
@@ -435,7 +435,25 @@ Defaults marked "true" for the shadow-content keys are not stated by `[OF-SP]`; 
 | `beacon.beam.depth` | bool | the opaque inner beam writes depth (all depth buffers) | A, default false |
 
 The default blend for translucent geometry is `SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA` `[IR:rendering]`.
-Composite-style programs draw with blending disabled `[OF-SH Color Attachments]`. Other per-program defaults: OQ-23.
+Composite-style programs default to blending off `[OF-SH Color Attachments]`; `blend.<program> = off`, or no
+`blend.<program>`, keeps it so. The rules for explicit `blend.*` keys follow. An observation with Iris 1.11.7 and a probe pack of Sunrise's own (commit
+`0582226502`, provenance-log.md 2026-11-27) adds, for `blend.*` on these programs:
+
+- `blend.<program>` with factors blends every buffer a deferred or composite program writes. The recorded reading: a
+  composite program writing colour 0.25 with source alpha 0.25 under
+  `blend.composite = SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ZERO`, over a buffer holding 0.75, read 0.625. The commit
+  records that composite reading only; the source comment written with it lists begin, prepare, deferred and composite
+  programs as probed for this key, with no reading of its own.
+- `blend.<program>.<buffer>` has no effect on deferred and composite programs: a buffer's `off` under a program blend
+  still blends, and a buffer's factors without a program blend do not blend. The commit and the comment state this as
+  probed on deferred and composite programs, with no reading recorded.
+- Begin and prepare programs: for `blend.<program>.<buffer>` unprobed, assumed to behave as in deferred and composite
+  programs (the commit also names setup and final as assumed). For `blend.<program>`, only the comment's statement
+  above.
+- `shadowcomp` and `final`: not observed; the `[OF-SH]` rule stands. What Sunrise does with `blend.*` there, and with
+  values that are not four factors, is decision D-13 (decisions.md).
+
+Other per-program defaults: OQ-23.
 
 #### Custom uniforms
 
@@ -549,7 +567,7 @@ component-wise on vectors. `[IR:custom_uniforms]`
 | `biome_precipitation` | int | 0 `PPT_NONE`, 1 `PPT_RAIN`, 2 `PPT_SNOW` | `[OF-SP]` |
 | `temperature` | float | biome temperature (`[OF-SP]`: 0..1; `[IR]`: vanilla range −0.7..2.0) | |
 | `rainfall` | float | biome downfall (humidity), 0..1 | |
-| `is_alive is_burning is_child is_glowing is_hurt is_in_lava is_in_water is_invisible is_on_ground is_ridden is_riding is_sneaking is_sprinting is_wet` | bool | state of the player (the camera entity) | `[OF-SP]`; `[IR]` also exposes six of them as uniforms |
+| `is_alive is_burning is_child is_glowing is_hurt is_in_lava is_in_water is_invisible is_on_ground is_ridden is_riding is_sneaking is_sprinting is_wet` | bool | state of the local player, also while the camera is on another entity | `[OF-SP]`; `[IR]` also exposes six of them as uniforms |
 
 - `[OF-SP]` documents the rain/snow rule: precipitation falls where `biome_precipitation != PPT_NONE`, rain if
   `temperature >= 0.15`, otherwise snow.
@@ -581,7 +599,7 @@ component-wise on vectors. `[IR:custom_uniforms]`
   `minecraft:entity_flame`, `minecraft:zombie_villager_converting`, `minecraft:current_player`,
   `minecraft:end_crystal_beam`; in `item.properties` `trim_<material>`, `minecraft:player_cape`, `minecraft:elytra_with_cape`. `[IR]`
 - Value ranges and the value for "not in the file": section 5.3 and OQ-9.
-- Mods may ship `assets/<modid>/shaders/block.properties` (and item, entity) in their own files `[OF-SH]`; Horizon's
+- Mods may ship `assets/<modid>/shaders/block.properties` (and item, entity) in their own files `[OF-SH]`; Sunrise's
   sandboxed mods are out of scope for revision 1.
 - Without `block.properties`, ids follow the pre-1.13 numeric block ids (Legacy). `[IR:Attributes/mc_Entity]`
 
@@ -690,7 +708,7 @@ Types and meanings are from `[OF-SH Uniforms]` unless another tag is given. E ro
 | `wetness` | float | `rainStrength` smoothed with `wetnessHalflife` (600 ticks) when rising and `drynessHalflife` (200 ticks) when falling | S | A |
 | `thunderStrength` | float | thunder level 0..1 | F | E |
 | `lightningBoltPosition` | vec4 | player-space position of one rendered lightning bolt, w = 1; zero if none | F | E |
-| `fogColor` | vec3 | vanilla horizon/fog colour (sRGB values) | D | A |
+| `fogColor` | vec3 | vanilla sunrise/fog colour (sRGB values) | D | A |
 | `skyColor` | vec3 | vanilla upper sky colour | F | A |
 | `fogMode` | int | `GL_LINEAR` 9729, `GL_EXP` 2048, `GL_EXP2` 2049 `[GL]` | D | A |
 | `fogStart`, `fogEnd` | float | vanilla fog distances, blocks | F (OQ-36) | A |
@@ -857,7 +875,8 @@ How the smoothing is stepped (per frame with frame time, or per tick) is not doc
 - Begin, prepare, gbuffers, deferred and composite programs can write any colortex buffer. `[IR:Buffers/colortex]`
 - A listed buffer that the shader does not write receives undefined data. `[IR:Constants/rendertargets]`
 - Composite-style programs write with blending off. Writing a buffer that the same program samples gives artefacts
-  unless the flip (6.1.6) separates them. `[OF-SH]`
+  unless the flip (6.1.6) separates them. `[OF-SH]` `blend.<program>` turns blending on in deferred and composite
+  programs (3.2, after the rendering-state table).
 - `final` writes to the screen; its output 0 is the displayed colour.
 
 #### 6.1.5 Clearing
@@ -977,7 +996,7 @@ error). Bound as `layout(std430, binding = <index>) buffer`. Content persists ac
 ### 6.6 Optional and per-feature limits
 
 `[IR:Misc/macos]`: compute shaders, images and SSBOs need GL 4.2/4.3-class hardware; another loader limits macOS to 8
-colour buffers. Horizon runs on wgpu and decides its own limits (OQ-31).
+colour buffers. Sunrise runs on wgpu and decides its own limits (OQ-31).
 
 ### 6.7 Formats
 
@@ -1140,7 +1159,7 @@ implementation. Questions back to the spec team go through the README's process.
 | OQ-20 | Precedence of pack vs player settings | `clouds`, `oldHandLight`, `oldLighting`: `[OF-SP]` gives the player's video setting priority, `[IR]` says the pack overrides. |
 | OQ-21 | `oldHandLight` default | true `[IR]` vs false (with optional auto-detection) `[SD]`. |
 | OQ-22 | `scale` offsets | Documented by `[OF-SP]`, `[IR]`; `[SD]` says offsets are not supported. |
-| OQ-23 | Default alpha test and blend per program | Only the translucent default blend and a typical `alphaTestRef` of 0.1 are documented. |
+| OQ-23 | Default alpha test and blend per program | Documented: the translucent default blend `[IR:rendering]`, blending disabled for composite-style programs `[OF-SH Color Attachments]` (3.2), and a typical `alphaTestRef` of 0.1. The default of each gbuffers program is not. |
 | OQ-24 | Undocumented keys | `breaksAnisotropy` and other unknown keys: ignore with a log line? |
 | OQ-25 | Expression language | Operator precedence, int/float/bool conversions, integer division, behaviour on unknown names or type errors. |
 | OQ-26 | Smoothing | `smooth()` fade times in seconds (`[OF-SP]`) or ticks (`[IR]`); how half-life smoothing is stepped (per tick or per frame by elapsed time). |
@@ -1200,7 +1219,7 @@ Downloaded copies and their SHA-256 are in [provenance-log.md](provenance-log.md
 | 1.6 `#version`, built-ins | GLSL §3.3, §7, §8.9.5; OF-SH; IR (compatibility_vs_core, attributes, patcher, guide 6); SL (compiler notes) |
 | 1.7 Comment directives | OF-SH, IR (constants/*), SD (const-directives), SL (pipeline) |
 | 2 Programs and order | OF-SH, OF-SP, IR (programs/*, gbuffers, shadow, ordering, depthtex, guide 1/2), SD (passes/composite), SL (pipeline) |
-| 3 shaders.properties | OF-SP, OF-PF, IR (shaders.properties/*), SD (directives/properties), PACK |
+| 3 shaders.properties | OF-SP, OF-PF, IR (shaders.properties/*), SD (directives/properties), PACK; `blend.*` on composite-style programs: the observation of commit `0582226502` (provenance-log.md, 2026-11-27) |
 | 4 ID mapping | OF-SH, OF-PF, IR (misc/*, macros/IRIS_TAG_SUPPORT, attributes/mc_Entity), PACK |
 | 5 Interface | OF-SH, OF-SP, IR (uniforms/*, attributes/*, buffers/*, macros/*, how-to), SD (uniforms, vertex-format-extensions, unsupported-features), GLSL §7, GL (enums), LOGL, SL (pipeline, coordinate spaces via IR) |
 | 6 Render targets | OF-SH, OF-SP, IR (buffers/*, constants/*, rendering), SD (const-directives), SL (pipeline, LabPBR), PACK |

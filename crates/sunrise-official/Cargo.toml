@@ -1,0 +1,52 @@
+[package]
+name = "sunrise-official"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The official game executable: the platform's game with Sunrise's own in-game parts plugged in (docs/layers.md)"
+
+# The binaries hold no tests (the library does): `cargo test` builds no empty test harness for them, each of which
+# linked the whole crate again. They still build for integration tests (CARGO_BIN_EXE_*) and clippy --all-targets.
+[[bin]]
+name = "sunrise-official"
+path = "src/main.rs"
+test = false
+
+[features]
+default = ["sunrise-extras"]
+sunrise-extras = ["dep:sunrise-reconnect", "dep:sunrise-perf-overlay", "sunrise-game/sunrise-extras"]
+rng-count = ["sunrise-game/rng-count"]
+net-trace = ["sunrise-game/net-trace"]
+
+[dependencies]
+mod-api = { package = "sunrise-mod-api", path = "../sunrise-mod-api" }
+jei = { path = "../../extras/mods/jei" }
+sunrise-controllers = { path = "../../extras/mods/controllers" }
+sunrise-inventory = { path = "../../extras/mods/inventory" }
+sunrise-game = { path = "../sunrise-game", default-features = false, features = ["audio"] }
+sunrise-platform = { path = "../sunrise-platform" }
+sunrise-heartbeat = { path = "../sunrise-heartbeat" }
+sunrise-friends = { path = "../sunrise-friends", features = ["game"] }
+sunrise-addresses = { path = "../sunrise-addresses" }
+sunrise-discord = { path = "../sunrise-discord" }
+sunrise-perf-share = { path = "../sunrise-perf-share" }
+sunrise-reconnect = { path = "../sunrise-reconnect", optional = true }
+sunrise-perf-overlay = { path = "../sunrise-perf-overlay", optional = true }
+log = "0.4"
+
+[build-dependencies]
+# The build script runs on the host, but embeds resources based on the target OS.
+winresource = "0.1"
+
+[dev-dependencies]
+sunrise-client-gameplay = { path = "../sunrise-client-gameplay", features = ["test-support"] }
+sunrise-core = { path = "../sunrise-core" }
+sunrise-gameplay-common = { path = "../sunrise-gameplay-common", features = ["test-support"] }
+sunrise-items = { path = "../sunrise-items" }
+sunrise-level = { path = "../sunrise-level" }
+sunrise-sim = { path = "../sunrise-sim" }
+mod-api = { package = "sunrise-mod-api", path = "../sunrise-mod-api", features = ["engine-test-platform"] }
+
+[lints]
+workspace = true

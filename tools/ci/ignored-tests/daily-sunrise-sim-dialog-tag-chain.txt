@@ -1,0 +1,1 @@
+sunrise-sim lan::data::pack_registries::tests::dialog_admission_answers_as_the_real_codecs_do lib daily slow # issue #6991: dialog codec fixture including 4096-tag chain

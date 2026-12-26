@@ -1,0 +1,11 @@
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::admission_checks_the_offer_before_clamping_to_room lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::default_items_insert_checks_admission_and_overrides_the_declared_rule lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::dropper_skips_a_refused_slot lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::hopper_skips_a_refused_slot_and_preserves_the_stack_if_all_refuse lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::loot_replace_block_uses_the_container_rule_for_each_slot lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::no_answer_falls_back_to_the_declared_insert_rule lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::refusing_a_capability_insert_does_not_journal_the_slot lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::storage_rechecks_the_entity_after_an_accepted_write_in_the_same_attempt lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::storage_transfer_can_insert_into_a_slot_that_only_admits_one lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::storage_transfer_can_insert_two_despite_a_declared_rule_the_part_replaces lib daily resources
+sunrise-client cut_layout::game::server_side::machines::can_place_item_tests::unrepresentable_hook_inputs_refuse_insertion_instead_of_using_any lib daily resources

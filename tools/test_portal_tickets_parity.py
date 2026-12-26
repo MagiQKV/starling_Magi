@@ -5,11 +5,12 @@ a save and a restart keep."""
 import json
 import re
 
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab
-    import oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 
 def portal(x, z, level=30, left=None, kind='portal'):
@@ -96,8 +97,10 @@ def main():
         'addTicketWithRadius(PORTAL, 3) and deactivateTicketsOnClosing, against SaveDir and '
         'ChunkTickets through a real chunk_tickets.dat. Excludes level propagation, streaming '
         'readiness and other ticket types than FORCED beside PORTAL.',
-        sources=[lab.ROOT / 'crates/horizon-client/src/save.rs',
-                 lab.ROOT / 'crates/horizon-client/src/ticket_levels.rs'],
+        sources=[lab.ROOT / 'crates/sunrise-sim/src/save.rs',
+                 lab.ROOT / 'crates/sunrise-sim/src/save/dir.rs',
+                 lab.ROOT / 'crates/sunrise-sim/src/save/tickets.rs',
+                 lab.ROOT / 'crates/sunrise-sim/src/ticket_levels.rs'],
         expected_lines=len(CASES))
 
 

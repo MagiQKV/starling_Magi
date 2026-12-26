@@ -1,0 +1,43 @@
+manifest:
+Manifest {
+    id: "refused_block_sign_color_unknown",
+    name: "Refused block sign color unknown",
+    version: Version {
+        major: 1,
+        minor: 2,
+        patch: 3,
+    },
+    description: "",
+    authors: [],
+    license: "",
+    license_url: None,
+    credits: "",
+    homepage: None,
+    issues: None,
+    api: "0.2",
+    side: Client,
+    capabilities: [
+        Registries,
+    ],
+    namespaces: [],
+    served_by: None,
+    dependencies: {},
+    incompatible: {},
+    discouraged: {},
+    load_before: [],
+    jar: [],
+    native: None,
+    builtin: false,
+    library: false,
+    default_enabled: true,
+    legacy_enabled_from: [],
+    runtime: None,
+    internals: [],
+    properties: {},
+}
+
+icon:
+None
+
+content:
+refused: data/refused_block_sign_color_unknown/sunrise/block/sample.json: sign_text_color is a DyeColor name, such as white or light_blue

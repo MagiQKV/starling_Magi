@@ -1,0 +1,1 @@
+sunrise-client-gameplay game::client_side::remote_projectiles::tnt_block_state_sync_tests::primed_tnt_block_state_syncs_from_packet_to_client_replica lib daily child-process

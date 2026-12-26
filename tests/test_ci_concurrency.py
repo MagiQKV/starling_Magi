@@ -2,44 +2,50 @@
 import ast
 from pathlib import Path
 import re
-import sys
 import unittest
 
+from tools.ci import vendored_yaml
+
 ROOT = Path(__file__).resolve().parents[1]
-# Use the same offline parser as the repository guard, not a runner package.
-sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
-import yaml
+yaml = vendored_yaml.load()
 
 WORKFLOWS = [ROOT / ".github/workflows/dyna-ci.yml"]
 # The daily run's legs: called by daily.yml or dispatched by hand, never on pull requests or main pushes (owner,
 # 2026-11-12; CI tiers 2026-11-13).
-DAILY_LEGS = [ROOT / ".github/workflows" / name for name in ("wasm-mods.yml", "fn-replace-check.yml",
+DAILY_LEGS = [ROOT / ".github/workflows" / name for name in ("fn-replace-check.yml",
                                                                           "machine-sample.yml")]
 
 
-def expression_value(expression, github, inputs=None, matrix=None):
-    """Evaluate this workflow's context/equality/boolean subset; reject other syntax.
+def expression_value(expression, github, inputs=None, matrix=None, *, steps=None, job_status="success"):
+    """Evaluate the context/equality/boolean subset used by the workflow tests.
 
     These contexts use nonzero PR numbers, lowercase event/ref strings and nonempty
     SHAs, whose truthiness/equality matches Actions. Boolean operators return their
     operands, so the group's fallback chain is exercised rather than pinned as text.
+    For step conditions, job_status is the status when the condition is evaluated.
     """
+    status_checks = {"always": True, "success": job_status == "success",
+                     "failure": job_status == "failure", "cancelled": job_status == "cancelled"}
+
     def evaluate(node):
         if isinstance(node, ast.Constant):
             return node.value
         if isinstance(node, ast.Name):
             return {"github": github, "inputs": inputs or {}, "matrix": matrix or {},
-                    "true": True, "false": False}[node.id]
+                    "steps": steps or {}, "env": {}, "true": True, "false": False}[node.id]
         if isinstance(node, ast.Attribute):
             return evaluate(node.value).get(node.attr, "")
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
             equal = evaluate(node.left) == evaluate(node.comparators[0])
             return equal if isinstance(node.ops[0], ast.Eq) else not equal
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "format":
-            template, *values = [evaluate(arg) for arg in node.args]
-            for index, value in enumerate(values):
-                template = template.replace(f"{{{index}}}", str(value))
-            return template
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in status_checks and not node.args and not node.keywords:
+                return status_checks[node.func.id]
+            if node.func.id == "format":
+                template, *values = [evaluate(arg) for arg in node.args]
+                for index, value in enumerate(values):
+                    template = template.replace(f"{{{index}}}", str(value))
+                return template
         if isinstance(node, ast.BoolOp):
             for value in node.values:
                 result = evaluate(value)
@@ -50,14 +56,21 @@ def expression_value(expression, github, inputs=None, matrix=None):
             return result
         raise AssertionError(f"unsupported Actions expression syntax: {ast.dump(node)}")
 
-    return evaluate(ast.parse(expression.replace("&&", " and ").replace("||", " or ").strip(), mode="eval").body)
+    tree = ast.parse(expression.replace("&&", " and ").replace("||", " or ").strip(), mode="eval")
+    # Actions implicitly checks success() when a condition has no status function.
+    if not status_checks["success"] and not any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in status_checks
+        for node in ast.walk(tree)
+    ):
+        return False
+    return evaluate(tree.body)
 
 
 def concurrency_for(path, event, sha, number=None, ref="refs/heads/main", inputs=None, job=None,
-                    matrix=None, run_id="1"):
+                    matrix=None, run_id="1", run_attempt="1"):
     workflow = yaml.safe_load(path.read_text())
     policy = workflow["jobs"][job]["concurrency"] if job else workflow["concurrency"]
-    github = {"event_name": event, "sha": sha, "ref": ref, "run_id": run_id,
+    github = {"event_name": event, "sha": sha, "ref": ref, "run_id": run_id, "run_attempt": run_attempt,
               "event": {"pull_request": {"number": number or ""}}}
     if number is not None:
         github["ref"] = f"refs/pull/{number}/merge"
@@ -74,21 +87,33 @@ def concurrency_for(path, event, sha, number=None, ref="refs/heads/main", inputs
     return group, cancel
 
 
-# Starling's repository drops Horizon's dyna-ci and daily workflows (it builds its own APK); the other tests still
+# Starling's repository drops Sunrise's dyna-ci and daily workflows (it builds its own APK); the other tests still
 # import this module's parser and helpers.
-@unittest.skipUnless(WORKFLOWS[0].exists(), "Horizon's dyna-ci workflow is not in this repository")
+@unittest.skipUnless(WORKFLOWS[0].exists(), "Sunrise's dyna-ci workflow is not in this repository")
 class ConcurrencyTests(unittest.TestCase):
-    def test_main_pushes_run_side_by_side_and_finish(self):
-        for path in WORKFLOWS:
+    def test_a_newer_main_push_replaces_the_older_and_a_main_dispatch_finishes(self):
+        for path in WORKFLOWS + [ROOT / ".github/workflows/modding-book.yml"]:
             with self.subTest(workflow=path.name):
                 first = concurrency_for(path, "push", "a" * 40)
                 next_push = concurrency_for(path, "push", "b" * 40)
-                self.assertNotEqual(first[0], next_push[0], "a main push must not wait behind another")
-                self.assertIs(first[1], False, "a main push must not cancel the running run")
-                self.assertIs(next_push[1], False)
+                self.assertEqual(first[0], next_push[0], "only the newest main head needs its checks")
+                self.assertIs(next_push[1], True, "a newer main push cancels the older run")
+        snapshot = concurrency_for(WORKFLOWS[0], "workflow_dispatch", "c" * 40)
+        snapshot_again = concurrency_for(WORKFLOWS[0], "workflow_dispatch", "d" * 40)
+        self.assertNotEqual(snapshot[0], snapshot_again[0], "a gate dispatched on a main commit is never replaced")
+        self.assertNotEqual(snapshot[0], concurrency_for(WORKFLOWS[0], "push", "c" * 40)[0])
+        self.assertIs(snapshot[1], False)
+
+    def test_a_main_push_run_started_again_for_a_release_is_never_cancelled(self):
+        first = concurrency_for(WORKFLOWS[0], "push", "a" * 40)
+        again = concurrency_for(WORKFLOWS[0], "push", "a" * 40, run_attempt="2")
+        next_push = concurrency_for(WORKFLOWS[0], "push", "b" * 40)
+        self.assertNotEqual(again[0], next_push[0], "the next push does not cancel a release's gate")
+        self.assertNotEqual(again[0], first[0])
+        self.assertIs(again[1], False, "a release's gate never cancels a running main gate")
 
     def test_pr_updates_cancel_only_the_same_pr_group(self):
-        for path in WORKFLOWS:
+        for path in WORKFLOWS + [ROOT / ".github/workflows" / name for name in ("modding-book.yml", "dco.yml")]:
             with self.subTest(workflow=path.name):
                 first = concurrency_for(path, "pull_request", "a" * 40, 101)
                 update = concurrency_for(path, "pull_request", "b" * 40, 101)
@@ -111,12 +136,13 @@ class ConcurrencyTests(unittest.TestCase):
                 self.assertNotEqual(one[0], main[0], "a dispatch must not hold main's run")
 
     def test_daily_legs_never_run_on_pull_requests_or_pushes(self):
-        for path in DAILY_LEGS + [ROOT / ".github/workflows" / name
-                                  for name in ("ignored-tests.yml", "native-dylib-probe.yml")]:
+        for path in DAILY_LEGS + [ROOT / ".github/workflows/ignored-tests.yml"]:
             with self.subTest(workflow=path.name):
                 triggers = yaml.load(path.read_text(), Loader=yaml.BaseLoader)["on"]
                 self.assertEqual(set(triggers), {"workflow_call", "workflow_dispatch"})
-                self.assertEqual(set(triggers["workflow_call"]["inputs"]), {"commit"})
+                # fn-replace-check also takes the daily run's routing, decided when the run started.
+                inputs = {"commit", "self_hosted"} if path.name == "fn-replace-check.yml" else {"commit"}
+                self.assertEqual(set(triggers["workflow_call"]["inputs"]), inputs)
 
     def test_daily_calls_finish_and_hand_dispatches_keep_apart(self):
         for path in DAILY_LEGS:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """An item teleported into another level from a dedicated server's console, against vanilla's.
 
-A vanilla dedicated server and Horizon's (`horizon-client --dedicated --nogui`) each serve a copy of one flat
+A vanilla dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each serve a copy of one flat
 world vanilla generated first. With no player online, the console force-loads the chunk at 0, 0 of the Overworld
 and of the Nether, clears the air there, and summons a floating stick item (a fixed UUID, no gravity, moving) in
 the Overworld. It then runs `execute in minecraft:the_nether run tp @e[type=minecraft:item] 0.5 100 0.5`:
@@ -15,17 +15,14 @@ import re
 import subprocess
 import sys
 
-try:
-    from . import lab, test_rust_parity as base
-    from .test_dedicated_server_parity import Server, wait_ticks
-    from .test_forced_end_parity import answer
-    from .test_locator_bar_parity import generate_world, server_dir
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    from test_dedicated_server_parity import Server, wait_ticks
-    from test_forced_end_parity import answer
-    from test_locator_bar_parity import generate_world, server_dir
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
+from tools.test_dedicated_server_parity import Server, wait_ticks
+from tools.test_forced_end_parity import answer
+from tools.test_locator_bar_parity import generate_world, server_dir
 
 NAME = 'server-dimension-item-parity'
 LEVELS = ('minecraft:overworld', 'minecraft:the_nether')
@@ -91,17 +88,17 @@ def main():
     report = build / 'report.json'
     report.unlink(missing_ok=True)
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
-    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-game', '--bin', 'horizon-client'],
+    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client', *lab.VANILLA_GAME],
                    cwd=lab.ROOT, check=True, capture_output=True)
-    binary = lab.cargo_target() / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
+    binary = lab.cargo_target() / 'fast' / ('sunrise-client.exe' if os.name == 'nt' else 'sunrise-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    sunrise_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     world = generate_world(vanilla_server, build)
     vanilla = run_side('vanilla', vanilla_server, build, world)
-    horizon = run_side('horizon', horizon_server, build, world)
+    sunrise = run_side('sunrise', sunrise_server, build, world)
     normal = lambda s: re.sub(r'\s+', ' ', s).strip()
-    problems = [f'{step}: {command}\n  vanilla: {vanilla[step, command]}\n  horizon: {horizon[step, command]}'
-                for step, command in vanilla if normal(vanilla[step, command]) != normal(horizon[step, command])]
+    problems = [f'{step}: {command}\n  vanilla: {vanilla[step, command]}\n  sunrise: {sunrise[step, command]}'
+                for step, command in vanilla if normal(vanilla[step, command]) != normal(sunrise[step, command])]
     if problems:
         raise AssertionError('the item teleport differs:\n' + '\n'.join(problems))
     if 'passed' not in vanilla[('after', f'execute in {LEVELS[1]} if entity {ITEM}')]:

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks kontaroolada",
+  "sunrise_inventory.category.sorting": "Kala sooc badhamada",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks kontaroolada",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Jiid-jiid-midig meel booskiiba,-bidix-jiiddu waxay soo ururinaysaa shayga la hayo, Shift + Jiid-jiidid-bidix wuxuu dhaqaajiyaa boos kasta.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Shayga guurto giraangiraha",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Hoos waxa ay u soo dirtaa hal shay oo ka mid ah boosaska dhinaca kale, kor waxa ay soo celisaa mid.",
+  "sunrise_inventory.setting.sort": "Kala sooc badhamada",
+  "sunrise_inventory.setting.sort.tooltip": "Wuxuu u kala soocaa alaabada, laabta, fuustooyinka, laabta-dhabarka iyo santuuqyada suulka qaab hab-abuur leh, isku darka xirmooyinka.",
+  "sunrise_inventory.setting.sort_key": "Kala sooc furaha",
+  "sunrise_inventory.setting.sort_key.tooltip": "Kala saara qaybta cursorka hoosteeda. Guji, kadibna taabo fure; Ka baxso ayaa xadhiga ka jaraysa."
+}

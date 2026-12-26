@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Controles de Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Botones de ordenar",
+  "sunrise_inventory.setting.mouse_tweaks": "Controles de Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Arrastrar con el botón derecho coloca uno por ranura, arrastrar con el izquierdo reúne el objeto que llevas y Mayús + arrastrar con el izquierdo mueve todas las ranuras.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "La rueda mueve objetos",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Abajo envía un objeto de la ranura al otro lado; arriba devuelve uno.",
+  "sunrise_inventory.setting.sort": "Botones de ordenar",
+  "sunrise_inventory.setting.sort.tooltip": "Ordena el inventario, los cofres, los barriles, los cofres del End y las cajas de shulker en el orden de las pestañas del modo creativo, combinando pilas.",
+  "sunrise_inventory.setting.sort_key": "Tecla de ordenar",
+  "sunrise_inventory.setting.sort_key.tooltip": "Ordena la parte que hay bajo el cursor. Haz clic y luego pulsa una tecla; Escape la desasigna."
+}

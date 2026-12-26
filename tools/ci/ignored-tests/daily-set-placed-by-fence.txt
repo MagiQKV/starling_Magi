@@ -1,0 +1,3 @@
+sunrise-client cut_layout::game::server_side::native_level_placement_tests::a_tripwire_placement_cannot_rewrite_a_fenced_hook_or_wire lib daily resources
+sunrise-client cut_layout::game::server_side::native_level_placement_tests::placement_does_not_write_a_fenced_companion lib daily resources
+sunrise-client cut_layout::game::server_side::native_level_placement_tests::placement_previews_shape_updates_before_the_tripwire_callback lib daily resources

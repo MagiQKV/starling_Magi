@@ -13,14 +13,11 @@ import json
 from pathlib import Path
 import subprocess
 
-try:
-    from . import lab, oracle_harness as harness, test_rust_parity as base
-    from . import test_model_baking_parity as baking
-except ImportError:
-    import lab
-    import oracle_harness as harness
-    import test_rust_parity as base
-    import test_model_baking_parity as baking
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking
 
 
 def main():
@@ -34,9 +31,9 @@ def main():
     report.unlink(missing_ok=True)
     (build / 'rust.json').unlink(missing_ok=True)
     sources = [lab.ROOT / path for path in (
-        'crates/horizon-client/src/game/lan_actions.rs',
-        'crates/horizon-client/src/game/lan_actions/crack_feedback_tests.rs',
-        'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCrackFeedbackOracle.java',
+        'crates/sunrise-gameplay-common/src/game/network/lan_actions/mod.rs',
+        'crates/sunrise-client/src/cut_layout/game/network/lan_actions/tests/crack_feedback_tests.rs',
+        'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaCrackFeedbackOracle.java',
         'tools/test_crack_feedback_parity.py')]
     hashes = base.source_hashes(sources)
     classes, dependencies, _ = harness.compile_oracle(
@@ -44,13 +41,13 @@ def main():
         lock['minecraft']['java_major'])
     harness.java_run(build, classes, dependencies, 'VanillaCrackFeedbackOracle',
                      [build / 'java.json'], 'java')
-    env = lab.game_env(HORIZON_TEST_RESOURCES=args.resources.resolve(),
-                       HORIZON_CRACK_TRACE=build / 'rust.json')
+    env = lab.game_env(SUNRISE_TEST_RESOURCES=args.resources.resolve(),
+                       SUNRISE_CRACK_TRACE=build / 'rust.json')
     with (build / 'rust.log').open('w') as log:
         subprocess.run(
-            ['cargo', 'test', '-p', 'horizon-client', '--lib',
+            [lab.parity_fixtures(),
              'crack_packets_follow_start_clock_and_strict_observer_radius',
-             '--', '--ignored', '--nocapture'],
+             '--ignored', '--nocapture'],
             cwd=lab.ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
             check=True, timeout=1800)
     java = json.loads((build / 'java.json').read_text())

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tame wolves left behind by their owner on a dedicated server, against vanilla's, seen by a vanilla client.
 
-A vanilla dedicated server and Horizon's (`horizon-client --dedicated --nogui`) each serve a copy of one flat world
+A vanilla dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each serve a copy of one flat world
 vanilla generated first, with Alice an operator. Three standing wolves she owns wait near her: one free, one on a lead
 held by a pig that never moves (NoAI), one sitting in a boat. She then teleports 40 blocks away.
 `TamableAnimal.shouldTryTeleportToOwner` (12 blocks or more) sends a pet to its owner unless `unableToMoveToOwner`:
@@ -9,15 +9,16 @@ ordered to sit, `isPassenger`, `mayBeLeashed` or an owner who is a spectator. So
 Whether each wolf is within 16 blocks of Alice afterwards is compared. Where exactly a teleported wolf lands is a random
 draw, not under test, and so is what it does next: a tame wolf still strolls (`WaterAvoidingRandomStrollGoal`, up to 10
 blocks) and only follows its owner back from 10 blocks (`FollowOwnerGoal`), teleporting again from 12. A wolf that came
-can be 6 to 12 blocks from her a few seconds later, in vanilla as in Horizon; a wolf that stayed behind is 28 or more.
+can be 6 to 12 blocks from her a few seconds later, in vanilla as in Sunrise; a wolf that stayed behind is 28 or more.
 """
 import re
 import sys
 
-try:
-    from . import test_locator_bar_parity as locator
-except ImportError:
-    import test_locator_bar_parity as locator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
 
 NAME = 'pet-owner-teleport-parity'
 # Alice's offline UUID: UUID.nameUUIDFromBytes("OfflinePlayer:Alice"), as int words.

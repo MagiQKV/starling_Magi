@@ -1,0 +1,2 @@
+sunrise-client-gameplay game::native_hooks::customize_boss_event_progress::customize_boss_event_progress_tests::a_client_mod_hides_and_spaces_boss_bars lib daily resources
+sunrise-client-gameplay game::native_hooks::customize_boss_event_progress::customize_boss_event_progress_tests::an_unconvertible_boss_bar_keeps_vanilla_draws_without_dispatch lib daily child-process

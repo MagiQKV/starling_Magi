@@ -2,10 +2,12 @@
 """Compare small speleothem direction, base patches and waterlogged points."""
 import itertools
 import json
-try:
-    from . import test_simple_block_parity as harness
-except ImportError:
-    import test_simple_block_parity as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_simple_block_parity as harness
 
 FIELDS=['chance_of_taller_generation','chance_of_directional_spread','chance_of_spread_radius2','chance_of_spread_radius3']
 def corpus(facts,placement):
@@ -38,7 +40,7 @@ def corpus(facts,placement):
         value=definition();del value[field];yield case(value)
         for raw in [None,[],{},False,'missing']:
             yield case(definition(**{field:raw}))
-    for value in ['#minecraft:dripstone_replaceable_blocks',[],['air','water','stone'],'air','#horizon:missing']:
+    for value in ['#minecraft:dripstone_replaceable_blocks',[],['air','water','stone'],'air','#sunrise:missing']:
         yield case(definition(replaceable_blocks=value),repeats=2)
     for origin in [[0,-64,0],[-17,319,-33],[2147483647,2147483647,-2147483648],[-2147483648,-2147483648,2147483647]]:
         below=[origin[0],((origin[1]-1+2**31)%2**32)-2**31,origin[2],get('stone')]

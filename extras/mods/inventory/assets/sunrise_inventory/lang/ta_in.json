@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "மவுஸ் ட்வீக்ஸ் கட்டுப்பாடுகள்",
+  "sunrise_inventory.category.sorting": "பொத்தான்களை வரிசைப்படுத்து",
+  "sunrise_inventory.setting.mouse_tweaks": "மவுஸ் ட்வீக்ஸ் கட்டுப்பாடுகள்",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "ஒரு ஸ்லாட்டிற்கு ஒரு இடங்களை வலதுபுறமாக இழுக்கவும், இடதுபுறம் இழுத்து வைத்திருக்கும் உருப்படியை சேகரிக்கவும், Shift + இடது-இழுவை ஒவ்வொரு ஸ்லாட்டையும் நகர்த்துகிறது.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "உருள் சக்கரம் பொருட்களை நகர்த்துகிறது",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "கீழே ஸ்லாட்டின் ஒரு பொருளை மறுபக்கத்திற்கு அனுப்புகிறது, மேலே ஒன்றை மீண்டும் கொண்டு வருகிறது.",
+  "sunrise_inventory.setting.sort": "பொத்தான்களை வரிசைப்படுத்து",
+  "sunrise_inventory.setting.sort.tooltip": "சரக்குகள், மார்புகள், பீப்பாய்கள், எண்டர் மார்புகள் மற்றும் ஷல்கர் பெட்டிகளை கிரியேட்டிவ் டேப் வரிசையில் வரிசைப்படுத்துகிறது, அடுக்குகளை ஒன்றிணைக்கிறது.",
+  "sunrise_inventory.setting.sort_key": "வரிசை விசை",
+  "sunrise_inventory.setting.sort_key.tooltip": "கர்சரின் கீழ் பகுதியை வரிசைப்படுத்துகிறது. கிளிக் செய்து, ஒரு விசையை அழுத்தவும்; எஸ்கேப் அதை அவிழ்க்கிறது."
+}

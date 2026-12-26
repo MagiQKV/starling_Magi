@@ -84,6 +84,9 @@ pub(crate) struct Context<'a> {
     pub local_expression_kind_tracker: crate::proc::ExpressionKindTracker,
     /// Tracks the expression kind of `Expression`s residing in `self.module.global_expressions`
     pub global_expression_kind_tracker: &'a mut crate::proc::ExpressionKindTracker,
+    /// The names in scope where a constant expression (an array size, a `case` label) is
+    /// written, so a `const` local declared there may be named in it (GLSL 4.60, 4.3.3).
+    pub enclosing: Option<&'a crate::front::SymbolTable<String, VariableReference>>,
 }
 
 impl<'a> Context<'a> {
@@ -114,6 +117,7 @@ impl<'a> Context<'a> {
             is_const: false,
             local_expression_kind_tracker: crate::proc::ExpressionKindTracker::new(),
             global_expression_kind_tracker,
+            enclosing: None,
         };
 
         this.emit_start();
@@ -443,7 +447,7 @@ impl<'a> Context<'a> {
     ) -> Result<(Option<Handle<Expression>>, Span)> {
         let res = self.lower_inner(&stmt, frontend, expr, pos);
 
-        stmt.hir_exprs.clear();
+        stmt.clear();
         self.stmt_ctx = Some(stmt);
 
         res
@@ -463,7 +467,7 @@ impl<'a> Context<'a> {
     ) -> Result<(Handle<Expression>, Span)> {
         let res = self.lower_expect_inner(&stmt, frontend, expr, pos);
 
-        stmt.hir_exprs.clear();
+        stmt.clear();
         self.stmt_ctx = Some(stmt);
 
         res
@@ -590,26 +594,26 @@ impl<'a> Context<'a> {
         ) {
             return Ok(None);
         }
-        // shortcut: aggregates of more than 64 scalars stay whole copies (atomic members in them
-        // fail validation); split them too if a pack needs it.
-        /// Whether `ty` holds an integer scalar, and how many scalars it holds.
-        fn leaves(types: &crate::UniqueArena<Type>, ty: Handle<Type>) -> Option<(bool, u64)> {
-            Some(match types[ty].inner {
-                TypeInner::Scalar(s) => (matches!(s.kind, ScalarKind::Sint | ScalarKind::Uint), 1),
-                TypeInner::Vector { size, .. } => (false, size as u64),
-                TypeInner::Matrix { columns, rows, .. } => (false, columns as u64 * rows as u64),
+        /// Whether `ty` holds an integer scalar, or `None` if it contains an
+        /// unsupported aggregate member (such as a runtime-sized array).
+        fn has_int_scalar(types: &crate::UniqueArena<Type>, ty: Handle<Type>) -> Option<bool> {
+            match types[ty].inner {
+                TypeInner::Scalar(s) => Some(matches!(s.kind, ScalarKind::Sint | ScalarKind::Uint)),
+                TypeInner::Vector { .. } | TypeInner::Matrix { .. } | TypeInner::Atomic(_) => {
+                    Some(false)
+                }
                 TypeInner::Struct { ref members, .. } => {
-                    members.iter().try_fold((false, 0), |(any, sum), m| {
-                        leaves(types, m.ty).map(|(i, n)| (any | i, n.saturating_add(sum)))
-                    })?
+                    members.iter().try_fold(false, |acc, m| {
+                        has_int_scalar(types, m.ty).map(|b| acc || b)
+                    })
                 }
                 TypeInner::Array {
                     base,
-                    size: crate::ArraySize::Constant(n),
+                    size: crate::ArraySize::Constant(_),
                     ..
-                } => leaves(types, base).map(|(i, c)| (i, c.saturating_mul(n.get() as u64)))?,
-                _ => return None,
-            })
+                } => has_int_scalar(types, base),
+                _ => None,
+            }
         }
         let types = &self.module.types;
         let count = match types[base].inner {
@@ -620,7 +624,7 @@ impl<'a> Context<'a> {
             } => n.get(),
             _ => return Ok(None),
         };
-        Ok(matches!(leaves(types, base), Some((true, n)) if n <= 64).then_some((base, count)))
+        Ok((has_int_scalar(types, base) == Some(true)).then_some((base, count)))
     }
 
     /// Internal implementation of [`lower`](Self::lower)
@@ -698,6 +702,71 @@ impl<'a> Context<'a> {
             }
             HirExprKind::Literal(literal) if pos != ExprPos::Lhs => {
                 self.add_expression(Expression::Literal(literal), meta)?
+            }
+            // GLSL 4.60 section 5.9: `&&` and `||` short-circuit; side-effect-free right operands stay a plain Binary for identical IR.
+            HirExprKind::Binary {
+                left,
+                op: op @ (BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr),
+                right,
+            } if pos != ExprPos::Lhs && !self.is_const => {
+                let (left, left_meta) =
+                    self.lower_expect_inner(stmt, frontend, left, ExprPos::Rhs)?;
+                let (mut right_body, (right, right_meta)) = self.new_body_with_ret(|ctx| {
+                    ctx.lower_expect_inner(stmt, frontend, right, ExprPos::Rhs)
+                })?;
+
+                if right_body.iter().all(|s| matches!(*s, Statement::Emit(_))) {
+                    self.body.append(&mut right_body);
+                    self.add_expression(Expression::Binary { op, left, right }, meta)?
+                } else {
+                    let ty = self.resolve_type_handle(left, left_meta)?;
+                    let local = self.locals.append(
+                        LocalVariable {
+                            name: None,
+                            ty,
+                            init: None,
+                        },
+                        meta,
+                    );
+                    let local_expr = self.add_expression(Expression::LocalVariable(local), meta)?;
+
+                    self.body.push(
+                        Statement::Store {
+                            pointer: local_expr,
+                            value: left,
+                        },
+                        left_meta,
+                    );
+                    right_body.push(
+                        Statement::Store {
+                            pointer: local_expr,
+                            value: right,
+                        },
+                        right_meta,
+                    );
+
+                    let (accept, reject) = match op {
+                        BinaryOperator::LogicalAnd => (right_body, Block::new()),
+                        BinaryOperator::LogicalOr => (Block::new(), right_body),
+                        _ => unreachable!(),
+                    };
+                    self.body.push(
+                        Statement::If {
+                            condition: left,
+                            accept,
+                            reject,
+                        },
+                        meta,
+                    );
+
+                    // `Expression::Load` must be emitted after the `If`; the emitter is active here.
+                    self.add_expression(
+                        Expression::Load {
+                            pointer: local_expr,
+                        },
+                        meta,
+                    )?
+                }
             }
             HirExprKind::Binary { left, op, right } if pos != ExprPos::Lhs => {
                 let (mut left, left_meta) =
@@ -1687,12 +1756,97 @@ pub struct StmtContext {
     /// A arena of high level expressions which can be lowered through a
     /// [`Context`] to Naga's [`Expression`]s
     pub hir_exprs: Arena<HirExpr>,
+    /// Structural height (longest operand dependency path) of each `HirExpr`,
+    /// indexed by `Handle::index()`. Computed non-recursively as expressions are
+    /// constructed and bounded before recursive lowering ([`Context::lower_inner`]).
+    hir_heights: Vec<u32>,
 }
 
 impl StmtContext {
     const fn new() -> Self {
         StmtContext {
             hir_exprs: Arena::new(),
+            hir_heights: Vec::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.hir_exprs.clear();
+        self.hir_heights.clear();
+    }
+
+    /// Appends `expr` and checks its structural height (longest operand path) against
+    /// [`super::MAX_RECURSION_DEPTH`], returning a source-located error before lowering if
+    /// exceeded.
+    pub(crate) fn push_expr(&mut self, expr: HirExpr) -> Result<Handle<HirExpr>> {
+        let height = match expr.kind {
+            HirExprKind::Literal(_) | HirExprKind::Variable(_) => 0,
+            HirExprKind::Unary {
+                expr: ref child, ..
+            }
+            | HirExprKind::Select {
+                base: ref child, ..
+            }
+            | HirExprKind::PrePostfix {
+                expr: ref child, ..
+            } => self.hir_heights[child.index()] + 1,
+            HirExprKind::Binary {
+                ref left,
+                ref right,
+                ..
+            } => self.hir_heights[left.index()].max(self.hir_heights[right.index()]) + 1,
+            HirExprKind::Access {
+                ref base,
+                ref index,
+            } => self.hir_heights[base.index()].max(self.hir_heights[index.index()]) + 1,
+            HirExprKind::Assign { ref tgt, ref value } => {
+                self.hir_heights[tgt.index()].max(self.hir_heights[value.index()]) + 1
+            }
+            HirExprKind::Conditional {
+                ref condition,
+                ref accept,
+                ref reject,
+            } => {
+                self.hir_heights[condition.index()]
+                    .max(self.hir_heights[accept.index()])
+                    .max(self.hir_heights[reject.index()])
+                    + 1
+            }
+            HirExprKind::Call(ref call) => {
+                call.args
+                    .iter()
+                    .map(|a| self.hir_heights[a.index()])
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            }
+            HirExprKind::Method {
+                expr: ref obj,
+                ref args,
+                ..
+            } => {
+                args.iter()
+                    .map(|a| self.hir_heights[a.index()])
+                    .fold(self.hir_heights[obj.index()], u32::max)
+                    + 1
+            }
+            HirExprKind::Sequence { ref exprs } => {
+                exprs
+                    .iter()
+                    .map(|e| self.hir_heights[e.index()])
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            }
+        };
+        if height > super::MAX_RECURSION_DEPTH {
+            return Err(Error {
+                kind: ErrorKind::RecursionLimitExceeded,
+                meta: expr.meta,
+            });
+        }
+        let handle = self.hir_exprs.append(expr, Default::default());
+        self.hir_heights.push(height);
+        Ok(handle)
     }
 }

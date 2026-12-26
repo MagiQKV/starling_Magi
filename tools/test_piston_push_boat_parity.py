@@ -7,7 +7,7 @@
 such a move, so a projectile or item it carries into a boat stops at the boat's side. The Orbital Skybender parks
 its wind charges this way, against boats riding minecarts.
 
-A vanilla dedicated server and Horizon's each load a copy of one flat world vanilla generated first. Ticking is
+A vanilla dedicated server and Sunrise's each load a copy of one flat world vanilla generated first. Ticking is
 frozen. In two lanes a piston facing east extends its head through a snowball with no gravity and no motion; in one
 lane an oak boat sits on the ground just past where the head's second push would carry the snowball. After every
 step each snowball's exact Pos is read. The transcripts must match vanilla's (the oracle) line for line, and
@@ -17,12 +17,12 @@ import re
 import sys
 import time
 
-try:
-    from . import test_locator_bar_parity as locator
-    from .test_dedicated_server_parity import Server
-except ImportError:
-    import test_locator_bar_parity as locator
-    from test_dedicated_server_parity import Server
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
+from tools.test_dedicated_server_parity import Server
 
 NAME = 'piston-push-boat-parity'
 TICKS = 3
@@ -99,17 +99,17 @@ def proves(vanilla):
 
 
 def main():
-    lock, build, vanilla_server, horizon_server, _client = locator.sides(NAME)
+    lock, build, vanilla_server, sunrise_server, _client = locator.sides(NAME)
     world = locator.generate_world(vanilla_server, build)
     vanilla = run('vanilla', vanilla_server, world, build)
     (build / 'vanilla.txt').write_text('\n'.join(vanilla) + '\n', encoding='utf-8')
     why = proves(vanilla)
     if why:
         raise AssertionError(f'vanilla is no proof: {why}:\n' + '\n'.join(vanilla))
-    horizon = run('horizon', horizon_server, world, build)
-    (build / 'horizon.txt').write_text('\n'.join(horizon) + '\n', encoding='utf-8')
-    if vanilla != horizon:
-        differ = [f'- {v}\n+ {h}' for v, h in zip(vanilla, horizon) if v != h]
+    sunrise = run('sunrise', sunrise_server, world, build)
+    (build / 'sunrise.txt').write_text('\n'.join(sunrise) + '\n', encoding='utf-8')
+    if vanilla != sunrise:
+        differ = [f'- {v}\n+ {h}' for v, h in zip(vanilla, sunrise) if v != h]
         raise AssertionError(f'{len(differ)} lines differ from vanilla:\n' + '\n'.join(differ[:20]))
     print(f'piston push boat: {len(vanilla)} lines identical')
 

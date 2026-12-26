@@ -1,0 +1,9 @@
+id = "geckolib"
+name = "GeckoLib"
+version = "5.0.0"
+description = "GeckoLib is an animation engine for Minecraft mods, with support for complex 3D keyframe-based animations, 30+ easings, concurrent animation support, sound and particle keyframes, event keyframes, and more."
+authors = ["Tslat", "Zigy", "Witixin", "Gecko", "The Sunrise contributors"]
+license = "MIT"
+side = "both"
+builtin = true
+library = true

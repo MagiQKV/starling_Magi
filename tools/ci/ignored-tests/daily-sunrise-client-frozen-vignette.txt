@@ -1,0 +1,1 @@
+sunrise-client cut_layout::game::frozen_screen_effects_tests::a_frozen_level_eases_the_vignette_as_vanillas_does lib daily resources

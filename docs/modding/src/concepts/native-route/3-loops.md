@@ -5,7 +5,7 @@ asks your mod's type what to do. You fill the slot with a `[[native.loop]]` row;
 `block_entities.tick`.
 
 Use a slot to change how individual block entities tick, at tick speed. To run code once around the whole
-block entity tick, an [`[[inject]]` listener](../injections.md) or a `HEAD` mixin on the loop is enough.
+block entity pass, use a [`HEAD` or `RETURN` mixin](2-mixins.md) on the loop entry.
 
 ## Example
 
@@ -37,7 +37,7 @@ impl BlockEntityTickSlot for Throttle {
         if tick.kind != TickedKind::Hopper {
             return LoopFlow::Continue;
         }
-        match tick.game.hoppers.get_mut(&tick.pos) {
+        match tick.game.server.hoppers.get_mut(&tick.pos) {
             Some(state) if state.cooldown > 1 => {
                 state.cooldown -= 1;
                 self.skipped += 1;
@@ -50,8 +50,8 @@ impl BlockEntityTickSlot for Throttle {
 ```
 
 Unlike a mixin helper, this file may hold any Rust items, `pub` or not, with no `use` lines. It sees what the module
-`horizon_client::game::block_entity_ticks` sees: `BlockEntityTickSlot`, `BlockEntityTick`, `LoopFlow`,
-`TickedKind`, `OwnBlockEntities`, `Game`, `BlockEntity` and the rest. Like a [mixin helper](2-mixins.md#writing-a-helper), it may
+`sunrise_gameplay::game::server_side::block_entity_ticks` sees: `BlockEntityTickSlot`, `BlockEntityTick`, `LoopFlow`,
+`TickedKind`, `OwnBlockEntities`, `ServerGame`, `BlockEntity` and the rest. Like a [mixin helper](2-mixins.md#writing-a-helper), it may
 call your mod's crate by its Rust crate name.
 
 ## Fields
@@ -82,19 +82,23 @@ The slot trait `BlockEntityTickSlot` has two methods, and both do nothing by def
   ticks;
 - `fn after(&mut self, tick: &mut BlockEntityTick<'_, '_>)` runs just after it ticked.
 
-`before` sees only the block entities vanilla would tick: in a block-ticking chunk, inside the world border,
-live and not asleep. The cursor `tick` has:
+`before` sees only the block entities vanilla would tick: live, awake ticker entries in a block-ticking chunk,
+inside the world border. A sleeping hopper is one that had nothing to do; it still advances its transfer
+bookkeeping (cooldown and last-ticked time) as vanilla's does, but its transfer does not run and neither
+`before` nor `after` is called for it. Your slot sees it again once its inventory, the block above it or a
+reaching item or vehicle wakes it. Whether a mod block entity supports the block it is standing on is checked
+after `before`, just before invoking its ticker. The cursor `tick` has:
 
 | Member | What it is |
 | --- | --- |
-| `game` | `&mut Game`: the whole game, including its level and its `hoppers`. |
+| `game` | `&mut ServerGame`: the server game state, including its level (through `common`) and its `server.hoppers`. |
 | `pos` | The block entity's position. |
 | `kind` | A `TickedKind`: `Hopper`, `Crafter`, `Jukebox`, `Beacon`, `CreakingHeart`, `Spawner`, `TrialSpawner`, `Vault`, `Beehive`, `Furnace`, `BrewingStand`, `DaylightDetector`, `EndGateway`, `Campfire`, `PotentSulfur`, or `Mod` for any mod's block entity. |
 | `block_entity()` | The block entity itself, `Option<&mut BlockEntity>`; `None` if it is gone from the level. |
 
 | `before` returns | Effect |
 | --- | --- |
-| `LoopFlow::Continue` | The entity ticks, once every other mod's slot also continues. |
+| `LoopFlow::Continue` | The entity can tick once every other mod's slot also continues and the entry still has a valid ticker. |
 | `LoopFlow::Skip` | The entity does not tick this tick, and no `after` runs for it. |
 | `LoopFlow::Stop` | No further entity ticks this tick. The work after the loop runs, such as shulker box lids. |
 
@@ -153,31 +157,33 @@ Its saved data is `entity.nbt`, its item slots `entity.items` and its menu data 
 - Within one entry, every slot's `before` gets the same cursor: if an earlier slot replaced the entity and
   continued, a later slot's `before` sees the `kind` and type from before that edit (the loop then
   rechecks and skips the replaced entity, so it doesn't tick as the old one).
-- Your slot value is made with `Default` on the loop's first run and kept. There is one per `Game`, the
-  game state of one running server, which ticks every dimension in turn: read `tick.game.dim` to tell them apart.
-- A slot may add, remove or replace block entities. If it removes the visited one, or replaces it with another
-  `kind` or a mod block entity of another type, that one does not tick. One removed later in the list is passed over. One added ticks from the next pass.
+- Your slot value is made with `Default` on the loop's first run and kept. There is one per `ServerGame`, the
+  game state of one running server, which ticks every dimension in turn: read `tick.game.common.dim` (or `tick.game.dim`) to tell them apart.
+- A slot may add, remove or replace block entities. If it removes the visited one, replaces it with another
+  `kind` or a mod block entity of another type, or leaves a mod block entity on an incompatible block,
+  its tick and all `after` calls for that visit are skipped. One removed later in the list is passed over.
+  One added ticks from the next pass.
 - Calling `tick.game.tick_block_entities()` from inside a slot runs the game's own loop, without any slots,
   as a whole pass.
 - A panic in a slot is reported naming your mod and the loop: `in native mod <id>, hook loop
-  block_entities.tick, part <id>::<Type>`. The panic unwinds the call. Subsequent calls on that `Game` run the loop without any mod's slots.
+  block_entities.tick, part <id>::<Type>`. The panic unwinds the call. Subsequent calls on that `ServerGame` run the loop without any mod's slots.
 
 ## Mixins on the loop
 
-The loop's entry is `horizon_client::game::block_entity_ticks::Game<'_>::tick_block_entities`. A `HEAD` or
-`RETURN` mixin and an `[[inject]]` listener on it run around the loop. To change a place inside the loop,
+The loop's entry is `sunrise_gameplay::game::server_side::block_entity_ticks::ServerGame<'_>::tick_block_entities`. A `HEAD` or
+`RETURN` mixin on it runs around the loop. To change a place inside the loop,
 target the loop's body, `…::tick_block_entities_with`. Such a mixin does not apply when the loop runs
-without slots, from inside a slot or after a panic.
+without slots, from inside a slot or after a panic. See [Moving a native mod to the gameplay crates](../../how-to/native-mods/17-moving-to-the-gameplay-crates.md) when updating native targets from the single-crate layout.
 
 ## Errors
 
 | Code | Message | Fix |
 | --- | --- | --- |
-| `E_LOOP_WASM` | `<mod>:<row>: <loop>: [[native.loop]] compiles game code; only native mods can fill a loop` | Build the mod native. |
 | `E_LOOP_INVALID` | `<mod>:<row>: invalid loop; name a published loop of the game, such as block_entities.tick` | Name the loop. |
 | | `… invalid helper; name a Rust file under src/ in this package` | Put the helper under `src/`, ending in `.rs`. |
 | | `… invalid with; name the slot type the helper defines` | Write the type's name, a plain identifier. |
-| `E_LOOP_UNKNOWN` | ``<mod>:<row>: the game publishes no loop `<loop>`; its loops: block_entities.tick`` | Use a listed loop. |
+| `E_MIXIN_INDEX` | The build's `loops.json` is missing, invalid or from another build | Fetch the SDK for the build again. |
+| `E_LOOP_UNKNOWN` | ``<mod>:<row>: the game publishes no loop `<loop>`; its loops: block_entities.tick`` | Use a loop in the SDK's catalog. |
 | `E_LOOP_HELPER` | `<entry>: <mod>:<row>: its helper: <parse error>`, or `with: <parse error>` | Fix the Rust error shown. |
 | `E_LOOP_ENTRY_REPLACED` | `<mod>:<row>: the <KIND> mixin on <target> would replace or bypass the published loop …; only HEAD and RETURN mixins compose with it` | On the entry, use `HEAD` or `RETURN`. Never `OVERWRITE` the body. |
 

@@ -1,0 +1,3 @@
+ids = ["method:FeatureContext::seed", "method:FeatureContext::dimension"]
+why = "A feature reads the world seed (WorldGenLevel.getSeed) and the id of the level it decorates or is placed in (WorldGenLevel.getLevel().dimension()) from its FeatureContext, on the worldgen worker, so a layout can be keyed to the seed and a grid cell and a feature can differ per dimension. None where the level gives neither."
+migrate = "Nothing to change for a FeatureType. A type implementing FeatureContext itself (a test double) adds seed and dimension."

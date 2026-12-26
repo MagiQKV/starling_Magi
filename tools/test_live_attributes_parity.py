@@ -10,12 +10,11 @@ import random
 import struct
 import subprocess
 
-try:
-    from . import lab, test_rust_parity as base, test_entity_attribute_parity as entity_base
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import test_entity_attribute_parity as entity_base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_entity_attribute_parity as entity_base
 
 
 def corpus(catalog):
@@ -25,7 +24,7 @@ def corpus(catalog):
         return struct.pack('>d', float(value)).hex()
 
     def op(mode, attribute=0, **kwargs):
-        result = dict(mode=mode, attribute=attribute, id='horizon:a', amount=bits(.125),
+        result = dict(mode=mode, attribute=attribute, id='sunrise:a', amount=bits(.125),
                       operation=0, base=bits(7), amplifier=0)
         result.update(kwargs)
         return result
@@ -79,7 +78,7 @@ def corpus(catalog):
                                      'permanent', 'update', 'remove', 'clear', 'value', 'base', 'modifier',
                                      'has_modifier', 'reset', 'ack_update', 'ack_sync', 'clear_updates', 'clear_sync']),
                           rng.randrange(-1, count), operation=rng.randrange(3),
-                          id=rng.choice(['horizon:a', 'horizon:b', 'horizon:c']),
+                          id=rng.choice(['sunrise:a', 'sunrise:b', 'sunrise:c']),
                           amount=bits(rng.choice(values)), base=bits(rng.choice(values)),
                           amplifier=rng.choice(amplifiers)))
         yield dict(entity=entity, ops=ops)
@@ -96,15 +95,15 @@ def main():
     if args.prepare:
         lab.prepare()
     lock, jars, libraries = base.verify_artifacts()
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaLiveAttributesOracle.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaLiveAttributesOracle.java'
     helper = oracle.with_name('VanillaEntityAttributeOracle.java')
     sources = [oracle, helper, Path(__file__), lab.ROOT / 'tools/test_entity_attribute_parity.py',
                lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'tools/lab.py',
                lab.ROOT / 'Cargo.toml', lab.ROOT / 'Cargo.lock',
-               lab.ROOT / 'crates/horizon-core/Cargo.toml', lab.ROOT / 'crates/horizon-world/Cargo.toml',
-               *sorted((lab.ROOT / 'crates/horizon-core/src').rglob('*.rs')),
-               *sorted((lab.ROOT / 'crates/horizon-world/src').rglob('*.rs')),
-               lab.ROOT / 'crates/horizon-world/examples/probe/live_attributes_fixture.rs']
+               lab.ROOT / 'crates/sunrise-core/Cargo.toml', lab.ROOT / 'crates/sunrise-world/Cargo.toml',
+               *sorted((lab.ROOT / 'crates/sunrise-core/src').rglob('*.rs')),
+               *sorted((lab.ROOT / 'crates/sunrise-world/src').rglob('*.rs')),
+               lab.ROOT / 'crates/sunrise-world/examples/probe/live_attributes_fixture.rs']
     tested_sources = base.source_hashes(sources)
     classes = build / 'classes'
     classes.mkdir(exist_ok=True)
@@ -114,12 +113,12 @@ def main():
             base.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT)
 
     dependency_path = os.pathsep.join(map(str, libraries))
-    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/horizon/src/test/java'), '-cp',
+    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/sunrise/src/test/java'), '-cp',
          str(jars['server']) + os.pathsep + dependency_path, '-d', classes, oracle, helper], 'compile-java')
 
     def java(side, mode):
         run(['java', '-Xmx512M', '-cp', os.pathsep.join([str(classes), str(jars[side]), dependency_path]),
-             'dev.horizonlab.parity.VanillaLiveAttributesOracle', mode, build], mode)
+             'dev.sunriselab.parity.VanillaLiveAttributesOracle', mode, build], mode)
 
     for side in jars:
         java(side, 'export-' + side)
@@ -132,7 +131,7 @@ def main():
     inputs.write_text(''.join(json.dumps(row, separators=(',', ':')) + '\n' for row in fixtures), encoding='utf-8')
     fixture_paths = [inputs, build / 'catalog.json', build / 'catalog-client.json', build / 'catalog-server.json']
     tested_fixtures = base.source_hashes(fixture_paths)
-    run(['cargo', 'build', '--release', '-p', 'horizon-world', '--example', 'world_probe'], 'compile-rust')
+    run(['cargo', 'build', '--release', '-p', 'sunrise-world', '--example', 'world_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'release/examples' / ('world_probe.exe' if os.name=='nt' else 'world_probe')
     references = []

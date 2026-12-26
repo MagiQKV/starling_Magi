@@ -24,7 +24,11 @@ import shutil
 import subprocess
 import sys
 
-import lab
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab
 
 COMMANDS = {
     "classes": ("search-android-classes", ["query"]),
@@ -45,7 +49,7 @@ def target(game_dir, name):
     """REA admits JADX targets by their .apk name; JADX reads the class files either way."""
     source = game_dir / "jars" / f"{name}.jar"
     if not source.exists():
-        raise SystemExit(f"{source} is missing; run cargo run --release -p horizon-prepare -- --prepare")
+        raise SystemExit(f"{source} is missing; run cargo run --release -p sunrise-prepare -- --prepare")
     copy = lab.LOCAL / "rea" / f"{name}-{lab.digest(source, 'sha256')[:16]}.apk"
     if not copy.exists():
         copy.parent.mkdir(parents=True, exist_ok=True)

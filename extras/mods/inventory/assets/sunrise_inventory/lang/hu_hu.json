@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks vezérlők",
+  "sunrise_inventory.category.sorting": "Rendező gombok",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks vezérlők",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "A jobb oldali húzás résenként egyet helyez el, a bal húzás a megtartott elemet gyűjti össze, a Shift + balra húzás pedig minden helyet mozgat.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "A görgő mozgatja az elemeket",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Le a nyílás egyik elemét a másik oldalra küldi, a felfelé pedig egyet vissza.",
+  "sunrise_inventory.setting.sort": "Rendező gombok",
+  "sunrise_inventory.setting.sort.tooltip": "Rendezi a leltárt, ládákat, hordókat, ender ládákat és shulker dobozokat kreatív lapok sorrendjében, egyesíti a halmokat.",
+  "sunrise_inventory.setting.sort_key": "Rendezési kulcs",
+  "sunrise_inventory.setting.sort_key.tooltip": "A kurzor alatti részt rendezi. Kattintson, majd nyomjon meg egy billentyűt; A menekülés feloldja."
+}

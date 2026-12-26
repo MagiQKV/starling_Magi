@@ -8,7 +8,7 @@ them. `minecraft:map_cloning` is a `crafting_transmute` recipe whose `material_c
 `minecraft:dyed` slot demo and a `crafting_imbue` recipe a 3×3 `with_any_potion` display; both have
 their own grant and removal steps here.
 
-A real network player (LocatorBarClient) joins a dedicated server (vanilla, then Horizon) with the
+A real network player (LocatorBarClient) joins a dedicated server (vanilla, then Sunrise) with the
 menu recorder on: every recipe book Add and Remove packet is kept with its raw payload and its fields as
 vanilla's own codec decodes them (the client refuses a payload with bytes left over). With the recipe book
 emptied, the player is given `minecraft:crafting_table` (an ordinary shaped recipe, the positive), then
@@ -25,9 +25,12 @@ import json
 from pathlib import Path
 import zipfile
 
-import anvil_dump as nbt
-import test_locator_bar_parity as net
-from test_disconnect_crafting_parity import generate, wait_new
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import anvil_dump as nbt, test_locator_bar_parity as net
+from tools.test_disconnect_crafting_parity import generate, wait_new
 
 PLAYER = 'Bob'
 STEPS = [
@@ -157,9 +160,9 @@ def main():
     net.PROPERTIES['force-gamemode'] = 'false'
     lock, build, java, native, client = net.sides('recipe-book-variants-parity',
                                                  args.binary.resolve() if args.binary else None)
-    import test_rust_parity as base
+    from tools import test_rust_parity as base
     _, jars, _ = base.verify_artifacts()
-    admitted = recipe_bytes(jars['server'], net.lab.LOCAL / 'horizon-client/26.3')
+    admitted = recipe_bytes(jars['server'], net.lab.RESOURCES)
     (build / 'recipe-bytes.json').write_text(json.dumps(admitted, indent=2) + '\n')
     assert admitted['java'] == admitted['native'], admitted
     world = build / 'generate/world'

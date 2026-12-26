@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "פקדים של Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "כפתורי מיון",
+  "sunrise_inventory.setting.mouse_tweaks": "פקדים של Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "גרור ימני ממקם אחד בכל משבצת, גרירה שמאלה אוספת את הפריט המוחזק, Shift + גרירה שמאלה מזיזה כל משבצת.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "גלגל גלילה מזיז פריטים",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "למטה שולח פריט אחד מהחריץ לצד השני, למעלה מחזיר אחד.",
+  "sunrise_inventory.setting.sort": "כפתורי מיון",
+  "sunrise_inventory.setting.sort.tooltip": "ממיין את המלאי, השידות, החביות, שידות הקצה ותיבות השולקר לפי סדר כרטיסיות יצירתי, מיזוג ערימות.",
+  "sunrise_inventory.setting.sort_key": "מפתח מיון",
+  "sunrise_inventory.setting.sort_key.tooltip": "ממיין את החלק מתחת לסמן. לחץ ולאחר מכן הקש על מקש; הבריחה משחררת את זה."
+}

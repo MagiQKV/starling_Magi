@@ -7,10 +7,11 @@ import re
 import subprocess
 import tempfile
 
-try:
-    from . import lab, oracle_harness as harness, test_rust_parity as base, integration_env
-except ImportError:
-    import lab, oracle_harness as harness, test_rust_parity as base, integration_env
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness, test_rust_parity as base, integration_env
 
 
 def rows(path):
@@ -29,8 +30,8 @@ def main():
                lab.ROOT / 'Cargo.lock', lab.ROOT / 'tools/oracle_harness.py',
                lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'tools/lab.py',
                lab.ROOT / 'tools/integration_env.py',
-               lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaNativeEntityMovesOracle.java',
-               lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/ParityData.java']
+               lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaNativeEntityMovesOracle.java',
+               lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/ParityData.java']
     sources += sorted((lab.ROOT / 'crates').rglob('*.rs'))
     hashes = base.source_hashes(sources)
     expected = rows(golden)
@@ -43,27 +44,17 @@ def main():
         harness.java_run(build, classes, dependencies, 'VanillaNativeEntityMovesOracle',
                          [fixture, output], side)
         assert rows(output) == expected, f'{side}: committed outcomes differ from vanilla'
-    harness.run_logged(['cargo', 'test', '--locked', '-p', 'horizon-client', '--lib', '--no-run', '--message-format=json'],
-                       build, 'compile-rust', timeout=3600)
-    artifacts = [json.loads(line) for line in (build / 'compile-rust.log').read_text().splitlines()
-                 if line.startswith('{')]
-    executables = {record['executable'] for record in artifacts
-                   if record.get('reason') == 'compiler-artifact' and record.get('executable')
-                   and record.get('profile', {}).get('test')
-                   and record['target']['name'] == 'horizon_client'
-                   and 'lib' in record['target']['kind']}
-    assert len(executables) == 1, executables
-    executable = executables.pop()
-    with tempfile.TemporaryDirectory(prefix='horizon-move-properties-') as scratch:
+    executable = lab.parity_fixtures()
+    with tempfile.TemporaryDirectory(prefix='sunrise-move-properties-') as scratch:
         env = integration_env.game_environment(os.environ, scratch)
-        for key in ('XDG_CACHE_HOME', 'TMPDIR', 'HORIZON_LAUNCHER_TRASH',
-                    'HORIZON_LAUNCHER_CLIPBOARD', 'HORIZON_LAUNCHER_DESKTOP'):
+        for key in ('XDG_CACHE_HOME', 'TMPDIR', 'SUNRISE_LAUNCHER_TRASH',
+                    'SUNRISE_LAUNCHER_CLIPBOARD', 'SUNRISE_LAUNCHER_DESKTOP'):
             directory = Path(scratch) / key
             directory.mkdir()
             env[key] = str(directory)
         with (build / 'rust.log').open('w') as output:
             subprocess.run([executable,
-                            'game::native_entity_moves::tests::move_boundaries_match_vanilla',
+                            'game::server_side::native_entity_moves::tests::move_boundaries_match_vanilla',
                             '--exact', '--test-threads=1', '--nocapture'], cwd=scratch, env=env,
                            stdout=output, stderr=subprocess.STDOUT, check=True, timeout=900)
         text = (build / 'rust.log').read_text()

@@ -1,0 +1,2 @@
+# /place template and the structure block read only the selected, filtered data view (#7103).
+sunrise-client cut_layout::game::server_side::functions::tests::place_template_reads_follow_the_selected_filtered_view lib daily resources

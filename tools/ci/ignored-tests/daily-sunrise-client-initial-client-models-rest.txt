@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::client_side::initial_client_models_tests_client::a_client_start_joins_the_world_rest_worker_before_it_resolves_the_renderers lib daily resources
+sunrise-client cut_layout::game::initial_client_models_tests::title_ticks_join_world_resources_without_the_desktop_model_publication lib daily resources

@@ -10,21 +10,30 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import lab
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness
 
 
 def snapshot_tests(build):
-    """Run the prepared-resource hurt, landing, world lifetime and wire cases."""
-    run = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "horizon-client", "-p", "horizon-client-lib",
-         "--lib", "datapack_damage_", "--", "--include-ignored"],
-        cwd=lab.ROOT, text=True, capture_output=True)
-    output = run.stdout + run.stderr
-    (build / "snapshot-tests.log").write_text(output)
-    if run.returncode:
-        print(output)
-    run.check_returncode()
-    passed = re.findall(r"^test (\S*datapack_damage_\S*) \.\.\. ok$", run.stdout, re.MULTILINE)
+    """Run the prepared-resource hurt, landing, world lifetime and wire cases.
+
+    One Cargo run per package: sunrise-sim's lib test, then the gameplay and sunrise-client fixtures from their own
+    binary (lab.parity_fixtures()), never the sunrise-client lib test, whose rustc a parity runner cannot hold (#4896)."""
+    stdout = ""
+    # Tests that run their cases in child processes (native_entity_refs::tests::run_fresh_cases) pass the
+    # prepared resources down by this variable; the scratch homes keep the runs out of a player's folders.
+    env = lab.game_env(SUNRISE_TEST_RESOURCES=lab.RESOURCES.resolve())
+    # Written out whole: CI's named-harness step finds the lib tests to build first by these literal arguments.
+    for name, command in (
+        ("snapshot-tests-sim",
+         ["cargo", "test", "--locked", "-p", "sunrise-sim", "--lib", "datapack_damage_", "--", "--include-ignored"]),
+        ("snapshot-tests-fixtures", [lab.parity_fixtures(), "datapack_damage_", "--include-ignored"]),
+    ):
+        stdout += oracle_harness.run_tests(command, build, name, timeout=3600, env=env)
+    passed = re.findall(r"^test (\S*datapack_damage_\S*) \.\.\. ok$", stdout, re.MULTILINE)
     expected = {
         "datapack_damage_new_world_drops_a_removed_resource_root_definition",
         "datapack_damage_initial_snapshot_uses_the_prepared_worlds_features",
@@ -37,7 +46,7 @@ def snapshot_tests(build):
         "datapack_damage_lazy_wire_load_caches_after_all_packs_are_removed",
         "datapack_damage_registry_reload_keeps_wire_ids_and_reloads_tags_before_future_join",
     }
-    assert expected <= {name.rsplit("::", 1)[-1] for name in passed}, output
+    assert expected <= {name.rsplit("::", 1)[-1] for name in passed}, f"see {build}/snapshot-tests-*.log"
     return passed
 
 
@@ -69,15 +78,17 @@ def main():
     build = lab.LOCAL / "rust-damage-catalog-parity"
     build.mkdir(parents=True, exist_ok=True)
     (build / "report.json").unlink(missing_ok=True)
-    source = lab.ROOT / "mods/horizon/src/test/java/dev/horizonlab/parity/VanillaDamageCatalogOracle.java"
+    source = lab.ROOT / "mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaDamageCatalogOracle.java"
     sources = [source, Path(__file__).resolve(),
-               lab.ROOT / "crates/horizon-world/examples/damage_catalog_probe.rs",
-               lab.ROOT / "crates/horizon-world/src/damage_source.rs",
-               lab.ROOT / "crates/horizon-world/src/damage_source/resources.rs",
-               lab.ROOT / "crates/horizon-client/src/health/datapack_tests.rs",
-               lab.ROOT / "crates/horizon-client/src/landing.rs",
-               lab.ROOT / "crates/horizon-client/src/lan/data.rs",
-               lab.ROOT / "crates/horizon-client/src/game/network/lan/mod.rs"]
+               lab.ROOT / "crates/sunrise-world/examples/damage_catalog_probe.rs",
+               lab.ROOT / "crates/sunrise-world/src/damage_source.rs",
+               lab.ROOT / "crates/sunrise-world/src/damage_source/resources.rs",
+               lab.ROOT / "crates/sunrise-sim/src/health/datapack_tests.rs",
+               lab.ROOT / "crates/sunrise-sim/src/motion/hurt_tests.rs",
+               lab.ROOT / "crates/sunrise-sim/src/motion.rs",
+               lab.ROOT / "crates/sunrise-sim/src/landing.rs",
+               lab.ROOT / "crates/sunrise-sim/src/lan/data.rs",
+               lab.ROOT / "crates/sunrise-gameplay/src/game/network/lan/mod.rs"]
     hashes = {str(p.relative_to(lab.ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
     libraries = sorted((args.game_dir / "libraries/server").rglob("*.jar"))
     jar = args.game_dir / "jars/server-game.jar"
@@ -106,10 +117,10 @@ def main():
     inputs += "".join(value + "\n" for value in raw)
     (build / "inputs.jsonl").write_text(inputs)
     java = subprocess.run(["java", "-cp", str(build) + os.pathsep + cp,
-                           "dev.horizonlab.parity.VanillaDamageCatalogOracle"], input=inputs, text=True,
+                           "dev.sunriselab.parity.VanillaDamageCatalogOracle"], input=inputs, text=True,
                           capture_output=True, check=True)
     (build / "java.log").write_text(java.stdout + java.stderr)
-    subprocess.run(["cargo", "build", "--offline", "-p", "horizon-world", "--example", "damage_catalog_probe"], cwd=lab.ROOT, check=True)
+    subprocess.run(["cargo", "build", "--offline", "-p", "sunrise-world", "--example", "damage_catalog_probe"], cwd=lab.ROOT, check=True)
     probe = lab.cargo_target() / "debug/examples/damage_catalog_probe"
     rust = subprocess.run([str(probe)], input=inputs, text=True, capture_output=True, check=True)
     (build / "rust.jsonl").write_text(rust.stdout)

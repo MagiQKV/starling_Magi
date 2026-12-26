@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Контроли на Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Копчиња за сортирање",
+  "sunrise_inventory.setting.mouse_tweaks": "Контроли на Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Десно влечете става по еден по слот, влечете лево ја собира ставката што е задржана, Shift + влечење лево го поместува секој слот.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Тркалото за лизгање поместува ставки",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Долу испраќа еден предмет од слотот на другата страна, нагоре враќа еден назад.",
+  "sunrise_inventory.setting.sort": "Копчиња за сортирање",
+  "sunrise_inventory.setting.sort.tooltip": "Ги подредува инвентарот, ковчезите, бурињата, ковчезите и кутиите за шулкер по креативен редослед на јазичиња, спојувајќи ги купиштата.",
+  "sunrise_inventory.setting.sort_key": "Копче за сортирање",
+  "sunrise_inventory.setting.sort_key.tooltip": "Подреди го делот под курсорот. Кликнете, потоа притиснете копче; Бегството го разврзува."
+}

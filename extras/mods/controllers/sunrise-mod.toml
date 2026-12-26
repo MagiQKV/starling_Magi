@@ -1,0 +1,8 @@
+id = "sunrise_controllers"
+name = "Sunrise Controllers"
+version = "0.1.0"
+description = "Gamepad input, DualSense feedback, radial menu, gameplay guide, and on-screen keyboard."
+authors = ["The Sunrise contributors"]
+license = "PolyForm Shield 1.0.0"
+side = "client"
+builtin = true

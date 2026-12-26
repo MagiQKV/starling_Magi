@@ -1,0 +1,3 @@
+# The scoreboard handles' tests that boot a server game (#1218).
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client cut_layout::game::server_side::native_scoreboard::tests::objectives_are_written_synced_saved_and_stale_once_removed lib daily resources

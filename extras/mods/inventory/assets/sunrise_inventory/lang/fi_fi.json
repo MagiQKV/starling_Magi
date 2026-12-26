@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks -ohjaimet",
+  "sunrise_inventory.category.sorting": "Lajittelupainikkeet",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks -ohjaimet",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Oikeanpuoleinen vetäminen asettaa yhden per paikka, vasen vetäminen kokoaa pidetyn kohteen, Vaihto + vasen vetäminen siirtää jokaista paikkaa.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Vierityspyörä siirtää kohteita",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Alas lähettää yhden esineen korttipaikasta toiselle puolelle, ylös tuo yhden takaisin.",
+  "sunrise_inventory.setting.sort": "Lajittelupainikkeet",
+  "sunrise_inventory.setting.sort.tooltip": "Lajittelee varaston, arkut, tynnyrit, ender-arkut ja shulker-laatikot luovaan välilehtijärjestykseen yhdistäen pinot.",
+  "sunrise_inventory.setting.sort_key": "Lajitteluavain",
+  "sunrise_inventory.setting.sort_key.tooltip": "Lajittelee kohdistimen alla olevan osan. Napsauta ja paina sitten näppäintä; Pakeneminen vapauttaa sen."
+}

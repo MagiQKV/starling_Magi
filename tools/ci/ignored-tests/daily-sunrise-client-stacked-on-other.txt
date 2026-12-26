@@ -1,0 +1,18 @@
+# The item_stacked_on_other decision tests use prepared resources. The crafting-table and
+# workstation packet tests also check container_menu refusal during the plain click.
+sunrise-client cut_layout::game::server_side::stacked_on_other_tests_server::a_lan_hub_click_is_decided_the_same_way lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::a_cancelled_handled_click_sets_the_stacks_and_a_bad_stack_refuses_it lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::a_failed_click_undoes_what_the_listener_wrote_and_applies_nothing lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::a_lan_inventory_click_is_decided_the_same_way lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::a_listener_that_panics_after_a_committed_write_is_undone_and_the_next_click_works lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::a_write_to_what_the_click_read_makes_it_stale lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::an_accepted_pickup_is_one_dispatch_and_one_apply lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::an_outer_abort_after_an_applied_click_restores_the_inventory lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::an_outer_abort_after_an_applied_lan_click_restores_the_guest_and_the_container lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::families::a_workstation_menu_decides_the_pickup lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::families::an_outer_abort_restores_the_furnace_with_the_cursor_for_place_and_take lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::families::the_crafting_table_menu_decides_the_pickup lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::families::the_furnace_menu_decides_the_pickup lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::families::the_mount_menu_decides_the_pickup lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::families::the_trading_menu_decides_the_pickup lib daily resources
+sunrise-gameplay game::stacked_on_other_tests::without_a_listener_the_click_is_plain_and_nothing_is_decided lib daily resources

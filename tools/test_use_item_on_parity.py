@@ -19,6 +19,20 @@ click that uses one is.
 Dragon eggs, which a click moves somewhere else nearby
 (`DragonEggBlock.useWithoutItem`).
 
+Redstone ore, lit or not, deepslate or not (`RedStoneOreBlock.useItemOn`): the
+click lights it (`interact`'s `setBlockAndUpdate`, which can break a plant
+standing on it), then answers PASS only to a `BlockItem` whose
+`new BlockPlaceContext(...).canPlace()` holds and SUCCESS to everything else.
+Those cases also print the hand whose click ended `startUseItem` and whether it
+failed (`ended`): a SUCCESS and a PASS whose `BlockItem.place` then fails leave
+the same level behind, so that line is the only trace of the gate's answer.
+
+Command blocks placed from an item with or without block entity data (Ctrl +
+Pick Block, /give) by a game master in Creative (`GameMasterBlockItem`), or by a
+player who may not place them: the block's loaded and placed flags and the
+block ticks left pending (an automatic block's first tick,
+`CommandBlockEntity.setAutomatic`).
+
 Every case has a block at the origin, something above it, and a player three
 blocks south, survival or creative, hungry or full, sneaking or not, who
 right-clicks the top face of the origin (for pumpkins, any face, turned any
@@ -44,24 +58,24 @@ in such beds wake up from some yaw (`Villager.stopSleeping`: the same search for
 a villager's box, with shelves among the blocks around, #9502). Beds and straw
 beds clicked (head or foot, whole or broken) in the Nether and the End blow up
 or fall apart (`AbstractBedBlock.useWithoutItem` under the dimension's
-`bed_rule`: `BedBlock.destroyOnUse`, `StrawBedBlock.destroyBed`). Horizon runs
+`bed_rule`: `BedBlock.destroyOnUse`, `StrawBedBlock.destroyBed`). Sunrise runs
 `use_item_as_player` on that hit in a headless game
-(`HORIZON_DISPENSE_FIXTURE`). Both print block changes, dropped items, level
+(`SUNRISE_DISPENSE_FIXTURE`). Both print block changes, dropped items, level
 events, sounds, game events, the used statistic, the held stack, the item the
-player started using, spawners' next spawn data, potentials and delay, the
+player started using, spawners' next spawn data, potentials and delay, command
+blocks' flags, the block ticks pending for the cases that ask, the
 off hand's stack,
 player's respawn point, system messages and the level random afterwards.
 """
 import json
 import os
 import random
-try:
-    from . import block_update_harness as h, lab, test_dispenser_parity as d, test_rust_parity as base
-except ImportError:
-    import block_update_harness as h
-    import lab
-    import test_dispenser_parity as d
-    import test_rust_parity as base
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import block_update_harness as h, lab, test_dispenser_parity as d, test_rust_parity as base
 
 # Blocks the item is used on: the supports of the planted blocks and others.
 GROUNDS = ['grass_block', 'dirt', 'coarse_dirt', 'podzol', 'rooted_dirt', 'moss_block', 'pale_moss_block', 'mud',
@@ -341,7 +355,7 @@ def statue_case(rng, states, case):
              'copper_golem_statue']
     if statue != 'copper_golem_statue':
         # An axe scrapes or unwaxes the others; on the unaffected one it brings the golem back
-        # (`CopperGolemStatueBlockEntity.removeStatue`), which Horizon does not do yet.
+        # (`CopperGolemStatueBlockEntity.removeStatue`), which Sunrise does not do yet.
         items.append('iron_axe')
     item = rng.choice(items)
     use = {'item': '-' if item == '-' else d_plain(item, rng.choice([1, 16])), 'creative': rng.random() < 0.2,
@@ -974,6 +988,99 @@ def placement_cases(facts, count, seed):
         yield case
 
 
+# Redstone ore clicks (`RedStoneOreBlock.useItemOn`). The face clicked and the block beside it,
+# which `BlockPlaceContext.canPlace` reads after the ore is lit.
+ORE_FACES = {'up': (0, 1, 0), 'down': (0, -1, 0), 'north': (0, 0, -1), 'south': (0, 0, 1),
+             'west': (-1, 0, 0), 'east': (1, 0, 0)}
+ORE_BESIDE = ['air', 'air', 'air', 'stone', 'glass', 'short_grass', 'short_grass', 'fern', 'oak_slab', 'oak_slab',
+              'snow', 'white_candle', 'water']
+ORE_ITEMS = ['cobblestone', 'cobblestone', 'stone', 'short_grass', 'fern', 'oak_slab', 'oak_slab', 'sweet_berries',
+             'glow_berries', 'redstone', 'torch', 'snow', 'white_candle', 'stick', 'apple', '-']
+
+
+def ore_case(states, cells, item, face='up', **use):
+    """A click on the redstone ore at the origin's `face` holding `item` (or nothing: '-'),
+    printing which hand ended the click and how."""
+    use = {'item': '-' if item == '-' else d.plain(item, use.pop('count', 2)), 'creative': False,
+           'sneaking': False, 'food': 20, 'face': face, 'result': True, **use}
+    return {**h.environment(random.Random(f'ore {item} {face}')), 'pos': [0, 0, 0], 'cells': cells,
+            'items': [], 'mode': 'dispense', 'use_item': use}
+
+
+def redstone_ore_named_cases(facts):
+    """The redstone ore gate's cases, every run: a free spot and a blocked one, short grass
+    into short grass (which it cannot replace) and an oak slab into a bottom slab (which it
+    merges into), a non-block item, a block item named apart from its block (`redstone`) and an
+    empty hand, and grass standing on the ore, which lighting the ore breaks before the gate
+    reads the spot above."""
+    states = d.States(facts)
+    ore = [0, 0, 0, states.get('redstone_ore', lit='false')]
+    deep = [0, 0, 0, states.get('deepslate_redstone_ore', lit='false')]
+
+    def above(name, **props):
+        return [0, 1, 0, states.get(name, **props)]
+    # Short grass beside the ore on dirt, clicked on the ore's east face: it survives the
+    # ore lighting, so `canPlace` reads it.
+    grounded = [[1, 0, 0, states.get('short_grass')], [1, -1, 0, states.get('dirt')]]
+    bottom = dict(type='bottom', waterlogged='false')
+    yield ore_case(states, [ore], 'cobblestone')
+    yield ore_case(states, [ore, above('stone')], 'cobblestone')
+    yield ore_case(states, [ore, above('stone')], 'cobblestone', creative=True)
+    yield ore_case(states, [deep, above('stone')], 'sweet_berries', food=6)
+    yield ore_case(states, [ore, *grounded], 'short_grass', 'east')
+    yield ore_case(states, [ore, *grounded], 'cobblestone', 'east')
+    yield ore_case(states, [ore, above('oak_slab', **bottom)], 'oak_slab')
+    yield ore_case(states, [ore, above('oak_slab', **bottom)], 'cobblestone')
+    yield ore_case(states, [ore, above('short_grass')], 'short_grass')
+    yield ore_case(states, [ore, above('short_grass')], 'cobblestone')
+    yield ore_case(states, [ore], 'stick')
+    yield ore_case(states, [ore], 'redstone')
+    yield ore_case(states, [ore], '-')
+    yield ore_case(states, [[0, 0, 0, states.get('redstone_ore', lit='true')], above('stone')], 'cobblestone')
+    # Sneaking with something in hand skips the ore's own use: the block goes straight to placement.
+    yield ore_case(states, [ore, above('stone')], 'cobblestone', sneaking=True)
+
+
+def redstone_ore_case(rng, states, case):
+    """A redstone ore clicked on any face with something, or nothing, beside it."""
+    name = rng.choice(['redstone_ore', 'redstone_ore', 'deepslate_redstone_ore'])
+    cells = [[0, 0, 0, states.get(name, lit=rng.choice(['false', 'false', 'true']))]]
+    face = rng.choice(['up', 'up', 'up', 'down', 'north', 'south', 'west', 'east'])
+    at = ORE_FACES[face]
+    beside = rng.choice(ORE_BESIDE)
+    if beside != 'air':
+        varied = beside in ('oak_slab', 'snow', 'white_candle', 'water')
+        cells.append([*at, states.any(rng, beside) if varied else states.get(beside)])
+        below = (at[0], at[1] - 1, at[2])
+        if beside in ('short_grass', 'fern') and below != (0, 0, 0) and rng.random() < 0.6:
+            # Ground the plant keeps standing on when the ore lights.
+            cells.append([*below, states.get(rng.choice(['dirt', 'grass_block', 'stone']))])
+    item = rng.choice(ORE_ITEMS)
+    use = {'item': '-' if item == '-' else d.plain(item, rng.choice([1, 2, 16])),
+           'creative': rng.random() < 0.2, 'sneaking': rng.random() < 0.15,
+           'food': rng.choice([20, 20, 6]), 'face': face, 'result': True}
+    if rng.random() < 0.2:
+        # The item in the off hand, something else or nothing in the main hand.
+        main = rng.choice(['-', 'stick', 'cobblestone'])
+        use.update(offhand=use['item'], item='-' if main == '-' else d.plain(main, 1))
+    case['use_item'] = use
+    case['cells'] = cells
+
+
+def redstone_ore_cases(facts, count, seed):
+    """`redstone_ore_case`s, from a stream of their own so the other cases stay as they were."""
+    rng = random.Random(f'ore {seed}')
+    states = d.States(facts)
+    for _ in range(count):
+        case = {**h.environment(rng), 'pos': [0, 0, 0]}
+        case.pop('raining', None)
+        case.pop('thundering', None)
+        redstone_ore_case(rng, states, case)
+        case['items'] = []
+        case['mode'] = 'dispense'
+        yield case
+
+
 def forced_respawn_cases(facts):
     """Non-bed forced points: Block.isPossibleToRespawnInThis at feet and head.
 
@@ -988,6 +1095,49 @@ def forced_respawn_cases(facts):
             yield {**h.environment(random.Random(10044)), 'pos': [0, 0, 0],
                    'cells': cells, 'items': [], 'mode': 'dispense',
                    'respawn_at': {'forced': True, 'consume': False, 'yaw': 37.0}}
+
+
+COMMAND_BLOCKS = ['command_block', 'repeating_command_block', 'chain_command_block']
+# The block entity data an item carries (Ctrl + Pick Block, /give), or none.
+COMMAND_DATA = [None, 'auto:1b', 'auto:1b,Command:"say hi"', 'auto:1b,powered:1b', 'auto:0b', 'Command:"say hi"',
+                'auto:1b,conditionMet:1b,TrackOutput:0b']
+
+
+def command_block_cases(facts):
+    """Command blocks placed from an item with or without `minecraft:block_entity_data`, on stone or
+    on a redstone block that powers them, conditional or not. `BlockItem.updateCustomBlockEntityTag`
+    loads the data (`CommandBlockEntity.loadAdditional`, whose `setAutomatic` schedules the first
+    tick of a block that turns automatic while unpowered, chains aside); `CommandBlock.setPlacedBy`
+    then applies the defaults to an item without data and powers the block from its neighbours
+    (`setPoweredAndUpdate`). Each case prints the block's flags and the block ticks left pending.
+    A player who is not a game master, or not in Creative, places nothing
+    (`GameMasterBlockItem.getPlacementState`)."""
+    rng = random.Random('command blocks')
+    states = d.States(facts)
+
+    def case(block, data, ground, conditional, creative=True, game_master=True):
+        components = []
+        if data is not None:
+            components.append('"minecraft:block_entity_data":{id:"minecraft:command_block",%s}' % data)
+        if conditional:
+            components.append('"minecraft:block_state":{conditional:"true"}')
+        patch = ',components:{%s}' % ','.join(components) if components else ''
+        out = {**h.environment(rng), 'pos': [0, 0, 0], 'cells': [[0, 0, 0, states.get(ground)]],
+               'items': [], 'mode': 'dispense', 'pending': True,
+               'use_item': {'item': '{id:"minecraft:%s",count:1%s}' % (block, patch), 'creative': creative,
+                            'sneaking': False, 'food': 20, 'game_master': game_master}}
+        out.pop('raining', None)
+        out.pop('thundering', None)
+        return out
+
+    for block in COMMAND_BLOCKS:
+        for data in COMMAND_DATA:
+            for ground in ('stone', 'redstone_block'):
+                for conditional in (False, True):
+                    yield case(block, data, ground, conditional)
+        # Not in Creative, or not a game master: nothing placed, nothing scheduled.
+        for creative, game_master in ((False, True), (True, False)):
+            yield case(block, 'auto:1b', 'stone', False, creative, game_master)
 
 
 def d_plain(item, count):
@@ -1016,26 +1166,28 @@ def main():
         args.count = 4000
     lock, jars, libraries = base.verify_artifacts()
     facts = h.load_facts()
-    resources = lab.LOCAL / 'horizon-client' / lock['minecraft']['version']
+    resources = lab.LOCAL / 'sunrise-client' / lock['minecraft']['version']
     work = lab.LOCAL / 'use-item-on-parity'
     work.mkdir(parents=True, exist_ok=True)
     all_cases = [*cases(facts, args.count, args.seed, not args.no_transformers),
                  *wake_cases(facts, max(args.count // 10, 1), args.seed),
                  *used_stat_cases(facts, max(args.count // 10, 1), args.seed),
-                 *placement_cases(facts, max(args.count // 10, 1), args.seed), *forced_respawn_cases(facts)]
+                 *placement_cases(facts, max(args.count // 10, 1), args.seed), *forced_respawn_cases(facts),
+                 *command_block_cases(facts),
+                 *redstone_ore_named_cases(facts), *redstone_ore_cases(facts, max(args.count // 20, 1), args.seed)]
     (work / 'cases.jsonl').write_text(''.join(json.dumps(case) + '\n' for case in all_cases))
     classes = work / 'classes'
     classes.mkdir(exist_ok=True)
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
-    java_root = lab.ROOT / 'mods/horizon/src/test/java'
+    java_root = lab.ROOT / 'mods/sunrise/src/test/java'
     d.run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none', '-sourcepath', str(java_root), '-nowarn',
-           '-cp', dependencies, '-d', str(classes), str(java_root / 'dev/horizonlab/parity/VanillaDispenserOracle.java')])
-    d.run(['java', '-Xmx3G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaDispenserOracle',
+           '-cp', dependencies, '-d', str(classes), str(java_root / 'dev/sunriselab/parity/VanillaDispenserOracle.java')])
+    d.run(['java', '-Xmx3G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.sunriselab.parity.VanillaDispenserOracle',
            str(resources), str(work / 'cases.jsonl'), str(work / 'native.txt')])
-    d.run(['cargo', 'build', '-q', '--profile', 'fast', '-p', 'horizon-game', '--bin', 'horizon-client'], cwd=lab.ROOT,
+    d.run(['cargo', 'build', '-q', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client', *lab.VANILLA_GAME], cwd=lab.ROOT,
           env={**os.environ, 'CARGO_BUILD_JOBS': os.environ.get('CARGO_BUILD_JOBS', '3')})
-    d.run([str(lab.cargo_target() / 'fast/horizon-client'), '--resources', str(resources)], cwd=work,
-          env=lab.game_env(HORIZON_DISPENSE_FIXTURE=f'{work / "cases.jsonl"},{work / "rust.txt"}'))
+    d.run([str(lab.cargo_target() / 'fast/sunrise-client'), '--resources', str(resources)], cwd=work,
+          env=lab.game_env(SUNRISE_DISPENSE_FIXTURE=f'{work / "cases.jsonl"},{work / "rust.txt"}'))
     ignore = tuple(prefix + ' ' for prefix in args.ignore.split(',') if prefix) + ('D ',)
     native = h.split_cases((work / 'native.txt').read_text(), ignore)
     rust = h.split_cases((work / 'rust.txt').read_text(), ignore)

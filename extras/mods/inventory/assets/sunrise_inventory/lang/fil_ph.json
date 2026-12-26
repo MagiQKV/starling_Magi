@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mga kontrol ng Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Mga pindutan ng pag-uri-uriin",
+  "sunrise_inventory.setting.mouse_tweaks": "Mga kontrol ng Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Ang right-drag ay naglalagay ng isa sa bawat slot, ang left-drag ay kumukuha ng hawak na item, Shift + left-drag ang gumagalaw sa bawat slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Gumagalaw ang scroll wheel ng mga item",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Ang Down ay nagpapadala ng isang item ng slot sa kabilang panig, ang pataas ay nagbabalik ng isa.",
+  "sunrise_inventory.setting.sort": "Mga pindutan ng pag-uri-uriin",
+  "sunrise_inventory.setting.sort.tooltip": "Pinag-uuri-uri ang imbentaryo, mga chest, barrel, ender chest at shulker box sa malikhaing pagkakasunud-sunod ng tab, pinagsasama-sama ang mga stack.",
+  "sunrise_inventory.setting.sort_key": "Susi ng pag-uri-uriin",
+  "sunrise_inventory.setting.sort_key.tooltip": "Pinagbukud-bukod ang bahagi sa ilalim ng cursor. Mag-click, pagkatapos ay pindutin ang isang key; Tinatanggal ito ng pagtakas."
+}

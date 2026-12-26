@@ -1,0 +1,1 @@
+sunrise-client-gameplay game::client_side::gui_entity::tests::the_local_player_on_a_screen_wears_and_holds_its_equipment lib daily game-boot

@@ -6,7 +6,7 @@ that hits a young wind charge doesn't turn it (`Projectile.onRedirectProjectile`
 and its acceleration power. An older one turns, and `AbstractHurtingProjectile.onDeflection` by an attack gives it
 0.1 acceleration power. A breeze's wind charge has no such wait.
 
-A vanilla dedicated server and Horizon's each load a copy of one flat world vanilla generated first. Ticking is
+A vanilla dedicated server and Sunrise's each load a copy of one flat world vanilla generated first. Ticking is
 frozen. In one lane a wind charge with no acceleration, drifting 0.05 a tick east, ticks six times first; then a
 second one is summoned in the next lane, and an arrow falling at 0.2 a tick is summoned over each, just above its
 box. The arrows reach the charges on the next tick. After every step each charge's exact Pos and Motion are read.
@@ -17,12 +17,12 @@ import re
 import sys
 import time
 
-try:
-    from . import test_locator_bar_parity as locator
-    from .test_dedicated_server_parity import Server
-except ImportError:
-    import test_locator_bar_parity as locator
-    from test_dedicated_server_parity import Server
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
+from tools.test_dedicated_server_parity import Server
 
 NAME = 'wind-charge-no-deflect-ticks-parity'
 OLD = 6
@@ -103,17 +103,17 @@ def proves(vanilla):
 
 
 def main():
-    lock, build, vanilla_server, horizon_server, _client = locator.sides(NAME)
+    lock, build, vanilla_server, sunrise_server, _client = locator.sides(NAME)
     world = locator.generate_world(vanilla_server, build)
     vanilla = run('vanilla', vanilla_server, world, build)
     (build / 'vanilla.txt').write_text('\n'.join(vanilla) + '\n', encoding='utf-8')
     why = proves(vanilla)
     if why:
         raise AssertionError(f'vanilla is no proof: {why}:\n' + '\n'.join(vanilla))
-    horizon = run('horizon', horizon_server, world, build)
-    (build / 'horizon.txt').write_text('\n'.join(horizon) + '\n', encoding='utf-8')
-    if vanilla != horizon:
-        differ = [f'- {v}\n+ {h}' for v, h in zip(vanilla, horizon) if v != h]
+    sunrise = run('sunrise', sunrise_server, world, build)
+    (build / 'sunrise.txt').write_text('\n'.join(sunrise) + '\n', encoding='utf-8')
+    if vanilla != sunrise:
+        differ = [f'- {v}\n+ {h}' for v, h in zip(vanilla, sunrise) if v != h]
         raise AssertionError(f'{len(differ)} lines differ from vanilla:\n' + '\n'.join(differ[:20]))
     print(f'wind charge no deflect ticks: {len(vanilla)} lines identical')
 

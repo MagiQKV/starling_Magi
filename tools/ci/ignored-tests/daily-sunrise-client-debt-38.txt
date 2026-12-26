@@ -1,0 +1,9 @@
+sunrise-client cut_layout::game::server_side::creatures_server::pending_birth_tests::panicking_spawn_listeners_lose_cancellation_but_keep_direct_child_edits lib daily game-boot
+sunrise-client cut_layout::game::creatures::pending_birth_tests::a_noop_birth_listener_leaves_goal_position_age_and_random_unchanged lib daily game-boot
+sunrise-gameplay game::server_side::natural_spawning::tests::resuming_the_natural_spawn_pass_keeps_the_constructor_streams lib daily child-process
+sunrise-client cut_layout::game::creatures::pending_birth_tests::split_and_detached_construction_precede_admission lib daily child-process
+sunrise-client cut_layout::game::creatures::pending_birth_tests::split_listener_can_remove_the_live_parents_oozing lib daily child-process
+sunrise-client cut_layout::game::creatures::pending_birth_tests::baby_spawn_resolves_the_partners_feeder_when_the_first_left lib daily child-process
+sunrise-gameplay game::server_side::natural_spawning::tests::configured_spawner_lends_and_finalizes_its_loaded_body lib daily child-process
+sunrise-gameplay game::server_side::natural_spawning::tests::natural_admission_publishes_primary_and_passenger_constructor_uuids lib daily child-process
+sunrise-gameplay game::server_side::natural_spawning::tests::entity_parts_answer_the_spawn_cluster_size lib daily child-process

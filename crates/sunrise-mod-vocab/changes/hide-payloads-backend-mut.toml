@@ -1,0 +1,3 @@
+ids = ["trait:prelude::PayloadsBackendMut"]
+why = "Hides PayloadsBackendMut with #[doc(hidden)] (#6766), matching every other handle-backend trait in crates/sunrise-mod-vocab/src/host/ so handle backends stay out of the public mod API surface and rustdoc. Enforces the rule in sunrise-mod-api-gen so future handle backends cannot leak into the surface."
+migrate = "Call PlayerRef::send_payload and PlayerRef::send_bundled_payloads instead of calling PayloadsBackendMut methods directly."

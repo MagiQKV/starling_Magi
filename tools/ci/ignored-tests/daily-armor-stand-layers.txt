@@ -1,0 +1,2 @@
+# PACKAGE TEST TARGET daily REASON
+sunrise-client-gameplay game::client_side::armor_stands_client::setup_anim_tests::armor_stand_entity_layer_replaces_hidden_armor_slot_once_while_ordinary_armor_draws_once lib daily resources

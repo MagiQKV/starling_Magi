@@ -17,7 +17,7 @@ import android.view.WindowMetrics;
 @SuppressWarnings("deprecation")
 final class DisplayPreferences {
     private final StarlingActivity activity;
-    private final OrientationEventListener sensor;
+    private OrientationEventListener sensor;
     private final int defaultGravity;
     private int cutout, orientations, rotation, aspectWidth, aspectHeight;
     private int sensorSide = -1;
@@ -30,6 +30,14 @@ final class DisplayPreferences {
     DisplayPreferences(StarlingActivity activity) {
         this.activity = activity;
         defaultGravity = activity.getWindow().getAttributes().gravity;
+    }
+
+    /**
+     * Made the first time the rotation follows it: it lists the device's sensors, and a Galaxy Tab
+     * A8 has one whose name Android aborts a debuggable app (a Preview) over, at every start (#1311).
+     */
+    private OrientationEventListener sensor() {
+        if (sensor != null) return sensor;
         sensor = new OrientationEventListener(activity) {
             @Override
             public void onOrientationChanged(int degrees) {
@@ -47,6 +55,7 @@ final class DisplayPreferences {
                 request(fixed(landscape, !reversed));
             }
         };
+        return sensor;
     }
 
     void set(int cutout, int orientations, int rotation, int width, int height) {
@@ -93,8 +102,11 @@ final class DisplayPreferences {
 
     void listen(boolean active) {
         resumed = active;
-        if (active && rotation == 1 && sensor.canDetectOrientation()) sensor.enable();
-        else sensor.disable();
+        if (active && rotation == 1) {
+            if (sensor().canDetectOrientation()) sensor().enable();
+        } else if (sensor != null) {
+            sensor.disable();
+        }
     }
 
     void layout() {

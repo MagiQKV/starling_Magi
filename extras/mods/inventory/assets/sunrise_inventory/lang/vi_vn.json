@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Điều khiển tinh chỉnh chuột",
+  "sunrise_inventory.category.sorting": "Nút sắp xếp",
+  "sunrise_inventory.setting.mouse_tweaks": "Điều khiển tinh chỉnh chuột",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Kéo phải đặt một vị trí trên mỗi ô, kéo trái sẽ tập hợp vật phẩm đã giữ, Shift + kéo trái sẽ di chuyển từng ô.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Bánh xe cuộn di chuyển các mục",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Xuống gửi một mục của khe sang phía bên kia, lên mang một mục trở lại.",
+  "sunrise_inventory.setting.sort": "Nút sắp xếp",
+  "sunrise_inventory.setting.sort.tooltip": "Sắp xếp kho, rương, thùng, rương ender và hộp shulker theo thứ tự tab sáng tạo, hợp nhất các ngăn xếp.",
+  "sunrise_inventory.setting.sort_key": "Phím sắp xếp",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sắp xếp phần dưới con trỏ. Nhấp, sau đó nhấn một phím; Thoát khỏi ràng buộc nó."
+}

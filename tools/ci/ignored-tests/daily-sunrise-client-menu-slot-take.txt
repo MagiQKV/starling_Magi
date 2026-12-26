@@ -1,0 +1,15 @@
+sunrise-client cut_layout::game::client_side::mod_menu_decisions_tests::a_handled_cross_block_move_fires_slot_take_and_contains_take_panics lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_failing_listener_undoes_its_writes_and_the_take lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_partial_mod_craft_keeps_crafting_bookkeeping_but_not_item_crafted lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_pickup_hears_what_left_the_slot_and_what_stayed lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_refilled_grid_crafts_again_and_the_reply_includes_the_listener_only_slot lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_shift_click_hears_the_amount_moved_once_per_craft lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_swap_hears_the_slots_stack lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_throw_and_pick_all_hear_each_take lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::a_throw_repeat_sees_the_previous_notice_and_oversized_swap_delivers_after_it lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::an_exchange_an_insertion_and_a_refused_take_are_silent lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::an_oversized_swap_delivers_the_displaced_stack_even_when_the_holder_is_removed lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::invalid_snapshot_or_failed_offhand_swap_rolls_back_without_publishing lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::linked_sources_are_silent_and_linked_writes_abort_with_the_click lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::pick_all_respects_the_cursor_items_new_capacity_after_a_take lib daily resources
+sunrise-client cut_layout::game::server_side::slot_take_tests::replacing_the_detached_holder_spills_only_the_contents_after_the_take lib daily resources

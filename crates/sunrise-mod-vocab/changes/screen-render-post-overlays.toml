@@ -1,0 +1,5 @@
+ids = [
+  "hook:screen_render_post",
+]
+why = "Fires `screen_render_post` once a frame for gameplay overlay screens (server dialogs, prompts, books, sign editor) with their `ScreenView.id` and full window `rect`, suppressing `screen_render_post` on any screen covered underneath."
+migrate = "Rebuild against this SDK. Listeners matching `event.screen.id` now also receive overlay screen IDs (`dialog`, `server_pack_prompt`, `command_prompt`, `link_prompt`, `code_of_conduct`, `book_view`, `book_edit`, `sign_editor`) when an overlay is topmost, and no longer fire for a screen covered by an overlay."

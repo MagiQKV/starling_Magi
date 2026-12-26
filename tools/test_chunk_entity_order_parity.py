@@ -2,7 +2,8 @@
 """Compare chunk entity lookup and save order with the real vanilla manager.
 
 Mixed storage families loaded with two chunks, one chunk's unload (its stored
-roots) and reload, a dimension round trip and a save, against
+roots) and reload, a dimension round trip, an arrow spawned during play, an
+entity crossing into another section and a save, against
 PersistentEntitySectionManager and its EntityLookup.
 """
 import json
@@ -10,11 +11,11 @@ import os
 import subprocess
 import sys
 
-try:
-    from . import lab, oracle_harness as h
-except ImportError:
-    import lab
-    import oracle_harness as h
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as h
 
 TEST = 'chunk_loaded_families_keep_vanilla_lookup_and_save_order'
 
@@ -46,17 +47,17 @@ def vanilla():
         lock['minecraft']['java_major'])
     return subprocess.check_output([
         'java', '-cp', str(classes) + os.pathsep + dependencies,
-        'dev.horizonlab.parity.VanillaChunkEntityOrderOracle'], text=True)
+        'dev.sunriselab.parity.VanillaChunkEntityOrderOracle'], text=True)
 
 
 def engine():
-    resources = os.environ.get('HORIZON_TEST_RESOURCES') or str(
-        lab.LOCAL / 'horizon-client' / '26.3')
+    resources = os.environ.get('SUNRISE_TEST_RESOURCES') or str(
+        lab.RESOURCES)
     return subprocess.check_output([
-        'cargo', 'test', '-p', 'horizon-client', '--lib', TEST,
-        '--', '--ignored', '--exact', f'game::persist::lookup_order_tests::{TEST}',
+        lab.parity_fixtures(), TEST,
+        '--ignored', '--exact', f'cut_layout::game::server_side::persist::lookup_order_tests::{TEST}',
         '--nocapture'],
-        cwd=lab.ROOT, text=True, env={**os.environ, 'HORIZON_TEST_RESOURCES': resources})
+        cwd=lab.ROOT, text=True, env={**os.environ, 'SUNRISE_TEST_RESOURCES': resources})
 
 
 def main():
@@ -65,9 +66,9 @@ def main():
         print(json.dumps(expected))
         return
     actual = observed(engine())
-    if len(expected['lookup']) != 5 or actual != expected:
+    if len(expected['lookup']) != 6 or actual != expected:
         raise AssertionError(f'vanilla {expected!r} != engine {actual!r}')
-    print('5 lookup snapshots, the unload store and the save match vanilla chunk entity order')
+    print('6 lookup snapshots, the unload store and the save match vanilla chunk entity order')
 
 
 if __name__ == '__main__':

@@ -7,15 +7,16 @@ tooltip_display hides it. A deterministic edge corpus adds every flight duration
 explosions, interleaved runs, colour lists up to 32 entries (including custom, negative and duplicate colours), both
 components on one stack, firework components on non-rocket/non-star items and every combination of hidden components.
 Vanilla prints what `Fireworks.addToTooltip` and `FireworkExplosion.addToTooltip` add
-(VanillaFireworkTooltipOracle); Horizon what `item_tooltip::firework_lines` gives (examples/probe/firework_tooltip_fixture).
+(VanillaFireworkTooltipOracle); Sunrise what `item_tooltip::firework_lines` gives (examples/probe/firework_tooltip_fixture).
 `--no-edges` leaves the edge corpus out and writes the random corpus exactly as before.
 """
 import random
 import sys
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab, oracle_harness as harness
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 SHAPES = ['small_ball', 'large_ball', 'star', 'creeper', 'burst']
 DYES = [0xF0F0F0, 0xEB8844, 0xC354CD, 0x6689D3, 0xDECF2A, 0x41CD34, 0xD88198, 0x434343, 0xABABAB, 0x287697,
@@ -143,7 +144,7 @@ def edge_cases():
 def cases(build):
     rng = random.Random(0x46495245)
     path = build / 'cases.txt'
-    resources = lab.LOCAL / 'horizon-client' / '26.3'
+    resources = lab.RESOURCES
     lines = [stack(rng) for _ in range(COUNT)]
     if '--no-edges' not in sys.argv:
         lines += edge_cases()
@@ -157,6 +158,6 @@ if __name__ == '__main__':
         'Firework rocket and star tooltip lines: flight duration (every 0..255), explosions (counted runs up to 256), '
         'colours and fade lists to 32 entries, trail, twinkle, defaults, tooltip_display, both components on one stack '
         'and firework components on non-rocket/non-star items',
-        sources=[lab.ROOT / 'crates/horizon-items/src/enchant.rs',
-                 lab.ROOT / 'crates/horizon-client/src/item_tooltip.rs', lab.ROOT / 'crates/horizon-items/src/item_data.rs',
-                 lab.ROOT / 'crates/horizon-client-render/src/particles.rs'])
+        sources=[lab.ROOT / 'crates/sunrise-items/src/enchant.rs',
+                 lab.ROOT / 'crates/sunrise-client/src/item_tooltip.rs', lab.ROOT / 'crates/sunrise-items/src/item_data.rs',
+                 lab.ROOT / 'crates/sunrise-client-render/src/particles.rs'])

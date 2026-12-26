@@ -1,4 +1,4 @@
-"""Exclusive-checkout runtime mutation proof; set HORIZON_TEST_RESOURCES first.
+"""Exclusive-checkout runtime mutation proof; set SUNRISE_TEST_RESOURCES first.
 
 Each case omits one production call (not a test/model). Compile failures do not
 count as kills. Originals are restored even on interruption. Logs stay in target.
@@ -15,15 +15,15 @@ def terminate(signum, _frame):
 
 
 signal.signal(signal.SIGTERM, terminate)
-if not os.environ.get('HORIZON_TEST_RESOURCES'):
-    raise SystemExit('Set HORIZON_TEST_RESOURCES')
-lan = Path('crates/horizon-client/src/game/network/lan_entities.rs')
-dragon = Path('crates/horizon-client/src/game/mobs/dragon.rs')
+if not os.environ.get('SUNRISE_TEST_RESOURCES'):
+    raise SystemExit('Set SUNRISE_TEST_RESOURCES')
+lan = Path('crates/sunrise-gameplay/src/game/network/lan_entities.rs')
+dragon = Path('crates/sunrise-gameplay/src/game/mobs/dragon.rs')
 originals = {p: p.read_text() for p in (lan, dragon)}
 subprocess.run(['git', 'diff', 'HEAD', '--exit-code', '--', str(lan), str(dragon)], check=True)
 logs = Path('target/tracking-id-proof')
 logs.mkdir(parents=True, exist_ok=True)
-command = ['cargo', 'test', '-p', 'horizon-client', '--lib']
+command = ['cargo', 'test', '-p', 'sunrise-client', '--lib']
 def check_production(label):
     for test in ['tracking_ids_', 'late_dragon_ids_']:
         result = subprocess.run(command + [test, '--', '--ignored'], capture_output=True, text=True)
@@ -50,9 +50,9 @@ for name, expr in [('falling', 'Some(&f.attachment_lifetime)'),
 start = originals[dragon].index('    pub(super) fn assign_dragon_and_crystal_ids(')
 end = originals[dragon].index('\n    }', start)
 body = originals[dragon][start:end]
-for name, expr in [('dragon', 'super::entity::assign_stored_id(&mut self.next_entity, &mut d.id, None);'),
-                   ('parts', 'self.next_entity += 8;'),
-                   ('late-crystal', 'super::entity::assign_stored_id(&mut self.next_entity, &mut c.id, None);')]:
+for name, expr in [('dragon', 'super::entity::assign_stored_id(&mut self.server.next_entity, &mut d.id, None);'),
+                   ('parts', 'self.server.next_entity += 8;'),
+                   ('late-crystal', 'super::entity::assign_stored_id(&mut self.server.next_entity, &mut c.id, None);')]:
     offset = originals[dragon].index(expr, start, end)
     cases.append((name, dragon, offset, offset + len(expr), ';',
                   'late_dragon_ids_reserve_parts_before_crystals'))

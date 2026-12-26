@@ -5,7 +5,7 @@
 erupting potent sulfur block and adds 0.2 of upward motion to each one moving up slower than `0.3 + 0.1 * water
 blocks`, unless it rides something or its type is in `#not_affected_by_geysers`.
 
-A vanilla dedicated server and Horizon's each load a copy of one flat world vanilla generated first. Ticking is
+A vanilla dedicated server and Sunrise's each load a copy of one flat world vanilla generated first. Ticking is
 frozen. Each lane is a continuous geyser (lava, potent sulfur, one water source held by glass) with one entity
 without gravity or motion in the air of its column: a snowball, a breeze wind charge, an arrow, a boat and a
 minecart. The servers are stepped; after every step each entity's exact Pos and Motion are read with `data get`. The
@@ -15,12 +15,12 @@ import re
 import sys
 import time
 
-try:
-    from . import test_locator_bar_parity as locator
-    from .test_dedicated_server_parity import Server
-except ImportError:
-    import test_locator_bar_parity as locator
-    from test_dedicated_server_parity import Server
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
+from tools.test_dedicated_server_parity import Server
 
 NAME = 'geyser-launch-parity'
 TICKS = 5
@@ -103,17 +103,17 @@ def proves(vanilla):
 
 
 def main():
-    lock, build, vanilla_server, horizon_server, _client = locator.sides(NAME)
+    lock, build, vanilla_server, sunrise_server, _client = locator.sides(NAME)
     world = locator.generate_world(vanilla_server, build)
     vanilla = run('vanilla', vanilla_server, world, build)
     (build / 'vanilla.txt').write_text('\n'.join(vanilla) + '\n', encoding='utf-8')
     why = proves(vanilla)
     if why:
         raise AssertionError(f'vanilla is no proof: {why}:\n' + '\n'.join(vanilla))
-    horizon = run('horizon', horizon_server, world, build)
-    (build / 'horizon.txt').write_text('\n'.join(horizon) + '\n', encoding='utf-8')
-    if vanilla != horizon:
-        differ = [f'- {v}\n+ {h}' for v, h in zip(vanilla, horizon) if v != h]
+    sunrise = run('sunrise', sunrise_server, world, build)
+    (build / 'sunrise.txt').write_text('\n'.join(sunrise) + '\n', encoding='utf-8')
+    if vanilla != sunrise:
+        differ = [f'- {v}\n+ {h}' for v, h in zip(vanilla, sunrise) if v != h]
         raise AssertionError(f'{len(differ)} lines differ from vanilla:\n' + '\n'.join(differ[:24]))
     print(f'geyser launch: {len(vanilla)} lines identical')
 

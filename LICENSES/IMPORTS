@@ -1,0 +1,4 @@
+# Code taken into Sunrise after commit de8b4e2526 from other projects: one entry per import, with path, source repository, commit and licence (Sunrise Additional Terms 1.0, section 1b).
+third_party/winit	https://github.com/rust-windowing/winit	v0.30.13	Apache-2.0
+extras/libraries/geckolib	https://github.com/bernie-g/geckolib	3d0ac0b	MIT
+extras/mods/jei	https://github.com/mezz/JustEnoughItems	e73cf0a9be31	MIT

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Compare Horizon's resident PalettedContainer with the client's own.
+"""Compare Sunrise's resident PalettedContainer with the client's own.
 
 Scripted edits run through vanilla's PalettedContainer (block-state and biome
 strategies: single-value, linear, hash-map and global palettes, resizing, network
-write and read, pack and unpack) and through horizon_core::paletted. Both sides
+write and read, pack and unpack) and through sunrise_core::paletted. Both sides
 print the set results, the serialized container after every few edits, the
 container read back from the wire, the saved form (palette, bit width, storage)
 and the container loaded from it, as hashes.
@@ -15,11 +15,11 @@ from pathlib import Path
 import platform
 import random
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 BUILD = lab.ROOT / 'target/paletted-container-parity'
 LIMITS = {'blocks': (4096, 35723), 'biomes': (64, 67)}
@@ -56,10 +56,10 @@ def main():
     parser.parse_args()
     lock, jars, libraries = base.verify_artifacts()
     BUILD.mkdir(parents=True, exist_ok=True)
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaPalettedContainerOracle.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaPalettedContainerOracle.java'
     sources = [Path(__file__), oracle, lab.ROOT / 'tools/lab.py', lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'Cargo.toml', lab.ROOT / 'Cargo.lock',
-               lab.ROOT / 'crates/horizon-core/Cargo.toml', lab.ROOT / 'crates/horizon-core/examples/paletted_fixture.rs',
-               *sorted((lab.ROOT / 'crates/horizon-core/src').rglob('*.rs'))]
+               lab.ROOT / 'crates/sunrise-core/Cargo.toml', lab.ROOT / 'crates/sunrise-core/examples/paletted_fixture.rs',
+               *sorted((lab.ROOT / 'crates/sunrise-core/src').rglob('*.rs'))]
     tested = base.source_hashes(sources)
     scenarios = list(corpus())
     inputs = BUILD / 'inputs.txt'
@@ -73,11 +73,11 @@ def main():
     classes.mkdir(exist_ok=True)
     dependencies = os.pathsep.join(map(str, [jars['client'], *libraries]))
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-cp', dependencies, '-d', classes, oracle], 'compile-java')
-    run(['cargo', 'build', '--locked', '--profile', 'fast', '-j', os.environ.get('CARGO_BUILD_JOBS', '3'), '-p', 'horizon-core', '--example', 'paletted_fixture'], 'compile-rust')
+    run(['cargo', 'build', '--locked', '--profile', 'fast', '-j', os.environ.get('CARGO_BUILD_JOBS', '3'), '-p', 'sunrise-core', '--example', 'paletted_fixture'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
     binary = Path(metadata['target_directory']) / 'fast/examples/paletted_fixture'
     run([binary, inputs, BUILD / 'rust.txt'], 'rust')
-    run(['java', '-Xmx1G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaPalettedContainerOracle', inputs, BUILD / 'client.txt'], 'client')
+    run(['java', '-Xmx1G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.sunriselab.parity.VanillaPalettedContainerOracle', inputs, BUILD / 'client.txt'], 'client')
     client = (BUILD / 'client.txt').read_text().splitlines()
     rust = (BUILD / 'rust.txt').read_text().splitlines()
     assert len(client) == len(rust) == len(scenarios), (len(client), len(rust), len(scenarios))

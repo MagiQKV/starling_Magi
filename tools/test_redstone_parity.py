@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare vanilla redstone circuits with horizon-world, tick by tick.
+"""Compare vanilla redstone circuits with sunrise-world, tick by tick.
 
 A small floor carries randomly placed redstone components (wire, repeaters,
 comparators, torches, observers, pistons, lamps, rails, plates, buttons...). A power
@@ -12,13 +12,20 @@ Repeated pulses also drive a torch's burnout: a redstone torch extinguished
 eight times within 60 game ticks emits level event 1502 and stays dark for 160
 ticks, while a slower pulse train (more than 60 ticks for eight), one faster
 than the 2-tick delay, or only seven extinguishings does not. `--no-burnout` leaves that family out and
-reproduces the corpus before it, byte for byte.
+reproduces the corpus before it, byte for byte, up to the wire side cases below.
+
+Last come the wire side cases: one `updateShape` of a wire toward a block with a wire or air on top, where
+the block is a shulker box (no lid state, shut or open), a moving piston (its moved block, direction and
+progress, or a retracting piston's own base) or a plain block. They follow every other case, so the cases
+before them are numbered as they were.
 """
 import random
-try:
-    from . import block_update_harness as h
-except ImportError:
-    import block_update_harness as h
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import block_update_harness as h
 
 COMPONENTS = [
     'redstone_wire', 'redstone_wire', 'redstone_wire', 'redstone_wire', 'repeater', 'repeater', 'comparator', 'redstone_torch',
@@ -116,6 +123,52 @@ def torch_cases(facts):
     yield case(8, 2, standing=True)
 
 
+def wire_side_cases(facts):
+    """`RedStoneWireBlock.getConnectingSide` beside a block, with a wire or air on top of it.
+
+    The wire asks the block for `UP` over `SIDE` with the positioned `isFaceSturdy`. Shulker boxes and moving
+    pistons have dynamic shapes, so the answer depends on their block entity: a box's lid (none, shut or open) and
+    a moving piston's moved block, direction, progress and whether it is the piston's own base. Plain blocks are
+    the control."""
+    def state(name, **props):
+        return next(i for i in facts.by_block['minecraft:' + name]
+                    if all(facts.states[i][4]['properties'].get(k) == str(v) for k, v in props.items()))
+    stone = facts.defaults['minecraft:stone']
+    wire = facts.defaults['minecraft:redstone_wire']
+    air = facts.defaults['minecraft:air']
+    facings = ['down', 'up', 'north', 'south', 'west', 'east']
+
+    def case(beside, entity=None):
+        for top in (wire, air):
+            cells = [[0, 63, 0, stone], [0, 64, 0, wire], [1, 64, 0, beside], [1, 65, 0, top]]
+            yield dict(seed=1, mode='shape', pos=[0, 64, 0], dir=5, neighbor=beside, cells=cells,
+                       block_entities=[{'pos': [1, 64, 0], **entity}] if entity else [])
+
+    for name, props in [('stone', {}), ('glass', {}), ('oak_slab', {'type': 'bottom'}), ('oak_slab', {'type': 'top'}),
+                        ('hopper', {}), ('oak_trapdoor', {'half': 'top', 'open': 'false'}),
+                        ('oak_trapdoor', {'half': 'bottom', 'open': 'true'})]:
+        yield from case(state(name, **props))
+    for name in ('shulker_box', 'red_shulker_box'):
+        for facing in facings:
+            for lid in (None, 'closed', 'opened'):
+                yield from case(state(name, facing=facing), {'shulker': lid} if lid else None)
+    moving = state('moving_piston', facing='east', type='normal')
+    yield from case(moving)
+    for moved in (stone, state('oak_slab', type='bottom'), state('oak_slab', type='top')):
+        for direction in (0, 1, 5):
+            for extending in (True, False):
+                for progress in (0.0, 0.5, 1.0):
+                    yield from case(moving, {'piston': {'state': moved, 'dir': direction, 'extending': extending,
+                                                        'source': False, 'progress': progress}})
+    # A retracting piston's own base: its block entity's shape holds the extended base.
+    for name in ('piston', 'sticky_piston'):
+        for index, facing in enumerate(facings):
+            for progress in (0.0, 0.5, 1.0):
+                yield from case(state('moving_piston', facing=facing, type='sticky' if name == 'sticky_piston' else 'normal'),
+                                {'piston': {'state': state(name, facing=facing, extended='false'), 'dir': index,
+                                            'extending': False, 'source': True, 'progress': progress}})
+
+
 def cases(facts, count, seed, only, burnout=True):
     yield from border_cases(facts)
     if burnout:
@@ -136,6 +189,7 @@ def cases(facts, count, seed, only, burnout=True):
         ]}
         case.pop('raining', None)
         yield case
+    yield from wire_side_cases(facts)
 
 
 def main():

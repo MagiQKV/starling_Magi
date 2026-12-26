@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fishing bobber landing on a target block on a dedicated server, against vanilla's, seen by a vanilla client.
 
-A vanilla dedicated server and Horizon's (`horizon-client --dedicated --nogui`) each serve a copy of one flat world
+A vanilla dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each serve a copy of one flat world
 vanilla generated first, with Alice an operator in survival holding a fishing rod. The floor ahead of her is target
 blocks. LocatorBarClient (a player made of vanilla's protocol code) casts the rod (ServerboundUseItemPacket); the
 bobber comes down on a target's top face. `FishingHook.onHitBlock` calls `Projectile.onHitBlock`, so the block's
@@ -16,10 +16,11 @@ reached by the box (0.125 wider than the ray) before the ray, on some throws, so
 import json
 import sys
 
-try:
-    from . import test_locator_bar_parity as locator
-except ImportError:
-    import test_locator_bar_parity as locator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
 
 NAME = 'fishing-hook-blocks-parity'
 locator.PROPERTIES = dict(locator.PROPERTIES, gamemode='survival')

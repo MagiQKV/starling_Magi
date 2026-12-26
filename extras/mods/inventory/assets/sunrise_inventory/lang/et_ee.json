@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaksi juhtnupud",
+  "sunrise_inventory.category.sorting": "Sorteerimisnupud",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaksi juhtnupud",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Parem-lohistamine asetab ühe pesa kohta, vasak-lohistamine kogub kinni hoitud üksuse, tõstuklahv + vasak-lohistamine liigutab iga pesa.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Kerimisratas liigutab üksusi",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Alla saadab ühe pesa elemendi teisele poole, üles toob ühe tagasi.",
+  "sunrise_inventory.setting.sort": "Sorteerimisnupud",
+  "sunrise_inventory.setting.sort.tooltip": "Sorteerib laoseisud, kastid, tünnid, enderkastid ja shulkeri kastid loomingulises vahekaardi järjekorras, liites virnad.",
+  "sunrise_inventory.setting.sort_key": "Sorteerimisvõti",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sorteerib kursori all oleva osa. Klõpsake, seejärel vajutage klahvi; Põgenemine seob selle lahti."
+}

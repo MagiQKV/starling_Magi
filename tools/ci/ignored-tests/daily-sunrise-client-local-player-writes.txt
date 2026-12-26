@@ -1,0 +1,3 @@
+# Client-side EntityRef movement writes to the local player (set_delta_movement, set_on_ground, move_by).
+sunrise-client cut_layout::game::client_side::native_local_player_writes::tests::a_velocity_written_before_the_tick_is_what_the_tick_moves_by lib daily resources
+sunrise-client cut_layout::game::client_side::native_local_player_writes::tests::with_no_player_of_its_own_both_writes_answer_false lib daily resources

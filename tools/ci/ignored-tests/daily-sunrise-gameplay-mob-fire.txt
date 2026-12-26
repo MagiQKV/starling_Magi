@@ -1,0 +1,1 @@
+sunrise-gameplay game::server_side::game_server::player_fire_tests::mob_fire_vanilla_command_and_tag_query_keep_the_low_short lib daily resources

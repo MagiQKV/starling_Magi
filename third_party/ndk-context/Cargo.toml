@@ -1,0 +1,10 @@
+[package]
+name = "ndk-context"
+version = "0.1.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Starling's ndk-context: the crates.io API (the Android VM and context, set by android-activity), and native mods' own copies take the game's when it loads them"
+
+[lib]
+path = "src/lib.rs"

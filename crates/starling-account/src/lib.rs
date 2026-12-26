@@ -1,6 +1,6 @@
 //! Microsoft account sign-in inside the game, for Starling (a phone has no launcher): the OAuth
 //! device-code flow, then Xbox Live, XSTS and the Minecraft services, the game ownership check
-//! and the profile. It follows Horizon's launcher (`launcher/src/account.rs`), which signs in
+//! and the profile. It follows Sunrise's launcher (`launcher/src/account.rs`), which signs in
 //! for the desktop game and hands it a session file; here the game keeps the session itself.
 //!
 //! The Azure app is Starling's, approved by Mojang for these scopes only: `XboxLive.signin` and
@@ -23,6 +23,32 @@ pub use profiles::{
     Player, activate_profile, add_offline, add_offline_if, keep_ely, remove_profile,
     remove_profile_if, select_profile, select_profile_if, valid_offline_name,
 };
+
+/// Whether this build lets a player in without a Microsoft account that owns the game: offline
+/// profiles and Ely.by accounts. Starling's own release has them; the one under Sunrise plays
+/// online only, built with `STARLING_ONLINE=1` (build_apk.py `--online`). An environment variable
+/// and not a Cargo feature, so the game's crates keep their symbol names (`-C metadata`) and a mod
+/// store library built against one build loads in the other.
+pub const OFFLINE: bool = !online_build();
+
+/// `STARLING_ONLINE` is `1` as the crate builds (bytes: a constant can't compare `str`s).
+const fn online_build() -> bool {
+    match option_env!("STARLING_ONLINE") {
+        Some(value) => {
+            let bytes = value.as_bytes();
+            bytes.len() == 1 && bytes[0] == b'1'
+        }
+        None => false,
+    }
+}
+
+/// Why an offline profile or an Ely.by account is refused: the build plays online only.
+pub const ONLINE_ONLY: &str = "starling.account.error.online_only";
+
+/// Whether this build plays with `account`: in the online build, only a Microsoft account.
+pub fn allowed(account: &Account) -> bool {
+    OFFLINE || account.provider == Provider::Microsoft
+}
 
 static ACCOUNT_LOCK: Mutex<()> = Mutex::new(());
 fn account_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -686,9 +712,14 @@ impl Accounts {
         std::fs::write(&part, text + "\n").map_err(|e| e.to_string())?;
         std::fs::rename(part, Self::path(dir)).map_err(|e| e.to_string())
     }
+    /// The account chosen, when this build plays with it ([`allowed`]): an Ely.by account chosen
+    /// in the offline build is not one in the online build.
     pub fn selected(&self) -> Option<&Account> {
         let uuid = self.selected.as_ref()?;
-        self.accounts.iter().find(|a| &a.key() == uuid)
+        self.accounts
+            .iter()
+            .find(|a| &a.key() == uuid)
+            .filter(|a| allowed(a))
     }
     /// Find an account by name (any case) or UUID (with or without dashes).
     pub fn find(&self, who: &str) -> Option<&Account> {

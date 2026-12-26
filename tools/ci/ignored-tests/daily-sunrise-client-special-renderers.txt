@@ -1,0 +1,7 @@
+# Special item model renderers (#876) in a real game: the renderer never asked inside a tick's lifted
+# pass, saves refused in an action savepoint, and built-in scenes costing nothing more. Each boots
+# the game in its own process. Rows: PACKAGE TEST TARGET daily REASON, sorted.
+sunrise-client cut_layout::game::client_side::native_special_renderers::cost_tests::built_in_scenes_cost_nothing_more_without_a_listener lib daily game-boot
+sunrise-client cut_layout::game::client_side::native_special_renderers::frame_tests::a_special_renderer_is_never_asked_inside_a_lifted_pass lib daily game-boot
+sunrise-client-lib item_render::special_parts_tests::a_registered_special_model_draws_its_renderers_resource_models lib daily resources
+sunrise-client-lib item_render::special_parts_tests::an_old_state_draws_across_a_reload_and_releases_its_models_once lib daily resources

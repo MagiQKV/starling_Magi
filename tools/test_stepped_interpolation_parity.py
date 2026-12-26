@@ -2,7 +2,7 @@
 """Compare how a client walks a living entity along its server's positions with vanilla.
 
 Vanilla's unmodified SteppedInterpolationHandler.InterpolationData (VanillaSteppedInterpolationOracle
-drives it as the handler does) and horizon-world's SteppedInterpolation replay the same packets and
+drives it as the handler does) and sunrise-world's SteppedInterpolation replay the same packets and
 client ticks: move packets with and without a position or rotation, straight or stepped paths,
 repeats of the one the entity is headed for, packets a tick apart that pile up and others after it
 stopped, for update intervals of 1 to 3 ticks, plus a punched pig's knockback as the server sends it
@@ -13,11 +13,12 @@ scope.
 import os
 import random
 import subprocess
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 # A pig punched on flat ground, its positions on the server tick by tick (knockback 0.4 along x).
 KNOCKBACK = [(0.0, 0.0), (0.3032, 0.3608), (0.4638, 0.636), (0.6049, 0.8273), (0.7279, 0.9363), (0.8345, 0.9648),
@@ -87,13 +88,13 @@ def main():
     events = build / 'events.txt'
     events.write_text('\n'.join(cases(3000, 1374)) + '\n', encoding='utf-8')
     classpath = os.pathsep.join(map(str, [jars['client'], *libraries]))
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaSteppedInterpolationOracle.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaSteppedInterpolationOracle.java'
     subprocess.run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none',
                     '-cp', classpath, '-d', str(classes), str(oracle)], check=True)
     subprocess.run(['java', '-Xmx512M', '-cp', str(classes) + os.pathsep + classpath,
-                    'dev.horizonlab.parity.VanillaSteppedInterpolationOracle', str(events), str(build / 'vanilla.txt')],
+                    'dev.sunriselab.parity.VanillaSteppedInterpolationOracle', str(events), str(build / 'vanilla.txt')],
                    check=True)
-    subprocess.run(['cargo', 'run', '--quiet', '--release', '-p', 'horizon-world', '--example',
+    subprocess.run(['cargo', 'run', '--quiet', '--release', '-p', 'sunrise-world', '--example',
                     'world_probe', '--', 'stepped_interpolation_fixture', str(events), str(build / 'rust.txt')], cwd=lab.ROOT, check=True)
     matched = base.compare(build / 'vanilla.txt', build / 'rust.txt')
     print(f'Stepped interpolation parity passed: {matched} entity positions and rotations match vanilla')

@@ -1,0 +1,2 @@
+# #7323: ServerGame::advancement reads reward loot tags through the server loot registry, in its own process.
+sunrise-gameplay game::server_side::native_command_reads::tests::the_advancement_read_resolves_reward_loot_tags_and_refuses_unknown_ids lib daily child-process

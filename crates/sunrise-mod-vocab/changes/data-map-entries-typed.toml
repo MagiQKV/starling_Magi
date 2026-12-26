@@ -1,0 +1,3 @@
+ids = ["method:DataMap::entries"]
+why = "#7369: a typed read of a whole data map, as NeoForge's IRegistryExtension.getDataMap gives one. DataMap::entries(host) yields every entry's ID with its value decoded through the map's own decode, in entry-ID order, beside the per-entry data reads; a value decode refuses is DataMapError::Undecodable, as the per-entry read reports it, and the walk goes on. Before, a mod walking every entry read raw NBT through data_map_entries and decoded each tag itself."
+migrate = "Nothing to change: entries is a provided method of DataMap. A mod that decoded data_map_entries' tags itself can call map.entries(host) instead."

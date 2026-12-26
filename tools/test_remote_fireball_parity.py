@@ -10,8 +10,12 @@ import json
 import math
 import subprocess
 
-import lab
-import lan_e2e as lan
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, lan_e2e as lan
 
 
 def check_motion(host, guest, out):
@@ -65,12 +69,22 @@ def check_thrown(host, guest, out):
         # The server throws along the rotation it has: let it arrive first.
         guest.raw('look-at', f'{x + 40:.2f}', f'{y + 1.62:.2f}', f'{z + 0.5:.2f}')
         guest.wait(5)
-        guest.raw('use-item')
+        # A quarter of the tick rate while it flies (the client follows ClientboundTickingStatePacket): on a
+        # loaded runner a status reply took ~12 ticks at 20 per second, and the egg landed after two samples.
+        # Tracker packets still come every 10 of its ticks, so the client still has to tick the item itself.
+        reply = host('command', command='tick rate 5')
+        assert reply['success'] and reply['result'] == 5, reply
+        try:
+            guest.wait(5)
+            # One ctl process from the throw through the last sample.
+            replies = guest.script(['use-item'] + ['status', 'wait 2'] * 8, every=True)
+        finally:
+            reply = host('command', command='tick rate 20')
+            assert reply['success'] and reply['result'] == 20, reply
         samples = []
-        for _ in range(6):
-            shots = [p for p in guest('status')['projectiles'] if p['kind'] == kind]
+        for status in (reply for reply in replies if 'projectiles' in reply):
+            shots = [p for p in status['projectiles'] if p['kind'] == kind]
             samples.append(shots[0]['position'][0] if shots else None)
-            guest.wait(2)
         seen = [p for p in samples if p is not None]
         moves = sum(b != a for a, b in zip(seen, seen[1:]))
         results[item] = {'positions': samples, 'moves': moves}
@@ -80,16 +94,16 @@ def check_thrown(host, guest, out):
 
 
 def main():
-    subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'horizon-game', '-p', 'horizon-client-lib',
-                    '--bin', 'horizon-client', '--bin', 'horizon-ctl'], cwd=lab.ROOT, check=True)
+    subprocess.run(['cargo', 'build', '--locked', '--profile', 'fast', '-p', 'sunrise-game', '-p', 'sunrise-client-lib',
+                    '--bin', 'sunrise-client', '--bin', 'sunrise-ctl', *lab.VANILLA_GAME], cwd=lab.ROOT, check=True)
     metadata = json.loads(subprocess.check_output(
         ['cargo', 'metadata', '--format-version', '1', '--no-deps'], cwd=lab.ROOT, text=True))
-    ctl = lab.ROOT / metadata['target_directory'] / 'fast' / 'horizon-ctl'
+    ctl = lab.ROOT / metadata['target_directory'] / 'fast' / 'sunrise-ctl'
     lan.CHECK_FNS['remote-fireball'] = check_motion
     lan.CHECK_FNS['remote-thrown'] = check_thrown
     # Use the runner's current display (xvfb on Linux), with fresh isolated homes.
     lan.game_env = lambda _screen, home: lab.game_env(
-        HORIZON_HOME=home)
+        SUNRISE_HOME=home)
     out = lab.LOCAL / 'remote-fireball-parity'
     out.mkdir(parents=True, exist_ok=True)
     # lan.Game launches each client with lab.game_env and private scratch homes.

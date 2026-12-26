@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Profile the validation and typed-deserialization passes in separate processes.
 
-Build `cargo build --release -p horizon-client-lib --example gameplay_decode_profile`
+Build `cargo build --release -p sunrise-client-lib --example gameplay_decode_profile`
 then run this tool with the matching prepared resources. These passes are
 both currently required for exact JSON error classification/precedence.
 """
@@ -11,14 +11,18 @@ import json
 import os
 import statistics
 from pathlib import Path
-from profile_shared_json import percentile, run
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools.profile_shared_json import percentile, run
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path,
                         default=Path("target/release/examples/gameplay_decode_profile"))
-    parser.add_argument("--resources", type=Path, default=Path(".local/horizon-client/26.3"))
+    parser.add_argument("--resources", type=Path, default=Path(".local/sunrise-client/26.3"))
     parser.add_argument("--repeats", type=int, default=8)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

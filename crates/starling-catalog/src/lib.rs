@@ -15,9 +15,9 @@ pub use launcher::browser;
 pub mod list;
 
 use browser::{
-    horizon::Registry,
     installed::{self, Entry, Installed},
     modrinth::Modrinth,
+    sunrise::Registry,
     Kind, Project, Query, Source, SourceId, Support, Version, GAME,
 };
 use serde_json::Value;
@@ -34,25 +34,57 @@ const LARGEST_SHADER_PACK: u64 = 256 << 20;
 /// The catalog's three lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Shelf {
-    /// Horizon's registry of reviewed mods.
+    /// Sunrise's registry of reviewed mods.
     #[default]
     Mods,
     /// Modrinth's resource packs.
     ResourcePacks,
     /// Modrinth's Iris and OptiFine shader packs, which the game converts. A search also finds
-    /// Horizon's own.
+    /// Sunrise's own.
     ShaderPacks,
 }
 
 /// What an install put in the game folder, which says what the player does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Done {
-    /// In `horizon-native-mods/`: it waits for a compile.
+    /// In `sunrise-native-mods/`: it waits for a compile.
     NativeMod,
     /// Loads with the resources, at the next start.
     ContentMod,
     ResourcePack,
     ShaderPack,
+}
+
+/// The Mods shelf's list, as its first page found it: the pages after it come from the same list
+/// (#903). The registry's index is read again every few minutes, and its download counts, which
+/// order the list, move with it, so a page searched anew could repeat mods the page before showed
+/// and skip others. A first page (or another search, or a list older than [`PAGES_LAST`]) orders it
+/// again.
+struct Pages(std::sync::Mutex<Option<(String, std::time::Instant, Vec<Project>)>>);
+
+/// How long one browse of the Mods shelf keeps its order.
+const PAGES_LAST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+static MOD_PAGES: Pages = Pages(std::sync::Mutex::new(None));
+
+impl Pages {
+    fn page(
+        &self,
+        text: &str,
+        offset: usize,
+        limit: usize,
+        all: impl FnOnce() -> Result<Vec<Project>, String>,
+    ) -> Result<Vec<Project>, String> {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let current = kept
+            .as_ref()
+            .is_some_and(|(t, at, _)| offset > 0 && t == text && at.elapsed() < PAGES_LAST);
+        if !current {
+            *kept = Some((text.to_owned(), std::time::Instant::now(), all()?));
+        }
+        let (_, _, list) = kept.as_ref().expect("kept above");
+        Ok(list.iter().skip(offset).take(limit).cloned().collect())
+    }
 }
 
 /// One page of `shelf`. `text` narrows it. `everything` also lists resource packs made for other
@@ -67,17 +99,20 @@ pub fn search(
     match shelf {
         Shelf::Mods => {
             // Left out first, then paged: a page that lost all its rows would look like the end.
-            let mut query = Query::new(text, Kind::Mod);
-            query.limit = usize::MAX;
-            Ok(Registry
-                .search(&query)?
-                .into_iter()
-                .filter(|p| p.support().installable())
-                .filter(|p| NATIVE_MODS_BUILD || !is_native_mod(p))
-                .filter(|p| !hidden_native_mod(p))
-                .skip(offset)
-                .take(limit)
-                .collect())
+            let all = || {
+                let mut query = Query::new(text, Kind::Mod);
+                query.limit = usize::MAX;
+                Ok::<_, String>(
+                    Registry
+                        .search(&query)?
+                        .into_iter()
+                        .filter(|p| p.support().installable())
+                        .filter(|p| NATIVE_MODS_BUILD || !is_native_mod(p))
+                        .filter(|p| !hidden_native_mod(p))
+                        .collect(),
+                )
+            };
+            MOD_PAGES.page(text, offset, limit, all)
         }
         Shelf::ResourcePacks => {
             let mut query = Query::new(text, Kind::ResourcePack);
@@ -188,7 +223,7 @@ pub fn caution(project: &Project) -> Option<String> {
 }
 
 /// The native mods this game can't play, which the Mods shelf leaves out: the game says which
-/// (`horizon_client::starling_store::catalog_hidden`), once, before its first search.
+/// (`sunrise_client::starling_store::catalog_hidden`), once, before its first search.
 static HIDDEN_NATIVE_MODS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
 
 /// Leaves the native mods `ids` off the Mods shelf. Only the first call counts.
@@ -196,17 +231,19 @@ pub fn hide_native_mods(ids: impl IntoIterator<Item = String>) {
     let _ = HIDDEN_NATIVE_MODS.set(ids.into_iter().collect());
 }
 
+/// Starling: any mod of the registries the store lists as failed for good, not only native ones (a Horizon
+/// WebAssembly mod, which this game doesn't run, is a content mod to the catalog).
 fn hidden_native_mod(project: &Project) -> bool {
-    HIDDEN_NATIVE_MODS
-        .get()
-        .is_some_and(|ids| ids.contains(&project.id))
-        && is_native_mod(project)
+    project.source == SourceId::Sunrise
+        && HIDDEN_NATIVE_MODS
+            .get()
+            .is_some_and(|ids| ids.contains(&project.id))
 }
 
 /// Whether `project` is a native mod, which only runs once compiled into the game. The registry
 /// says so: a search of it has its index at hand.
 pub fn is_native_mod(project: &Project) -> bool {
-    project.source == SourceId::Horizon && browser::horizon::is_native_mod(&project.id)
+    project.source == SourceId::Sunrise && browser::sunrise::is_native_mod(&project.id)
 }
 
 fn is_modrinth_shader_pack(project: &Project) -> bool {
@@ -228,11 +265,139 @@ pub fn installed_projects(home: &Path) -> HashSet<String> {
     ids
 }
 
+/// The registry projects installed in `home` that have a newer version to install, by id: the
+/// version an install takes now (for a native mod, the newest the store built for this game,
+/// `browser::sunrise::BUILT`; else the newest for this game, not taken down) stands before the
+/// installed one in the registry's list. It reads the registry (once every few minutes).
+pub fn updates(home: &Path) -> HashSet<String> {
+    let Ok(index) = browser::sunrise::index() else {
+        return HashSet::new();
+    };
+    let built = browser::sunrise::BUILT
+        .get()
+        .map(|built| built())
+        .unwrap_or_default();
+    Installed::load(home)
+        .entries
+        .iter()
+        .filter(|entry| entry.source == SourceId::Sunrise && home.join(&entry.file).exists())
+        .filter_map(|entry| {
+            let p = index.project(&entry.project)?;
+            let open = |v: &&sunrise_mod_package::index::Version| {
+                v.game == GAME && index.revoked(&p.id, &v.file.sha256).is_none()
+            };
+            let newest = p.versions.iter().find(open)?;
+            let target = match p.kind {
+                sunrise_mod_package::index::Kind::NativeMod => p
+                    .versions
+                    .iter()
+                    .filter(open)
+                    .find(|v| built.contains(&v.file.sha256))
+                    .unwrap_or(newest),
+                _ => newest,
+            };
+            let at = |version: &str| p.versions.iter().position(|v| v.version == version);
+            let (now, next) = (at(&entry.version)?, at(&target.version)?);
+            (next < now).then(|| entry.project.clone())
+        })
+        .collect()
+}
+
+/// Sunrise's automatic updates (`browser::sunrise::auto`) of what the catalogs installed from
+/// the registry into `home`: content mods move to their newest version for this game, never a
+/// native mod (the player updates those, then compiles). The lines to tell the player, if any.
+pub fn update_content_mods(home: &Path) -> Vec<String> {
+    use browser::sunrise::auto;
+    // Nothing from the registry: the registry isn't read.
+    if !Installed::load(home)
+        .entries
+        .iter()
+        .any(|entry| entry.source == SourceId::Sunrise)
+    {
+        return Vec::new();
+    }
+    let ctx = auto::Context {
+        in_pack: auto::in_pack(home),
+    };
+    auto::run(home, &ctx, true, &|_, _| {})
+        .map(|report| report.lines())
+        .unwrap_or_default()
+}
+
+/// The native mods installed from the registry, each moved to the newest version the store built for
+/// this game (`browser::sunrise::BUILT`), as the catalog's Update does: a version the store built
+/// compiles against this game, and the next Compile takes its library from the store. One the store
+/// hasn't built (made for a newer Starling, or not built yet) is not taken. Sunrise's automatic updates
+/// never touch native mods (they update when the player asks), so a player stayed on a version that no
+/// longer compiled after its author published one that does (Jade 26.3.9 on 0.9.2, 2026-12-11).
+/// The lines to tell the player, and whether any mod was updated (the game then offers a Compile).
+pub fn update_native_mods(home: &Path) -> (Vec<String>, bool) {
+    let built = match browser::sunrise::BUILT.get() {
+        Some(built) => built(),
+        None => return (Vec::new(), false),
+    };
+    if built.is_empty() || browser::sunrise::auto::in_pack(home) {
+        return (Vec::new(), false);
+    }
+    let natives: Vec<Entry> = Installed::load(home)
+        .entries
+        .into_iter()
+        .filter(|entry| entry.source == SourceId::Sunrise && home.join(&entry.file).exists())
+        .filter(|entry| entry.file.starts_with(native_mods::INSTALLED))
+        .collect();
+    if natives.is_empty() {
+        return (Vec::new(), false);
+    }
+    let Ok(index) = browser::sunrise::index() else {
+        return (Vec::new(), false);
+    };
+    let (mut updated, mut failed) = (Vec::new(), Vec::new());
+    for entry in natives {
+        let Some(p) = index.project(&entry.project) else {
+            continue;
+        };
+        if p.kind != sunrise_mod_package::index::Kind::NativeMod {
+            continue;
+        }
+        let Some(now) = p.versions.iter().position(|v| v.version == entry.version) else {
+            continue;
+        };
+        // Versions are newest first: the newest the store built, if it is newer than the installed one.
+        let Some((next, target)) = p.versions.iter().enumerate().find(|(_, v)| {
+            v.game == GAME
+                && index.revoked(&p.id, &v.file.sha256).is_none()
+                && built.contains(&v.file.sha256)
+        }) else {
+            continue;
+        };
+        if next >= now {
+            continue;
+        }
+        let done = Registry
+            .project(&p.id)
+            .and_then(|project| install(&project, false, home, &|_, _| {}));
+        match done {
+            Ok(_) => updated.push(format!("{} {}", p.name, target.version)),
+            Err(e) => failed.push(format!("{} wasn't updated: {e}", p.name)),
+        }
+    }
+    let any = !updated.is_empty();
+    let mut lines = Vec::new();
+    if any {
+        lines.push(format!(
+            "Native mods updated: {}. Compile to play them.",
+            updated.join(", ")
+        ));
+    }
+    lines.extend(failed);
+    (lines, any)
+}
+
 /// The folders mods are in: content mods, and native ones waiting for a compile.
 const MOD_FOLDERS: [&str; 2] = [browser::java::MODS_DIR, native_mods::INSTALLED];
 
 /// The mods in the game folder `home`, by id, with their files (relative to `home`), however they
-/// got there: this catalog (`horizon-mods/<id>.hmod`), the launcher's (`<id>-<version>.hmod`), or
+/// got there: this catalog (`sunrise-mods/<id>.smod`), the launcher's (`<id>-<version>.smod`), or
 /// a file opened with Starling under its own name. A registry project's id is its mod's id.
 pub fn mods_present(home: &Path) -> std::collections::HashMap<String, Vec<String>> {
     let mut found = std::collections::HashMap::<String, Vec<String>>::new();
@@ -243,7 +408,7 @@ pub fn mods_present(home: &Path) -> std::collections::HashMap<String, Vec<String
         for entry in read.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if !(name.ends_with(".hmod") || name.ends_with(".hnmod") || path.is_dir()) {
+            if !(name.ends_with(".smod") || name.ends_with(".hnmod") || path.is_dir()) {
                 continue;
             }
             if let Some(id) = package_id(&path, &name) {
@@ -279,17 +444,17 @@ fn package_id(path: &Path, name: &str) -> Option<String> {
     Some(id)
 }
 
-/// The `id` of a package's `horizon-mod.toml` (a top-level `id = "..."`), a `.hnmod` bundle's own
+/// The `id` of a package's `sunrise-mod.toml` (a top-level `id = "..."`), a `.hnmod` bundle's own
 /// id, or else the file's name without its extension.
 fn read_package_id(path: &Path, name: &str) -> Option<String> {
     let manifest = || -> Option<String> {
         let text = if path.is_dir() {
-            fs::read_to_string(path.join("horizon-mod.toml")).ok()?
+            fs::read_to_string(path.join("sunrise-mod.toml")).ok()?
         } else {
             let mut archive = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
             let mut text = String::new();
             std::io::Read::read_to_string(
-                &mut archive.by_name("horizon-mod.toml").ok()?,
+                &mut archive.by_name("sunrise-mod.toml").ok()?,
                 &mut text,
             )
             .ok()?;
@@ -300,13 +465,13 @@ fn read_package_id(path: &Path, name: &str) -> Option<String> {
     manifest()
         .or_else(|| {
             name.ends_with(".hnmod")
-                .then(|| horizon_mod_package::index::native::Any::read(path).ok())
+                .then(|| sunrise_mod_package::index::native::Bundle::read(path).ok())
                 .flatten()
-                .map(|bundle| bundle.id().to_owned())
+                .map(|bundle| bundle.manifest.id.clone())
         })
         .or_else(|| {
             let stem = name
-                .strip_suffix(".hmod")
+                .strip_suffix(".smod")
                 .or_else(|| name.strip_suffix(".hnmod"))
                 .unwrap_or(name);
             Some(stem.to_owned())
@@ -354,7 +519,7 @@ pub fn remove(home: &Path, project: &Project) -> Result<Entry, String> {
         .entries
         .iter()
         .any(|e| e.source == project.source && e.project == project.id);
-    if ours || project.source != SourceId::Horizon || project.kind != Kind::Mod {
+    if ours || project.source != SourceId::Sunrise || project.kind != Kind::Mod {
         return installed::remove(home, &project.id);
     }
     // A registry mod that came some other way ([`mods_present`]): its files go, and it goes off.
@@ -393,13 +558,13 @@ pub fn remove(home: &Path, project: &Project) -> Result<Entry, String> {
     })
 }
 
-/// The mod id of an installed mod's entry, which the Mods page and `horizon-mods.txt` know it by:
-/// a registry mod's project id, else its file's name in `horizon-mods/` or `horizon-native-mods/`.
+/// The mod id of an installed mod's entry, which the Mods page and `sunrise-mods.txt` know it by:
+/// a registry mod's project id, else its file's name in `sunrise-mods/` or `sunrise-native-mods/`.
 pub fn mod_id(entry: &Entry) -> Option<String> {
-    if entry.source == SourceId::Horizon && entry.kind == Kind::Mod {
+    if entry.source == SourceId::Sunrise && entry.kind == Kind::Mod {
         return Some(entry.project.clone());
     }
-    browser::horizon::mod_id(entry).map(str::to_owned)
+    browser::sunrise::mod_id(entry).map(str::to_owned)
 }
 
 /// Installs `project` (and what it needs) into the game folder `home`, its download checked.
@@ -410,8 +575,18 @@ pub fn install(
     home: &Path,
     progress: &dyn Fn(&str, f32),
 ) -> Result<Done, String> {
+    // The game folder's catalog lock, for the whole install (it is the thread's own after this, so the
+    // steps below take it again at once). Another install holds it through its download
+    // (`installed::install`): say so, rather than stay at 0% with nothing downloading.
+    let _held = match browser::try_lock_home(home) {
+        Some(guard) => guard,
+        None => {
+            progress("Waiting for another download to finish", 0.0);
+            browser::lock_home(home).map_err(|e| format!("{}: {e}", home.display()))?
+        }
+    };
     forget_missing(home);
-    if project.source == SourceId::Horizon && project.kind == Kind::Mod {
+    if project.source == SourceId::Sunrise && project.kind == Kind::Mod {
         let ours = Installed::load(home)
             .entries
             .iter()
@@ -577,7 +752,7 @@ pub fn set_game_home(home: std::path::PathBuf) {
 
 /// Where a native mod's file goes (`mod_list::NATIVE_DIR`).
 mod native_mods {
-    pub const INSTALLED: &str = "horizon-native-mods";
+    pub const INSTALLED: &str = "sunrise-native-mods";
 }
 
 /// The launcher's languages: the catalog's texts stay in English, the game's own pages translate.
@@ -611,10 +786,10 @@ mod native_fit {
 /// Which installed files are native mods (the launcher's `native_status::is_native_file`).
 mod native_status {
     pub fn is_native_file(file: &str) -> bool {
-        // Starling's `.hnmod` (what the catalog installs), or Horizon's `.hmod`.
+        // Starling's `.hnmod` (what the catalog installs), or Sunrise's `.smod`.
         file.strip_prefix(super::native_mods::INSTALLED)
             .is_some_and(|rest| {
-                rest.starts_with('/') && (rest.ends_with(".hnmod") || rest.ends_with(".hmod"))
+                rest.starts_with('/') && (rest.ends_with(".hnmod") || rest.ends_with(".smod"))
             })
     }
 }

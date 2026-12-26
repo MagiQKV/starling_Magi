@@ -1,0 +1,19 @@
+[package]
+name = "sunrise-game-discovery"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sunrise-mod-source = { path = "../sunrise-mod-source" }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde_json = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

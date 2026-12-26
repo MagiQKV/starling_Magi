@@ -1,0 +1,21 @@
+id = "fnr_overwrite2"
+name = "Function replacement check: a second OVERWRITE"
+version = "0.1.0"
+description = "fn-replace: OVERWRITE on the function alpha overwrites; the build refuses the pair by name"
+authors = []
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "HEAD"
+mixins = "MIXINS"
+
+[[native.mixin]]
+id = "overwrite"
+target = "sunrise_gameplay::game::server_side::commands::misc::millis"
+kind = "OVERWRITE"
+helper = "src/mixins/overwrite.rs"
+fingerprint = "577f83c695ec9adc5674bbdc3eb8df4a67f0405f298461663f69d325deabd9c8"
+bindings = [{ name = "nanos", ty = "u64", value = "nanos" }]

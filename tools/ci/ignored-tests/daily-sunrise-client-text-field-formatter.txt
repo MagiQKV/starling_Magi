@@ -1,0 +1,2 @@
+# #7385: a mounted text field formatter draws in place of the value (prepared client resources).
+sunrise-client cut_layout::game::client_side::native_hooks_client::base::screen_widgets_tests::a_text_field_formatter_draws_in_place_of_the_value lib daily child-process

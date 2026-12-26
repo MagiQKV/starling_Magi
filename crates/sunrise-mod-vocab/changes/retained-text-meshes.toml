@@ -1,0 +1,12 @@
+ids = [
+    "type:TextMeshRef",
+    "type:TextMeshError",
+    "handle:TextMeshRef::destroy",
+    "method:prelude::ClientTextClientHost::prepare_text",
+    "method:GuiCanvas::draw_text_mesh",
+    "method:WorldDrawContext::draw_text_mesh",
+    "type:DrawError.StaleTextMesh",
+    "type:GuiDrawError.StaleTextMesh",
+]
+why = "#7264: a mod drawing the same line every frame (a HUD line, a world label, a lyric line) paid for its layout on every draw: style resolution, `bidi::visual`'s reordering and Arabic joining, and the glyph quads, nine glyphs' worth with an outline. `ClientTextClientHost::prepare_text` lays the line out once with `WorldTextOptions` and returns a `TextMeshRef`; `GuiCanvas::draw_text_mesh` and `WorldDrawContext::draw_text_mesh` draw its kept quads, with an ARGB multiplier for fades, and make exactly the vertices `GuiCanvas::text` and `WorldDrawContext::text` make for the same text and options. A mesh goes stale (`TextMeshError::Stale`, `DrawError::StaleTextMesh`, `GuiDrawError::StaleTextMesh`) after a resource reload, when the language changes, when the font's glyphs move in the atlas, when its mod is disabled and after `TextMeshRef::destroy`. Vanilla lays text out on every draw (`Font.prepareText`); the per-frame calls and vanilla text are unchanged."
+migrate = "Nothing to migrate. To draw a line every frame, `host.prepare_text(&text, options)` once, `draw.draw_text_mesh(mesh, ...)` each frame, and prepare again (after `mesh.destroy(host)`) when the text changes or a draw answers stale. A test double that implements `GuiCanvas` or `WorldDrawContext` adds `draw_text_mesh`."

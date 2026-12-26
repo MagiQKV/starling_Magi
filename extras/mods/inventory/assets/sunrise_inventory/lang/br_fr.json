@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Reolennoù kemmañ al logodenn",
+  "sunrise_inventory.category.sorting": "Boutonoù renkañ",
+  "sunrise_inventory.setting.mouse_tweaks": "Reolennoù kemmañ al logodenn",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "An riklañ a-zehou a laka unan dre lec'h, an riklañ a-gleiz a zastum an elfenn dalc'het, an riklañ Shift + an riklañ a-gleiz a zilec'h pep rann.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Ar rod riklañ a zilec'h elfennoù",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down a gas un elfenn eus ar rann d'an tu all, up a zegas unan en-dro.",
+  "sunrise_inventory.setting.sort": "Boutonoù renkañ",
+  "sunrise_inventory.setting.sort.tooltip": "Urzhiañ a ra an enrolladennoù, ar c'hofoù, ar barilhoù, ar c'hofoù ender hag ar boestoù shulker en urzh ivinelloù krouiñ, o kendeuziñ ar bernoù.",
+  "sunrise_inventory.setting.sort_key": "Alc'hwez renkañ",
+  "sunrise_inventory.setting.sort_key.tooltip": "Urzhiañ a ra al lodenn dindan ar merdeer. Klikañ, ha pouezañ war un alc'hwez ; Tec'hout a zistag anezhañ."
+}

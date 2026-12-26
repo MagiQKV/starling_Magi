@@ -1,0 +1,12 @@
+ids = [
+  "method:prelude::RecipesClientHost::recipe_book",
+  "type:RecipeBookView",
+  "type:RecipeEntry",
+  "type:ClientInputOptions.smooth_camera",
+  "type:ClientServer.is_lan",
+  "method:Tags::registry_tag",
+  "handle:LevelRef::state_for_placement",
+  "handle:PlayerRef::clone_item_stack",
+]
+why = "Adds vanilla-anchored client reads (RecipeBookComponent/RecipeBookPage/RecipeButton via ClientHost::recipe_book, Options.smoothCamera on ClientInputOptions, ServerData.isLan on ClientServer, generic registry tag lookup on Tags::registry_tag over client-synced registries) and widens five pure vanilla reads (ItemCooldowns.isOnCooldown, Level.isRainingAt, Player.mayUseItemAt, Block.getStateForPlacement, BlockState.getCloneItemStack) to both sides."
+migrate = "Rebuild against this SDK. LevelRef::state_for_placement and PlayerRef::clone_item_stack now take &dyn Host instead of &mut dyn ServerHost so client mods can call them too; pass &*host if holding &mut dyn ServerHost."

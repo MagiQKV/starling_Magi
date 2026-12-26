@@ -1,0 +1,10 @@
+id = "jei"
+name = "Just Enough Items"
+version = "26.3.0"
+description = "View Items and Recipes."
+authors = ["mezz", "The Sunrise contributors"]
+license = "MIT"
+side = "both"
+builtin = true
+library = true
+default_enabled = false

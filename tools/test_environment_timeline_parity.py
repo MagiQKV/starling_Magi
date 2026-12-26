@@ -6,10 +6,12 @@ import json
 import random
 import struct
 
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab, oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 EASINGS = ['constant', 'linear', 'in_back', 'in_bounce', 'in_circ', 'in_cubic', 'in_elastic', 'in_expo', 'in_quad',
            'in_quart', 'in_quint', 'in_sine', 'in_out_back', 'in_out_bounce', 'in_out_circ', 'in_out_cubic',
@@ -64,7 +66,7 @@ def cases(build):
     for easing in [json.dumps(e) for e in EASINGS] + [json.dumps({'cubic_bezier': b}) for b in BEZIERS] + BAD_EASINGS:
         lines += [f'ease\t{easing}\t{x!r}' for x in xs]
 
-    timelines = lab.LOCAL / 'horizon-client/26.3/data/minecraft/timeline'
+    timelines = lab.RESOURCES / 'data/minecraft/timeline'
     for name in ('day', 'moon', 'early_game'):
         data = json.loads((timelines / f'{name}.json').read_text())
         for attribute, track in data['tracks'].items():
@@ -119,5 +121,5 @@ if __name__ == '__main__':
         'environment-timeline-parity', 'VanillaEnvironmentTimelineOracle', 'environment_timeline_fixture', cases,
         'EasingType and Ease, AttributeTrack codec and validatePeriod, KeyframeTrack validation, '
         'KeyframeTrackSampler segments and sampling, argumentKeyframeLerp and the modifiers',
-        sources=[lab.ROOT / 'crates/horizon-world/src/environment_attributes.rs',
-                 lab.ROOT / 'crates/horizon-world/src/environment_timeline.rs'])
+        sources=[lab.ROOT / 'crates/sunrise-world/src/environment_attributes.rs',
+                 lab.ROOT / 'crates/sunrise-world/src/environment_timeline.rs'])

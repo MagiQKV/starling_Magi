@@ -7,12 +7,12 @@ This harness captures real vanilla ray triangles, not a reimplementation.
 import json
 import os
 
-try:
-    from . import lab, oracle_harness as harness, test_rust_parity as base
-    from . import test_model_baking_parity as baking
-except ImportError:
-    import lab, oracle_harness as harness, test_rust_parity as base
-    import test_model_baking_parity as baking
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness, test_rust_parity as base, test_model_baking_parity as baking
 
 
 def main():
@@ -25,10 +25,10 @@ def main():
         build, 'VanillaDragonRenderOracle', jars, baking.client_libraries(), lock['minecraft']['java_major'])
     harness.java_run(build, classes, dependencies, 'VanillaDragonRenderOracle', [build / 'client.json'], 'client')
     (build / 'rust.json').unlink(missing_ok=True)
-    harness.run_logged(
-        ['cargo', 'test', '--locked', '-p', 'horizon-client', '--lib',
-         'game::dragon::tests::', '--', '--include-ignored'],
-        build, 'rust', env=dict(os.environ, HORIZON_DRAGON_RENDER_OUTPUT=str(build / 'rust.json')))
+    harness.run_tests(
+        ['cargo', 'test', '--locked', '-p', 'sunrise-client-gameplay', '--lib',
+         'dragon_render::tests::dragon_render_parity_fixture', '--', '--exact', '--ignored'],
+        build, 'rust', env=dict(os.environ, SUNRISE_DRAGON_RENDER_OUTPUT=str(build / 'rust.json')))
     expected = json.loads((build / 'client.json').read_text())
     actual = json.loads((build / 'rust.json').read_text())
     assert len(actual) == len(expected) == 8
@@ -44,10 +44,10 @@ def main():
     lab.write_json(report, dict(schema=1, minecraft=lock['minecraft']['version'], cases=8, vertices=vertices,
                                scope='Death-ray triangle positions, counts and RGBA gradients; no framebuffer comparison.',
                                sources_sha256=base.source_hashes([
-                                   oracle, __file__, lab.ROOT / 'crates/horizon-client/src/game/mobs/dragon.rs',
-                                   lab.ROOT / 'crates/horizon-client-render/src/gfx.rs',
-                                   lab.ROOT / 'crates/horizon-client-render/src/gfx/oit_features.rs',
-                                   lab.ROOT / 'crates/horizon-client-render/src/entity.wgsl'])))
+                                   oracle, __file__, lab.ROOT / 'crates/sunrise-client-gameplay/src/dragon_render.rs',
+                                   lab.ROOT / 'crates/sunrise-client-render/src/gfx.rs',
+                                   lab.ROOT / 'crates/sunrise-client-render/src/gfx/oit_features.rs',
+                                   lab.ROOT / 'crates/sunrise-client-render/src/entity.wgsl'])))
     print(f'dragon render: {vertices} vertices match vanilla across 8 death times')
 
 

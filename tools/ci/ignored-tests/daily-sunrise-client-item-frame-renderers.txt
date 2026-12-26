@@ -1,0 +1,3 @@
+sunrise-client-gameplay game::client_side::native_item_frame_renderers_tests::a_failed_item_frame_renderer_falls_back_to_the_model_for_that_frame_only lib daily child-process
+sunrise-client-gameplay game::client_side::native_item_frame_renderers_tests::a_registered_item_frame_draws_its_renderer_in_place_of_the_model lib daily child-process
+sunrise-client-gameplay game::client_side::native_item_frame_renderers_tests::an_unregistered_item_frame_is_byte_identical_to_the_vanilla_route lib daily child-process

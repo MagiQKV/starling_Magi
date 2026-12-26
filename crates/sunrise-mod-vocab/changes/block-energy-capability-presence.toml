@@ -1,0 +1,5 @@
+ids = [
+    "method:LevelHost::has_energy_capability",
+]
+why = "A read-only level, including a server placement preview, can ask whether the block it faces offers energy, as NeoForge's Level.getCapability(Capabilities.Energy.BLOCK, pos, side) != null, through the same providers and the same declared-buffer rule as server acquisition and without constructing any handler. Before, only ITEMS could be probed, so a mod that picks a facing by energy had to wait for the server's entity_place."
+migrate = "Nothing breaks: the method defaults to None. Where a level view needs to know whether ENERGY answers at a position and side, call level.has_energy_capability(pos, side): Some(true) if it does (a provider with zero capacity still answers), Some(false) for a resident block with no answer, None for an unavailable view, unloaded chunk or invalid position, and where only the game's declared buffer could decide but the view cannot resolve it (the declared-buffer table is built only by the server's block entity pass, so a client view cannot resolve the game's buffer; nor can a server before its first block entity pass)."

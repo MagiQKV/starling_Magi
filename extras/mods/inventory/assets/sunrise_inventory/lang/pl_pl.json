@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Przyciski sortowania",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Przeciąganie prawym przyciskiem układa po jednym na pole, lewym zbiera trzymany przedmiot, Shift + lewy przycisk przenosi każde pole.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Przenoszenie kółkiem",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Przewinięcie w dół wysyła jeden przedmiot z pola na drugą stronę, w górę przywraca jeden.",
+  "sunrise_inventory.setting.sort": "Przyciski sortowania",
+  "sunrise_inventory.setting.sort.tooltip": "Sortuje ekwipunek, skrzynie, beczki, skrzynie Endu i shulkerowe skrzynie w kolejności kart trybu kreatywnego, łącząc stosy.",
+  "sunrise_inventory.setting.sort_key": "Klawisz sort.",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sortuje część pod kursorem. Kliknij, a potem naciśnij klawisz; Escape usuwa przypisanie."
+}

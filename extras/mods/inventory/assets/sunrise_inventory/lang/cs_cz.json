@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Ovládání myši Tweaks",
+  "sunrise_inventory.category.sorting": "Tlačítka řazení",
+  "sunrise_inventory.setting.mouse_tweaks": "Ovládání myši Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Tažením doprava umístíte jednu na každý slot, tažením doleva shromažďujete zadržený předmět, Shift + tažením doleva posunete každý slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Rolovací kolečko posouvá položky",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Dolů pošle jednu položku slotu na druhou stranu, nahoru jednu vrátí zpět.",
+  "sunrise_inventory.setting.sort": "Tlačítka řazení",
+  "sunrise_inventory.setting.sort.tooltip": "Třídí inventář, truhly, sudy, ender truhly a shulker boxy v kreativním pořadí karet a slučuje hromádky.",
+  "sunrise_inventory.setting.sort_key": "Klíč řazení",
+  "sunrise_inventory.setting.sort_key.tooltip": "Seřadí část pod kurzorem. Klikněte a poté stiskněte klávesu; Escape to rozváže."
+}

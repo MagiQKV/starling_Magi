@@ -1,0 +1,3 @@
+ids = ["handle:LivingRef::set_riptiding"]
+why = "LivingRef::set_riptiding is Player.startAutoSpinAttack(ticks, damage, stack): it takes the stack that started the spin. A copy is recorded as the spin's item, so death loot names it as the weapon of a kill made during the spin, as for a trident's release; a ticks of 0 or less clears it with the damage. A stack the game cannot hold refuses the write."
+migrate = "Add the fourth argument: pass Some(&stack) for the item that started the spin (a grapple, a dash item), or None to record nothing, which keeps the old behaviour (death loot reads the main hand)."

@@ -1,0 +1,1 @@
+sunrise-sim item_damage::tests::effective_damage_resistance_queries_match_local_and_synced_registries lib daily resources

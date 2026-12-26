@@ -1,0 +1,1482 @@
+[
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::crosshair_pick_tests::review_parity_cases_match_26_3_witness",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/crosshair_pick_tests.rs",
+    "reason": "requires SUNRISE_CROSSHAIR_PICK_WITNESS",
+    "rationale": "tools/test_crosshair_pick_parity.py records the independent oracle input. The sunrise-client data workflow exports the witness before its shard runs this test, and runs without the witness skip it by exact name."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::attachment_instruction_bench::attachment_instruction_count",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/attachment_instruction_bench.rs",
+    "reason": "callgrind fixture; needs SUNRISE_TEST_RESOURCES",
+    "rationale": "Opt-in instruction-count measurement, not a daily correctness check: returns without measuring unless ATTACHMENT_PASSES parses as usize. Run by hand with SUNRISE_TEST_RESOURCES and ATTACHMENT_PASSES, exact-selecting this full test path with --ignored --exact --nocapture under the intended measurement tooling. No automated runner currently supplies ATTACHMENT_PASSES; the source diagnostic naming a parity harness does not establish such a runner. All assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::end::cooldown_tests::gateway_counters_match_actual_vanilla_methods",
+    "path": "crates/sunrise-client/src/cut_layout/game/world/end/gateway_cooldown_tests.rs",
+    "reason": "needs explicit SUNRISE_TEST_RESOURCES and SUNRISE_PORTAL_REFERENCE",
+    "rationale": "Existing separately supplied input SUNRISE_PORTAL_REFERENCE in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs explicit SUNRISE_TEST_RESOURCES and SUNRISE_PORTAL_REFERENCE"
+  },
+  {
+    "package": "sunrise-client-gameplay",
+    "target": "lib",
+    "test": "game::client_side::entity_model_loading_tests::entity_model_document_benchmark",
+    "path": "crates/sunrise-client-gameplay/src/game/interface/entity_model_loading_tests.rs",
+    "reason": "opt-in benchmark; requires ENTITY_MODEL_BENCH_DOCUMENT",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; ENTITY_MODEL_BENCH_DOCUMENT supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::explosion::tests::explosion_items_parity_fixture",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/explosion.rs",
+    "reason": "requires prepared resources; tools/test_explosion_items_parity.py",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/issue-2177.txt; #2177 supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-gameplay",
+    "target": "lib",
+    "test": "game::server_side::fishing::tests::breeze_hook_parity_fixture",
+    "path": "crates/sunrise-gameplay/src/game/items/fishing.rs",
+    "reason": "run by tools/test_breeze_hook_parity.py",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_breeze_hook_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-gameplay",
+    "target": "lib",
+    "test": "game::server_side::fishing::tests::fishing_retrieve_reference",
+    "path": "crates/sunrise-gameplay/src/game/items/fishing.rs",
+    "reason": "requires prepared resources and the vanilla fishing reference",
+    "rationale": "tools/test_fishing_rng_parity.py:120-125 supplies SUNRISE_FISHING_RESOURCES and the independent SUNRISE_FISHING_REFERENCE JSON and exact-selects this test; the ordinary prepared-resource daily leg has neither oracle input."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::functions::typed_state_range_read_tests::loaded_pack_direction_ranges_keep_full_and_filtered_domains",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/functions/typed_state_range_tests.rs",
+    "reason": "needs prepared resources, actual pack and scratch homes/cwd",
+    "rationale": "Existing separately supplied input SUNRISE_TYPED_RANGE_PACK in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs prepared resources, actual pack and scratch homes/cwd"
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::functions::typed_state_range_read_tests::loaded_pack_state_ranges_match_typed_controls",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/functions/typed_state_range_tests.rs",
+    "reason": "needs prepared resources, actual pack and scratch homes/cwd",
+    "rationale": "Existing separately supplied input SUNRISE_TYPED_RANGE_PACK in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs prepared resources, actual pack and scratch homes/cwd"
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::levels::tests::an_old_chunk_saves_the_heights_its_new_neighbour_calculated",
+    "path": "crates/sunrise-client/src/cut_layout/game/world/levels.rs",
+    "reason": "needs SUNRISE_TEST_RESOURCES, a scratch SUNRISE_HOME and the constructed H077_OLD_WORLD",
+    "rationale": "No harness exists. Plain known failure in tools/ci/ignored-tests/old-world.txt (#1028): the daily sunrise-client shard runs it with --include-ignored, and it fails at the absent H077_OLD_WORLD. Remove the row when a reproducible 1.20.4 generation recipe or the exact private CI fixture is provisioned."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::levels::tests::features_write_a_full_neighbour_only_through_its_sections",
+    "path": "crates/sunrise-client/src/cut_layout/game/world/levels.rs",
+    "reason": "needs SUNRISE_TEST_RESOURCES, a scratch SUNRISE_HOME and the constructed H077_OLD_WORLD",
+    "rationale": "No harness exists. Plain known failure in tools/ci/ignored-tests/old-world.txt (#1028): the daily sunrise-client shard runs it with --include-ignored, and it fails at the absent H077_OLD_WORLD. Remove the row when a reproducible 1.20.4 generation recipe or the exact private CI fixture is provisioned."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::levels::tests::the_overworld_cache_holds_the_edge_chunks_calculated_heights",
+    "path": "crates/sunrise-client/src/cut_layout/game/world/levels.rs",
+    "reason": "needs SUNRISE_TEST_RESOURCES, a scratch SUNRISE_HOME and the constructed H077_OLD_WORLD",
+    "rationale": "No harness exists. Plain known failure in tools/ci/ignored-tests/old-world.txt (#1028): the daily sunrise-client shard runs it with --include-ignored, and it fails at the absent H077_OLD_WORLD. Remove the row when a reproducible 1.20.4 generation recipe or the exact private CI fixture is provisioned."
+  },
+  {
+    "package": "sunrise-gameplay",
+    "target": "lib",
+    "test": "game::server_side::maps_server::save_tests::saved_map_codec_fixture",
+    "path": "crates/sunrise-gameplay/src/game/blocks/maps/save_tests.rs",
+    "reason": "run through tools/test_map_saved_data_parity.py",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_map_saved_data_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::block_entity_reach_draw_tests::block_entity_draws_match_the_vanilla_cases",
+    "path": "crates/sunrise-client/src/cut_layout/game/blocks/block_entity_reach_draw_tests.rs",
+    "reason": "run through tools/test_block_entity_reach_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_block_entity_reach_parity.py writes the cases and the vanilla oracle's answers and passes them in SUNRISE_REACH_DRAW_CASES and SUNRISE_REACH_DRAW_OUT. Run bare as a daily test it has no cases and panics."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::minecarts::cart_cost_bench::tick_carts_with_many_parked_carts",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/minecarts.rs",
+    "reason": "a timing, needs prepared resources in SUNRISE_TEST_RESOURCES",
+    "rationale": "Manual wall-clock measurement, not a daily correctness check: prints tick_carts time without behavioral assertions. Run by hand on an idle machine with SUNRISE_TEST_RESOURCES, exact-selecting the full test path with --ignored --exact --nocapture. CARTS_PARKED, CARTS_MOVING, MOBS and TICKS optionally control the workload; defaults include 600 parked carts, 100 moving carts and 3000 mobs. Test body remains unchanged."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::mod_api_host::attachment_membership_tests::attachment_entity_read_bench",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/mod_api_host.rs",
+    "reason": "manual attachment scaling benchmark; needs SUNRISE_TEST_RESOURCES",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: manual attachment scaling benchmark; needs SUNRISE_TEST_RESOURCES. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::native_block_entity_item_tests::timing_container_moves_beside_saved_data",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/native_block_entity_item_tests.rs",
+    "reason": "needs prepared resources in SUNRISE_TEST_RESOURCES; runs in an isolated scratch process",
+    "rationale": "Opt-in wall-clock measurement, not a daily correctness check: returns without measuring unless SUNRISE_JOURNAL_TIMING is set. Run by hand with SUNRISE_JOURNAL_TIMING=1 and SUNRISE_TEST_RESOURCES, using --ignored --exact --nocapture on its full test path; with_mod_parts runs the measurement in an isolated child process. All assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::native_block_entity_item_tests::timing_storage_against_items_across_barrel_cells",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/native_block_entity_item_tests.rs",
+    "reason": "needs prepared resources in SUNRISE_TEST_RESOURCES; runs in an isolated scratch process",
+    "rationale": "Opt-in wall-clock measurement, not a daily correctness check: returns without measuring unless SUNRISE_STORAGE_TIMING is set. Run by hand with SUNRISE_STORAGE_TIMING=1 and SUNRISE_TEST_RESOURCES, using --ignored --exact --nocapture on its full test path; with_mod_parts runs the measurement in an isolated child process. All assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::native_goal_ticks::tests::mod_goal_tick_cost",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/native_goal_ticks/native_goal_ticks_tests.rs",
+    "reason": "cost probe",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: cost probe. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::native_live_holder_tests::thousand_live_block_entity_ticks",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/native_live_holder_tests.rs",
+    "reason": "measurement; needs SUNRISE_TEST_RESOURCES and SUNRISE_LIVE_BENCH=none|trivial|write",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/issue-2177.txt; #2177 supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::native_recipes_server::tests::craft_cost",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/native_recipes_server.rs",
+    "reason": "a benchmark: run it in release with SUNRISE_TEST_RESOURCES",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: a benchmark: run it in release with SUNRISE_TEST_RESOURCES. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::native_server::fake_action_tests::fakes_acting_each_tick_cost",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/native_server.rs",
+    "reason": "timing",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: timing. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::nether_portal::cooldown_tests::portal_contact_and_waiting_handoff_match_vanilla_counters",
+    "path": "crates/sunrise-client/src/cut_layout/game/blocks/tests/portal_cooldown_tests.rs",
+    "reason": "needs explicit SUNRISE_TEST_RESOURCES and SUNRISE_PORTAL_REFERENCE",
+    "rationale": "Existing separately supplied input SUNRISE_PORTAL_REFERENCE in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs explicit SUNRISE_TEST_RESOURCES and SUNRISE_PORTAL_REFERENCE"
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::potions_server::arrow_contents::actual_arrow_contents_match_pinned_methods",
+    "path": "crates/sunrise-client/src/cut_layout/game/items/potions_server.rs",
+    "reason": "explicit SUNRISE_TEST_RESOURCES and isolated potion oracle input/output",
+    "rationale": "Existing separately supplied input SUNRISE_POTION_INPUT in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. explicit SUNRISE_TEST_RESOURCES and isolated potion oracle input/output"
+  },
+  {
+    "package": "sunrise-client-gameplay",
+    "target": "lib",
+    "test": "game::client_side::remote_mob_data::tests::mob_air_parity_fixture",
+    "path": "crates/sunrise-client-gameplay/src/game/network/remote_mob_data.rs",
+    "reason": "run by tools/test_mob_air_parity.py",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_air_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client-gameplay",
+    "target": "lib",
+    "test": "game::client_side::remote_mob_data::tests::raider_celebration_parity_fixture",
+    "path": "crates/sunrise-client-gameplay/src/game/network/remote_mob_data.rs",
+    "reason": "run by tools/test_raider_celebration_parity.py",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_raider_celebration_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::remote_vehicles::tests::steering_mount_control_matches_vanilla",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote_vehicles.rs",
+    "reason": "requires prepared resources and the vanilla mount-control reference",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/issue-2177.txt; #2177 supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::special_attack_fixture::tests::special_attack_cases_without_world_startup",
+    "path": "crates/sunrise-client/src/cut_layout/game/items/special_attack_fixture.rs",
+    "reason": "needs prepared resources and SUNRISE_SPECIAL_ATTACK_CASES=INPUT,OUTPUT",
+    "rationale": "Existing separately supplied input SUNRISE_SPECIAL_ATTACK_CASES in tools/ci/ignored-tests/harness-inputs.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. needs prepared resources and SUNRISE_SPECIAL_ATTACK_CASES=INPUT,OUTPUT"
+  },
+  {
+    "package": "sunrise-game-data",
+    "target": "lib",
+    "test": "lang::tests::every_lang_file_of_a_pack_reads",
+    "path": "crates/sunrise-game-data/src/lang.rs",
+    "reason": "needs a downloaded pack in SUNRISE_LANG_PACK_DIR",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client-core.txt: needs a downloaded pack in SUNRISE_LANG_PACK_DIR. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "entities::arrows::client_tests::client_arrow_parity_fixture",
+    "path": "crates/sunrise-sim/src/arrows_client_tests.rs",
+    "reason": "run by client-arrow differential harness",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_client_arrow_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "entities::entity_collision_tests::obstacle_grid_beats_scanning_every_box_for_a_big_farm",
+    "path": "crates/sunrise-sim/src/entities.rs",
+    "reason": "timing",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: timing. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "entity_nbt::equipment_tests::write_fixtures",
+    "path": "crates/sunrise-sim/src/entity_nbt/equipment_tests.rs",
+    "reason": "writes the fixtures; run with SUNRISE_WRITE_FIXTURES=1 on the codec to record",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; SUNRISE_WRITE_FIXTURES supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client-lib",
+    "target": "lib",
+    "test": "item_render::glint_tests::external_item_atlas_oracle",
+    "path": "crates/sunrise-client/src/item_render/glint_tests.rs",
+    "reason": "requires an independently generated pinned vanilla atlas JSON and matching resources",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; SUNRISE_GLINT_ROOT supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "lan::entity::send_bench::tracker_send_benchmark",
+    "path": "crates/sunrise-sim/src/lan/entity/send_bench.rs",
+    "reason": "performance measurement; requires SUNRISE_SEND_BENCH=1 on an idle machine",
+    "rationale": "Existing separately supplied input SUNRISE_SEND_BENCH in tools/ci/ignored-tests/sync-38-resources.txt; its dedicated workflow/harness must supply this input, which ordinary prepared resources do not contain. performance measurement; requires SUNRISE_SEND_BENCH=1 on an idle machine"
+  },
+  {
+    "package": "sunrise-gameplay",
+    "target": "lib",
+    "test": "dragon_contacts::parity::contact_transcript",
+    "path": "crates/sunrise-gameplay/src/dragon_contacts.rs",
+    "reason": "writes the vanilla parity transcript",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_dragon_contacts_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::leash::tests::happy_ghast_leash_dispatch_matches_vanilla",
+    "path": "crates/sunrise-sim/src/mobs/leash.rs",
+    "reason": "requires SUNRISE_TEST_RESOURCES and the vanilla Happy Ghast leash reference",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_happy_ghast_leash_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client-lib",
+    "target": "lib",
+    "test": "mobs::render::scroll_tests::benchmark_mob_farm_geometry",
+    "path": "crates/sunrise-client/src/mobs/render.rs",
+    "reason": "manual benchmark; needs the prepared resources",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: manual benchmark; needs the prepared resources. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::shulker::space_tests::shulker_space_parity_fixture",
+    "path": "crates/sunrise-sim/src/mobs/shulker_space_tests.rs",
+    "reason": "run by tools/test_shulker_space_parity.py",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_shulker_space_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::villager_brain::farming_tests::vanilla_farming_classification_matches_the_oracle",
+    "path": "crates/sunrise-sim/src/mobs/villager_farming_tests.rs",
+    "reason": "tools/test_villager_farming_parity.py supplies the vanilla oracle",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_villager_farming_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::villager_brain::poi_classification_tests::vanilla_bed_poi_states",
+    "path": "crates/sunrise-sim/src/mobs/villager_brain.rs",
+    "reason": "requires the vanilla bed POI oracle output",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_bed_poi_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::villager_brain::reputation_witness_tests::witnesses_use_sensor_candidates_radius_invisibility_and_cached_results",
+    "path": "crates/sunrise-sim/src/mobs/villager_brain/reputation_witness_tests.rs",
+    "reason": "requires explicit prepared resources and vanilla oracle output",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_villager_witness_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "save::compression_bench::benches::bench_chunk_compression_speedup",
+    "path": "crates/sunrise-sim/src/save/compression_bench.rs",
+    "reason": "a measurement, not a check",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: a measurement, not a check. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "save::far_census::far_floating_cells_per_level",
+    "path": "crates/sunrise-sim/src/save/far_census.rs",
+    "reason": "requires prepared data and a save (see the module docs)",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; SUNRISE_FAR_SAVE supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "save::loot_tests::opened_loot_parity_fixture",
+    "path": "crates/sunrise-sim/src/save/loot_tests.rs",
+    "reason": "run by tools/test_opened_loot_parity.py",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_opened_loot_parity.py supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::crumbling_tests::crack_samples_stay_aligned_between_stages",
+    "path": "crates/sunrise-client-render/src/gfx/crumbling_tests.rs",
+    "reason": "requires a Vulkan/Metal/DX12 adapter",
+    "rationale": "Existing adapter-gated GPU lane in tools/ci/ignored-tests/gpu.txt; a real available adapter is required and the runner handles adapter availability separately from prepared-resource daily selection."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::entity_batch::tests::benchmark_entity_batch",
+    "path": "crates/sunrise-client-render/src/gfx/entity_batch.rs",
+    "reason": "manual production-helper microbenchmark",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: manual production-helper microbenchmark. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-render-shaderpack",
+    "target": "lib",
+    "test": "pack_uniforms::initial_history_tests::core_matrix_inputs_render_provider_values",
+    "path": "crates/sunrise-render-shaderpack/src/pack_uniforms.rs",
+    "reason": "requires a host GPU; run with --ignored --nocapture",
+    "rationale": "Existing adapter-gated GPU lane in tools/ci/ignored-tests/gpu.txt; a real available adapter is required and the runner handles adapter availability separately from prepared-resource daily selection."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::resident::tests::column_walk_speed",
+    "path": "crates/sunrise-client-render/src/gfx/resident.rs",
+    "reason": "timing, not a check",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: timing, not a check. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::resident::tests::tight_bounds_benchmark",
+    "path": "crates/sunrise-client-render/src/gfx/resident.rs",
+    "reason": "benchmark",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: benchmark. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::weather::tests::weather_shader_uvs_match_legacy_bits",
+    "path": "crates/sunrise-client-render/src/gfx/weather.rs",
+    "reason": "requires a Vulkan/Metal/DX12 adapter",
+    "rationale": "Existing adapter-gated GPU lane in tools/ci/ignored-tests/gpu.txt; a real available adapter is required and the runner handles adapter availability separately from prepared-resource daily selection."
+  },
+  {
+    "package": "sunrise-level",
+    "target": "lib",
+    "test": "light::tests::benchmark_light_chunk",
+    "path": "crates/sunrise-level/src/light.rs",
+    "reason": "benchmark",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: benchmark. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-level",
+    "target": "lib",
+    "test": "light::tests::benchmark_worker_light_results",
+    "path": "crates/sunrise-level/src/light.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "mesher::leaf_culling::tests::mask_build_benchmark",
+    "path": "crates/sunrise-client-render/src/mesher/leaf_culling.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "mesher::reuse_tests::benchmark_padded_reuse",
+    "path": "crates/sunrise-client-render/src/mesher/reuse_tests.rs",
+    "reason": "opt-in scratch microbenchmark; run with --nocapture --test-threads=1",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: opt-in scratch microbenchmark; run with --nocapture --test-threads=1. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "mesher::tint_tests::colormap_tint_cost",
+    "path": "crates/sunrise-client-render/src/mesher/tint_tests.rs",
+    "reason": "timing, not a check",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: timing, not a check. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "mesher::visibility_tests::visibility_benchmark",
+    "path": "crates/sunrise-client-render/src/mesher/visibility_tests.rs",
+    "reason": "opt-in microbenchmark: cargo test --profile fast ... visibility_benchmark -- --ignored --exact --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: opt-in microbenchmark: cargo test --profile fast ... visibility_benchmark -- --ignored --exact --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "packs::cache::tests::benchmark_real_resource_root",
+    "path": "crates/sunrise-client-render/src/packs/cache.rs",
+    "reason": "requires prepared resources and real pack paths in environment",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/parity-harness.txt; SUNRISE_OVERLAY_BENCH_VANILLA supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "particles::tick_bench::particle_tick_cost",
+    "path": "crates/sunrise-client-render/src/particles/tick_bench.rs",
+    "reason": "a measurement, not a check",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: a measurement, not a check. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-level",
+    "target": "lib",
+    "test": "chunk_streamer::forced_cover::tests::forced_cover_cost",
+    "path": "crates/sunrise-level/src/chunk_streamer/forced_cover.rs",
+    "reason": "timings; run with --release --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: timings; run with --release --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-level",
+    "target": "lib",
+    "test": "chunk_streamer::tests::generation_scan_benchmark",
+    "path": "crates/sunrise-level/src/chunk_streamer.rs",
+    "reason": "reproducible actual generation scheduler benchmark; run with --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: reproducible actual generation scheduler benchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "test:it",
+    "test": "atomic_member_values::reads_of_atomic_members_see_the_atomic_updates",
+    "path": "crates/sunrise-client-render/tests/it/atomic_member_values.rs",
+    "reason": "requires a host GPU; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client-render.txt: requires a host GPU; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "test:it",
+    "test": "fragment_output_components::component_qualified_outputs_write_their_own_channels",
+    "path": "crates/sunrise-client-render/tests/it/fragment_output_components.rs",
+    "reason": "requires a host GPU; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client-render.txt: requires a host GPU; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "test:it",
+    "test": "sunrise_shader::sunrise_sectors_match_reference_on_real_gpu",
+    "path": "crates/sunrise-client-render/tests/it/sunrise_shader.rs",
+    "reason": "requires a host GPU; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client-render.txt: requires a host GPU; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "test:it",
+    "test": "texture_matrix::texture_matrix_is_the_identity_in_the_vertex_stage_and_zero_in_the_fragment_stage",
+    "path": "crates/sunrise-client-render/tests/it/texture_matrix.rs",
+    "reason": "requires a host GPU; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client-render.txt: requires a host GPU; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "test:it",
+    "test": "uniform_initial_render::authored_defaults_render_and_runtime_values_override_including_zero",
+    "path": "crates/sunrise-client-render/tests/it/uniform_initial_render.rs",
+    "reason": "requires a host GPU; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client-render.txt: requires a host GPU; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "test:world_view_slots",
+    "test": "world_view_slot_delivers_only_drawable_requests",
+    "path": "crates/sunrise-client-render/tests/world_view_slots.rs",
+    "reason": "requires a Vulkan/Metal/DX12 adapter",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client-render.txt: requires a Vulkan/Metal/DX12 adapter; cargo test -p sunrise-client-render --test world_view_slots -- --ignored. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-core",
+    "target": "lib",
+    "test": "paletted::tests::benchmark_pack",
+    "path": "crates/sunrise-core/src/paletted.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-core.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-core",
+    "target": "lib",
+    "test": "paletted::tests::benchmark_palette_ids",
+    "path": "crates/sunrise-core/src/paletted.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-core.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-core",
+    "target": "lib",
+    "test": "paletted::tests::benchmark_unpack",
+    "path": "crates/sunrise-core/src/paletted.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-core.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-core",
+    "target": "lib",
+    "test": "random::positional::tests::benchmark_legacy_positional_at",
+    "path": "crates/sunrise-core/src/random/positional.rs",
+    "reason": "benchmark",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-core.txt: benchmark. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-items",
+    "target": "lib",
+    "test": "item_data::tests::benchmark_decode_components",
+    "path": "crates/sunrise-items/src/item_data.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-native-build",
+    "target": "lib",
+    "test": "api::tests::wrapper_owns_holder_marker",
+    "path": "crates/sunrise-native-build/src/api.rs",
+    "reason": "daily: starts rustc",
+    "rationale": "Existing parity-harness step in tools/ci/ignored-tests/native-wrapper.txt; #4065 supplies its independent oracle/private fixture and drives it separately, not as a prepared-resource daily test."
+  },
+  {
+    "package": "sunrise-native-build",
+    "target": "lib",
+    "test": "registry_compile::tests::real_sdk_registry_compile",
+    "path": "crates/sunrise-native-build/src/registry_compile.rs",
+    "reason": "requires an explicitly prepared private SDK, mod and launcher executable",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-native-build.txt: requires an explicitly prepared private SDK, mod and launcher executable. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-mod-api-gen",
+    "target": "lib",
+    "test": "patch::census::refusal_census",
+    "path": "crates/sunrise-mod-api-gen/src/patch.rs",
+    "reason": "measurement: prints the census",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-mod-api-gen.txt: measurement: prints the census. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-mod-api-gen",
+    "target": "lib",
+    "test": "patch::spike::write_patch_crate",
+    "path": "crates/sunrise-mod-api-gen/src/patch.rs",
+    "reason": "manual: writes a patch crate",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-mod-api-gen.txt: manual: writes a patch crate. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-mod-package",
+    "target": "lib",
+    "test": "holder::game_entry::tests::write_missing_registration_actor",
+    "path": "crates/sunrise-mod-package/src/holder/game_entry.rs",
+    "reason": "fixture writer subprocess only",
+    "rationale": "Existing explicit manual runner subprocess in tools/ci/ignored-tests/manual-sunrise-mod-package.txt: fixture writer subprocess only. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-mod-vocab",
+    "target": "lib",
+    "test": "hooks_tests::subscriber_tick_benchmark",
+    "path": "crates/sunrise-mod-vocab/src/hooks_tests.rs",
+    "reason": "optimized hot-hook microbenchmark",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-mod-vocab.txt: optimized hot-hook microbenchmark. Optimized microbenchmark, not selected by daily shards."
+  },
+  {
+    "package": "sunrise-perf",
+    "target": "test:it",
+    "test": "pacing_fixture::write_the_pacing_fixture",
+    "path": "crates/sunrise-perf/tests/it/pacing_fixture.rs",
+    "reason": "rewrites tests/fixtures/pacing_slow_frames.hzperf",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-perf.txt: rewrites tests/fixtures/pacing_slow_frames.hzperf. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-protocol",
+    "target": "lib",
+    "test": "connection::tests::packet_decoder_in_memory_microbenchmark",
+    "path": "crates/sunrise-protocol/src/connection.rs",
+    "reason": "manual release-mode microbenchmark",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-protocol.txt: manual release-mode microbenchmark. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-server",
+    "target": "lib",
+    "test": "service::tests::windows_task_installs_without_elevation",
+    "path": "crates/sunrise-server/src/service.rs",
+    "reason": "creates a scheduled task on this computer",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-server.txt: creates a scheduled task on this computer (Windows only). Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-shaders",
+    "target": "test:it",
+    "test": "real_packs::real_packs_read",
+    "path": "crates/sunrise-shaders/tests/it/real_packs.rs",
+    "reason": "needs SUNRISE_TEST_SHADER_PACKS",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-shaders.txt: needs SUNRISE_TEST_SHADER_PACKS. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-threads",
+    "target": "lib",
+    "test": "sampler::tests::handler_cost_per_sample",
+    "path": "crates/sunrise-threads/src/sampler/tests.rs",
+    "reason": "measurement: cargo test -p sunrise-threads --release handler_cost -- --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-threads.txt: measurement: cargo test -p sunrise-threads --release handler_cost -- --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-threads",
+    "target": "lib",
+    "test": "sampler::tests::unwind_cost_per_sample",
+    "path": "crates/sunrise-threads/src/sampler/tests.rs",
+    "reason": "measurement: cargo test -p sunrise-threads --release unwind_cost -- --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-threads.txt: measurement: cargo test -p sunrise-threads --release unwind_cost -- --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-threads",
+    "target": "lib",
+    "test": "work::tests::store_cost",
+    "path": "crates/sunrise-threads/src/work/tests.rs",
+    "reason": "measurement: cargo test -p sunrise-threads --release store_cost -- --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-threads.txt: measurement: cargo test -p sunrise-threads --release store_cost -- --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-world",
+    "target": "lib",
+    "test": "chunk::tests::benchmark_section_get_set",
+    "path": "crates/sunrise-world/src/chunk.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: microbenchmark; run with --ignored --nocapture. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-world",
+    "target": "lib",
+    "test": "worldgen::terrain::tests::benchmark_fill_noise",
+    "path": "crates/sunrise-world/src/worldgen/terrain.rs",
+    "reason": "benchmark",
+    "rationale": "Opt-in measurement, not an ordinary daily correctness check: benchmark. Run by hand on an idle machine with the optimized profile and its explicitly requested inputs; all assertions remain in the test."
+  },
+  {
+    "package": "sunrise-world",
+    "target": "test:it",
+    "test": "world_io::benchmark_saving_into_a_full_region",
+    "path": "crates/sunrise-world/tests/it/world_io.rs",
+    "reason": "microbenchmark; run with --ignored --nocapture",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-world.txt: microbenchmark; run with --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::native_special_renderers::cost_tests::special_item_draw_cost",
+    "path": "crates/sunrise-client/src/cut_layout/game/modding/native_special_renderers/cost_tests.rs",
+    "reason": "measurement; needs SUNRISE_TEST_RESOURCES",
+    "rationale": "Existing explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-client.txt: the per-draw cost table in docs/performance/special-item-renderers.md, run by hand with SUNRISE_TEST_RESOURCES, --profile fast --ignored --nocapture. Not selected by daily shards."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::campfire::block_entity_items_tests::block_entity_items_match_the_vanilla_cases",
+    "path": "crates/sunrise-client/src/cut_layout/game/blocks/tests/block_entity_items_tests.rs",
+    "reason": "run through tools/test_block_entity_item_geometry_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_block_entity_item_geometry_parity.py writes the cases and the vanilla oracle's answers and sets SUNRISE_BLOCK_ENTITY_ITEM_CASES/_OUT, without which the test panics, so it cannot run as a prepared-resource daily test."
+  },
+  {
+    "package": "cargo-sunrise-mod",
+    "target": "test:build_errors",
+    "test": "a_failed_native_build_names_the_authors_file_and_not_the_cache_copy",
+    "path": "crates/cargo-sunrise-mod/tests/build_errors.rs",
+    "reason": "book-quickstart.yml: the run's own SDK",
+    "rationale": "Builds a starter native mod that `cargo sunrise-mod new` pins to the Nightly, so it needs the daily run's own SDK as that Nightly (SUNRISE_SDK_BASE, with SUNRISE_SDK_TRUSTED_KEY): against the published one it would test that SDK and fail whenever main's tool reads a newer SDK format. book-quickstart.yml assembles that SDK and runs it there by exact name with --ignored; its manual row is in tools/ci/ignored-tests/manual-cargo-sunrise-mod.txt."
+  },
+  {
+    "package": "cargo-sunrise-mod",
+    "target": "test:build_errors",
+    "test": "a_failed_registry_build_names_the_authors_file_and_a_good_one_still_builds",
+    "path": "crates/cargo-sunrise-mod/tests/build_errors.rs",
+    "reason": "book-quickstart.yml: the run's own SDK",
+    "rationale": "Builds a starter native mod that `cargo sunrise-mod new` pins to the Nightly, so it needs the daily run's own SDK as that Nightly (SUNRISE_SDK_BASE, with SUNRISE_SDK_TRUSTED_KEY): against the published one it would test that SDK and fail whenever main's tool reads a newer SDK format. book-quickstart.yml assembles that SDK and runs it there by exact name with --ignored; its manual row is in tools/ci/ignored-tests/manual-cargo-sunrise-mod.txt."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::finalize::load_tests::a_loaded_health_is_clamped_to_the_loaded_max_health",
+    "path": "crates/sunrise-sim/src/mobs/finalize_load_tests.rs",
+    "reason": "run by tools/test_mob_attribute_nbt_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_attribute_nbt_parity.py records the vanilla 26.3 loaded-health witness into .local and runs this test against it through SUNRISE_MOB_LOADED_HEALTH_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::cube::own_base_tests::a_cube_keeps_the_bases_its_own_size_set",
+    "path": "crates/sunrise-sim/src/mobs/cube.rs",
+    "reason": "run by tools/test_mob_attribute_nbt_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_attribute_nbt_parity.py records the vanilla 26.3 mob attribute NBT witness into .local and runs this test against it through SUNRISE_MOB_ATTRIBUTE_NBT_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::view::tests::cull_frustum_matches_26_3_witness_with_zoom_widen_and_bob",
+    "path": "crates/sunrise-client-render/src/gfx/view.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-gameplay",
+    "target": "lib",
+    "test": "game::client_side::interactions::tests::interaction_negative_height_bounds_invert_downward_26_3",
+    "path": "crates/sunrise-client-gameplay/src/game/items/interactions.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-gameplay",
+    "target": "lib",
+    "test": "game::client_side::interactions::tests::interaction_unsynced_default_sync_and_pose_sync_seat_height_26_3",
+    "path": "crates/sunrise-client-gameplay/src/game/items/interactions.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_death_tests::a_spectated_dying_living_entity_squeezes_the_fov_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_death_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera death FOV witness into .local and runs this test against it through SUNRISE_CAMERA_DEATH_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_draw_tests::local_player_and_camera_entity_draw_like_the_real_client",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_draw_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera draw witness into .local and runs this test against it through SUNRISE_CAMERA_DRAW_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::any_tracked_entity_resolves_as_camera_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::block_outline_requires_player_camera_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::camera_consumers_bob_fog_dark_disc_and_vignette_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::camera_consumers_streaming_particles_debug_and_spectator_crosshair_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::camera_entity_excluded_from_pick_for_all_pickable_kinds_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::camera_entity_hidden_in_first_person_for_all_kinds_and_local_player_hidden_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::camera_player_fov_modifier_and_death_isolation_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::culling_near_plane_uses_max_of_fov_and_option_fov_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::frozen_camera_partial_tick_matches_26_3_witness",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::interaction_camera_eye_rotation_move_and_teleport_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::particle_camera_before_first_frame_and_after_reset_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::removing_camera_entity_keeps_detached_camera_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::sleeping_spectated_living_entity_bed_view_and_visibility_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::review_followup_camera_parity_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::camera_parity_red_tests::spectated_rider_mount_attributes_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_parity_red_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera parity witness into .local and runs this test against it through SUNRISE_CAMERA_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::remote_client::client_camera_tests::a_named_mob_the_server_camera_is_attached_to_shows_no_name_tag",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/client_camera_tests_client.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera name-tag witness into .local and runs this test against it through SUNRISE_NAME_TAG_CAMERA_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::client_hud_camera_tests::hud_bars_follow_the_camera_player_like_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/client_hud_camera_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 HUD camera witness into .local and runs this test against it through SUNRISE_HUD_CAMERA_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::set_camera_kinds_tests::set_camera_follows_the_real_26_3_clients_camera_for_every_entity_kind",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/set_camera_kinds_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 SetCamera entity-kind witness into .local and runs this test against it through SUNRISE_SET_CAMERA_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::remote_camera::camera_mount_tests::a_spectated_rider_backs_off_by_its_living_vehicles_camera_distance",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/tests/camera_mount_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 camera mount witness into .local and runs this test against it through SUNRISE_CAMERA_MOUNT_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-gameplay",
+    "target": "lib",
+    "test": "game::client_side::remote_camera::camera_tests::a_spectated_sleeping_villager_shows_the_bed_view",
+    "path": "crates/sunrise-client-gameplay/src/game/network/tests/remote_camera_tests.rs",
+    "reason": "run by tools/test_camera_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_camera_parity.py records the vanilla 26.3 sleeping camera witness into .local and runs this test against it through SUNRISE_REMOTE_CAMERA_SLEEPING_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::entity_batch::tests::classic_polygon_offset_text_quads_sort_far_to_near_like_vanilla_26_3",
+    "path": "crates/sunrise-client-render/src/gfx/entity_batch.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::entity_batch::tests::classic_translucent_item_quads_sort_far_to_near_like_vanilla_26_3",
+    "path": "crates/sunrise-client-render/src/gfx/entity_batch.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "gfx::oit_features::tests::oit_text_polygon_offset_depth_bias_matches_vanilla_26_3",
+    "path": "crates/sunrise-client-render/src/gfx/oit_features.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "hud::tests::atlas::packed_sprites_have_clamp_to_edge_padding_matching_vanilla_26_3",
+    "path": "crates/sunrise-client-render/src/hud/tests/atlas.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-render",
+    "target": "lib",
+    "test": "hud::tests::text::missing_glyph_quads_match_vanilla_26_3_witness",
+    "path": "crates/sunrise-client-render/src/hud/tests/text.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-lib",
+    "target": "lib",
+    "test": "text_display::tests::non_unit_quaternion_blend_and_matrix_match_vanilla_26_3_bits",
+    "path": "crates/sunrise-client/src/text_display.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-lib",
+    "target": "lib",
+    "test": "text_display::tests::negative_width_or_height_culling_box_matches_vanilla_26_3_bits",
+    "path": "crates/sunrise-client/src/text_display.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-lib",
+    "target": "lib",
+    "test": "text_display::tests::billboard_matrix_matches_vanilla_26_3_bits",
+    "path": "crates/sunrise-client/src/text_display.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::initial_start_min_value_and_duration_edge_cases_match_vanilla_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::teleport_duration_unclamped_negative_same_target_and_rotation_match_vanilla_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::display_shadow_respects_pre_tick_and_invisibility_flag_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::display_camera_angles_and_billboard_use_active_camera_not_player_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::display_lifecycle_pre_tick_deferred_swap_live_culling_and_culled_progress_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::text_display_render_order_solid_split_and_see_through_sort_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::text_display_resolves_inline_player_head_profiles_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::bold_missing_glyph_displays_and_block_display_83224_match_vanilla_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::text_displays::display_parity_tests::review_parity_witness_matches_vanilla_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/text_displays/display_parity_tests.rs",
+    "reason": "run by tools/test_displays_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_displays_parity.py records the vanilla 26.3 display witness into .local and runs this test against it through SUNRISE_DISPLAY_PARITY_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectile_targets_tests::witness_armor_stand_targets",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectile_targets_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectile_targets_tests::witness_painting_and_cushion_targets",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectile_targets_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectile_targets_tests::witness_item_frame_targets",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectile_targets_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectile_targets_tests::witness_leash_knot_targets",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectile_targets_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectile_targets_tests::witness_falling_block_targets",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectile_targets_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::fishing::fishing_targets_tests::witness_fishing_bobber_targets",
+    "path": "crates/sunrise-client/src/cut_layout/game/items/fishing_tests/fishing_targets_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectiles_120_124_tests::witness_spectator_player_120",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectiles_120_124_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectiles_120_124_tests::witness_wind_charge_end_crystal_121",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectiles_120_124_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectiles_120_124_tests::witness_trident_enderman_dodge_122",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectiles_120_124_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectiles_120_124_tests::witness_piercing_arrow_multihit_123",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectiles_120_124_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectiles_120_124_tests::witness_firework_rocket_targets_124",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectiles_120_124_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectiles_120_124_tests::witness_review_round1_regressions",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectiles_120_124_tests.rs",
+    "reason": "run by tools/test_projectile_targets_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_projectile_targets_parity.py records the vanilla 26.3 projectile witnesses into .local and runs this test against them through SUNRISE_PROJECTILE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::commands::data::eye_item_tests::a_summoned_eye_saves_its_normalised_item_live_and_after_a_reload",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/commands/data/eye_item_tests.rs",
+    "reason": "run by tools/test_eye_item_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_eye_item_parity.py records the vanilla 26.3 eye_of_ender Item witness into .local and runs this test against it through SUNRISE_EYE_ITEM_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "projectiles::tests::a_shulker_bullet_turns_halfway_towards_its_motion_26_3",
+    "path": "crates/sunrise-sim/src/projectiles.rs",
+    "reason": "run by tools/test_shulker_bullet_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_shulker_bullet_parity.py records the vanilla 26.3 shulker bullet turn witness into .local and runs this test against it through SUNRISE_SHULKER_BULLET_TURN_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::commands::data::rotation_tests::a_cloud_and_a_falling_block_save_the_rotation_they_were_loaded_with",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/commands/data/rotation_tests.rs",
+    "reason": "run by tools/test_cloud_falling_loaded_rotation_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_cloud_falling_loaded_rotation_parity.py records the vanilla 26.3 cloud and falling-block loaded Rotation witness into .local and runs this test against it through SUNRISE_CLOUD_FALLING_ROTATION_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::sulfur_cube::tnt_rule_tests::a_loaded_fuse_is_kept_as_it_is_and_leaves_invulnerable_alone",
+    "path": "crates/sunrise-sim/src/mobs/sulfur_cube.rs",
+    "reason": "run by tools/test_sulfur_cube_fuse_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_sulfur_cube_fuse_parity.py records the vanilla 26.3 sulfur cube fuse witnesses into .local and runs this test against them through SUNRISE_SULFUR_CUBE_FUSE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-gameplay",
+    "target": "lib",
+    "test": "game::server_side::lan::sources_tests::a_loaded_sulfur_cube_fuse_matches_the_pinned_oracle",
+    "path": "crates/sunrise-gameplay/src/game/network/lan/sulfur_cube_meta_tests.rs",
+    "reason": "run by tools/test_sulfur_cube_fuse_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_sulfur_cube_fuse_parity.py records the vanilla 26.3 sulfur cube fuse witnesses into .local and runs this test against them through SUNRISE_SULFUR_CUBE_FUSE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client-gameplay",
+    "target": "lib",
+    "test": "game::client_side::remote_mob_data::tests::sulfur_cube_max_fuse_sets_the_client_fuse",
+    "path": "crates/sunrise-client-gameplay/src/game/network/remote_mob_data.rs",
+    "reason": "run by tools/test_sulfur_cube_fuse_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_sulfur_cube_fuse_parity.py records the vanilla 26.3 sulfur cube fuse witnesses into .local and runs this test against them through SUNRISE_SULFUR_CUBE_FUSE_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::stand_low_health_tests::a_stand_breaks_on_low_health_only_through_damage_and_a_dead_one_goes_at_twenty",
+    "path": "crates/sunrise-client/src/cut_layout/game/entities/stand_low_health_tests.rs",
+    "reason": "run by tools/test_stand_low_health_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_stand_low_health_parity.py records the vanilla 26.3 armor-stand low-health witness into .local and runs this test against it through SUNRISE_STAND_LOW_HEALTH_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::lan_pvp::arrow_hit_sound_tests::an_arrow_that_hurts_another_player_dings_its_shooter",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/lan_pvp.rs",
+    "reason": "run by tools/test_arrow_hit_ding_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_arrow_hit_ding_parity.py records the vanilla 26.3 arrow-hit witness into .local and runs this test against it through SUNRISE_ARROW_HIT_DING_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::shulker::saved_bytes_tests::a_loaded_shulker_has_no_motion_and_keeps_its_yaw",
+    "path": "crates/sunrise-sim/src/mobs/shulker.rs",
+    "reason": "run by tools/test_shulker_motion_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_shulker_motion_parity.py records the vanilla 26.3 shulker motion witness into .local and runs this test against it through SUNRISE_SHULKER_MOTION_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::shulker::saved_bytes_tests::a_noai_shulker_in_flowing_water_keeps_zero_motion",
+    "path": "crates/sunrise-sim/src/mobs/shulker.rs",
+    "reason": "run by tools/test_shulker_motion_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_shulker_motion_parity.py records the vanilla 26.3 shulker motion witness into .local and runs this test against it through SUNRISE_SHULKER_MOTION_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-items",
+    "target": "lib",
+    "test": "item_data::ingredient_components::tests::writable_book_pages_keep_their_filtered_text",
+    "path": "crates/sunrise-items/src/item_data/ingredient_components.rs",
+    "reason": "run by tools/test_writable_book_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_writable_book_parity.py records the vanilla 26.3 writable-book witness into .local and runs this test against it through SUNRISE_WRITABLE_BOOK_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::native_client_screens::client_screen_tests::done_on_an_unedited_book_sends_it_and_drops_its_filtered_text",
+    "path": "crates/sunrise-client/src/cut_layout/game/interface/native_client_screens.rs",
+    "reason": "run by tools/test_writable_book_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_writable_book_parity.py records the vanilla 26.3 writable-book witness into .local and runs this test against it through SUNRISE_WRITABLE_BOOK_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::ai::oxygen_bonus_tests::a_mob_losing_air_under_water_saves_oxygen_bonus",
+    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "reason": "run by tools/test_mob_oxygen_bonus_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_oxygen_bonus_parity.py records the vanilla 26.3 underwater oxygen_bonus witness into .local and runs this test against it through SUNRISE_MOB_OXYGEN_BONUS_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::ai::noai_ridden_tests::a_ridden_noai_donkey_travels_and_turns_with_its_rider",
+    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "reason": "run by tools/test_noai_ridden_travel_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_noai_ridden_travel_parity.py records the vanilla 26.3 ridden NoAI donkey travel witness into .local and runs this test against it through SUNRISE_NOAI_RIDDEN_TRAVEL_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::falling_blocks::moving_piston_tests::a_falling_block_resting_in_a_moving_piston_cell_stays",
+    "path": "crates/sunrise-client/src/cut_layout/game/blocks/falling_blocks/moving_piston_tests.rs",
+    "reason": "run by tools/test_falling_moving_piston_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_falling_moving_piston_parity.py records the vanilla 26.3 moving-piston falling-block witness into .local and runs this test against it through SUNRISE_FALLING_MOVING_PISTON_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::native_hooks::render_tooltip_texture::render_tooltip_texture_tests::an_items_tooltip_style_draws_its_own_sprites",
+    "path": "crates/sunrise-client/src/cut_layout/game/native_hooks/render_tooltip_texture.rs",
+    "reason": "run by tools/test_tooltip_display_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_tooltip_display_parity.py records the vanilla 26.3 tooltip_style sprites witness into .local and runs this test against it through SUNRISE_TOOLTIP_STYLE_SPRITES_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "item_sync::tests::a_tooltip_style_crosses_the_wire",
+    "path": "crates/sunrise-sim/src/item_sync.rs",
+    "reason": "run by tools/test_item_wire_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_item_wire_parity.py records the vanilla 26.3 tooltip_style wire witness into .local and runs this test against it through SUNRISE_TOOLTIP_STYLE_WIRE_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::ai::burn_and_rose_tests::a_mob_loaded_in_lava_burns_on_its_first_tick",
+    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "reason": "run by tools/test_first_tick_lava_burn_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_first_tick_lava_burn_parity.py records the vanilla 26.3 first-tick lava burn witness into .local and runs this test against it through SUNRISE_FIRST_TICK_LAVA_BURN_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::ai::noai_breather_air_tests::noai_breathers_keep_air_above_their_maximum",
+    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "reason": "run by tools/test_noai_breather_air_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_noai_breather_air_parity.py records the vanilla 26.3 NoAI breather air witness into .local and runs this test against it through SUNRISE_NOAI_BREATHER_AIR_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::ai::noai_breather_air_tests::noai_breathers_match_the_pinned_oracle",
+    "path": "crates/sunrise-sim/src/mobs/ai.rs",
+    "reason": "run by tools/test_noai_breather_air_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_noai_breather_air_parity.py records the vanilla 26.3 NoAI breather air witness into .local and runs this test against it through SUNRISE_NOAI_BREATHER_AIR_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::commands::data::portal_cooldown_tests::a_mob_saves_its_live_portal_cooldown",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/commands/data/portal_cooldown_tests.rs",
+    "reason": "run by tools/test_mob_portal_cooldown_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_portal_cooldown_parity.py records the vanilla 26.3 mob portal cooldown witness into .local and runs this test against it through SUNRISE_MOB_PORTAL_COOLDOWN_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::commands::data::stand_living_tests::an_armor_stand_ticks_its_living_counters",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/commands/data/stand_living_tests.rs",
+    "reason": "run by tools/test_stand_living_counters_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_stand_living_counters_parity.py records the vanilla 26.3 armor stand living counters witness into .local and runs this test against it through SUNRISE_STAND_LIVING_COUNTERS_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::fox::pounce_turn_tests::the_pounce_turn_matches_the_pinned_oracle",
+    "path": "crates/sunrise-sim/src/mobs/fox.rs",
+    "reason": "run by tools/test_mob_turn_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_turn_parity.py records the vanilla 26.3 mob-turn witnesses into .local and runs this test against them through SUNRISE_MOB_TURN_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "mobs::dolphin::jump_turn_tests::the_jump_turn_matches_the_pinned_oracle",
+    "path": "crates/sunrise-sim/src/mobs/dolphin.rs",
+    "reason": "run by tools/test_mob_turn_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_turn_parity.py records the vanilla 26.3 mob-turn witnesses into .local and runs this test against them through SUNRISE_MOB_TURN_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-gameplay",
+    "target": "lib",
+    "test": "game::server_side::dragon::tests::the_scanning_turn_matches_the_pinned_oracle",
+    "path": "crates/sunrise-gameplay/src/game/mobs/dragon.rs",
+    "reason": "run by tools/test_mob_turn_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_turn_parity.py records the vanilla 26.3 mob-turn witnesses into .local and runs this test against them through SUNRISE_MOB_TURN_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::tests::client_read_tests::look_at_matches_the_pinned_oracle",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/client_read_tests.rs",
+    "reason": "run by tools/test_mob_turn_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_mob_turn_parity.py records the vanilla 26.3 mob-turn witnesses into .local and runs this test against them through SUNRISE_MOB_TURN_WITNESS_DIR, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::fangs::ticking_tests::fangs_and_an_ominous_item_spawner_outside_the_ticking_chunks_do_not_tick",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/fangs/ticking_tests.rs",
+    "reason": "run by tools/test_fangs_ticking_gate_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_fangs_ticking_gate_parity.py records the vanilla 26.3 fangs/spawner ticking-gate witness into .local and runs this test against it through SUNRISE_FANGS_TICKING_GATE_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::fangs::ticking_tests::fangs_and_an_ominous_item_spawner_pause_on_scheduled_ticket_removal_and_resume_26_3",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/fangs/ticking_tests.rs",
+    "reason": "run by tools/test_fangs_ticking_gate_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_fangs_ticking_gate_parity.py records the vanilla 26.3 fangs/spawner ticking-gate witness into .local and runs this test against it through SUNRISE_FANGS_TICKING_GATE_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::creatures::projectile_batch_tests::continuing_wind_charge_keeps_tick_order_and_skips_relaunch_in_batched_pass",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/creatures/projectile_batch_tests.rs",
+    "reason": "run by tools/test_bounced_projectile_tick_order_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_bounced_projectile_tick_order_parity.py records the vanilla 26.3 wind-charge continuation witness into .local and runs this test against it through SUNRISE_WIND_CONTINUATION_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::persist::thrown_item_tests::a_moved_thrown_item_projectile_saves_its_loaded_item",
+    "path": "crates/sunrise-client/src/cut_layout/game/world/persist/thrown_item_tests.rs",
+    "reason": "run by tools/test_thrown_item_save_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_thrown_item_save_parity.py records the vanilla 26.3 moved thrown-item save witness into .local and runs this test against it through SUNRISE_THROWN_ITEM_SAVE_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::commands::summon_item_orb_tests::summon_replies_with_the_custom_name_of_every_kind",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/commands/summon_item_orb_tests.rs",
+    "reason": "run by tools/test_summon_custom_name_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_summon_custom_name_parity.py records the vanilla 26.3 summon custom-name witness into .local and runs this test against it through SUNRISE_SUMMON_CUSTOM_NAME_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-sim",
+    "target": "lib",
+    "test": "projectiles::tests::a_fireball_turns_on_the_tick_it_hits",
+    "path": "crates/sunrise-sim/src/projectiles.rs",
+    "reason": "run by tools/test_fireball_hit_turn_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_fireball_hit_turn_parity.py records the vanilla 26.3 fireball hit-turn witness into .local and runs this test against it through SUNRISE_FIREBALL_HIT_TURN_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::client_side::potions::cloud_water_tests::a_cloud_in_water_resets_its_fall_distance_and_a_dry_one_keeps_it",
+    "path": "crates/sunrise-client/src/cut_layout/game/items/potions/cloud_water_tests.rs",
+    "reason": "run by tools/test_cloud_water_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_cloud_water_parity.py records the vanilla 26.3 cloud-water witness into .local and runs this test against it through SUNRISE_CLOUD_WATER_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::fangs::current_tests::fangs_in_a_current_are_pushed_and_fangs_in_still_water_are_not",
+    "path": "crates/sunrise-client/src/cut_layout/game/mobs/fangs/current_tests.rs",
+    "reason": "run by tools/test_fangs_fluid_current_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_fangs_fluid_current_parity.py records the vanilla 26.3 fangs fluid-current witness into .local and runs this test against it through SUNRISE_FANGS_FLUID_CURRENT_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::commands::data::fire_tests::fire_changes_on_eyes_fangs_spawners_clouds_and_bullets",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/commands/data/fire_tests.rs",
+    "reason": "run by tools/test_entity_fire_ticks_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_entity_fire_ticks_parity.py records the vanilla 26.3 entity fire-ticks witness into .local and runs this test against it through SUNRISE_ENTITY_FIRE_TICKS_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::server_side::commands::summon_bolt_tests::a_bolt_summoned_with_nbt_strikes_and_goes",
+    "path": "crates/sunrise-client/src/cut_layout/game/administration/commands/summon_bolt_tests.rs",
+    "reason": "run by tools/test_summon_bolt_nbt_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness.txt; tools/test_summon_bolt_nbt_parity.py records the vanilla 26.3 summon lightning_bolt NBT witness into .local and runs this test against it through SUNRISE_SUMMON_BOLT_NBT_WITNESS, so no recorded vanilla data is committed."
+  },
+  {
+    "package": "sunrise-render-shaderpack",
+    "target": "test:spirv_dump",
+    "test": "spirv_dump_real_packs",
+    "path": "crates/sunrise-render-shaderpack/tests/spirv_dump.rs",
+    "reason": "needs SUNRISE_TEST_SHADER_PACKS",
+    "rationale": "Explicit manual runner by-hand in tools/ci/ignored-tests/manual-sunrise-render-shaderpack-spirv-dump.txt: needs SUNRISE_TEST_SHADER_PACKS (real packs, never committed) and a new SUNRISE_SPIRV_DUMP_OUT folder. Not selected by daily shards; the committed packs' dump runs in verify (spirv_dump_matches_the_committed_manifests)."
+  },
+  {
+    "package": "sunrise-client",
+    "target": "lib",
+    "test": "cut_layout::game::remote::camera_view_tests::the_camera_entitys_effects_match_vanilla_frame_by_frame",
+    "path": "crates/sunrise-client/src/cut_layout/game/network/remote/camera_view_tests.rs",
+    "reason": "run by tools/test_camera_effects_parity.py",
+    "rationale": "Parity-harness step in tools/ci/ignored-tests/parity-harness-camera-effects.txt; tools/test_camera_effects_parity.py records the vanilla 26.3 camera-effects witness into .local and runs this test against it through SUNRISE_CAMERA_EFFECTS_WITNESS, so no recorded vanilla data is committed."
+  }
+]

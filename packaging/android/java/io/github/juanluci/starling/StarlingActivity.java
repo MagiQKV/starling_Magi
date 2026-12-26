@@ -62,7 +62,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 /**
- * The game runs in libhorizon_android (NativeActivity); this only does what the NDK cannot:
+ * The game runs in libsunrise_android (NativeActivity); this only does what the NDK cannot:
  * tells the game where its folder is (Starling in shared storage once the player allows it), hides the
  * system bars, keeps the screen on while the game is in front, tells the game how tall the
  * on-screen keyboard is (it no longer shrinks the window since edge-to-edge) and where the
@@ -75,8 +75,8 @@ import javax.crypto.spec.GCMParameterSpec;
 public class StarlingActivity extends NativeActivity {
     private DisplayPreferences displayPreferences;
     private static final int PICK_FILE = 1;
-    /** Horizon Android's folder picked: its worlds and packs come over (HorizonImport). */
-    private static final int PICK_HORIZON = 2;
+    /** Horizon Android's folder picked: its worlds and packs come over (SunriseImport). */
+    private static final int PICK_SUNRISE = 2;
     /** Android's answer to the permissions the running build's mods need. */
     private static final int MOD_PERMISSIONS = 3;
     /** The launcher's file picker (Horizon Android's): its answer goes to nativeDocumentResult. */
@@ -101,7 +101,7 @@ public class StarlingActivity extends NativeActivity {
     private void loadGame() {
         // The game's thread (android_main, which android-activity starts with std's default 2 MiB
         // stack) builds the game and the world renderer in frames of about a megabyte each since
-        // Horizon of 2026-11, past that stack's end. Rust's threads take this size unless they ask
+        // Sunrise of 2026-11, past that stack's end. Rust's threads take this size unless they ask
         // for one, and std reads it once, at the first thread: before the library is loaded. As
         // Linux gives a desktop game's main thread; the player's own setting is kept.
         try {
@@ -135,7 +135,7 @@ public class StarlingActivity extends NativeActivity {
                 NativeMods.failed(this, e.getMessage());
             }
         }
-        System.loadLibrary("horizon_android");
+        System.loadLibrary("sunrise_android");
     }
 
     /** The keyboard's height in window pixels, 0 when it is hidden (android_lib.rs). */
@@ -486,9 +486,9 @@ public class StarlingActivity extends NativeActivity {
         } else if (requestCode == PICK_DEEPSEEK && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
             LauncherActivity.receiveInto(this, data.getData(), "deepseek-attach", null);
-        } else if (requestCode == PICK_HORIZON && resultCode == RESULT_OK && data != null
+        } else if (requestCode == PICK_SUNRISE && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
-            HorizonImport.start(this, data.getData());
+            SunriseImport.start(this, data.getData());
         } else if (requestCode == PICK_DOCUMENT) {
             nativeDocumentResult(requestCode, resultCode,
                     data == null || data.getData() == null ? null : data.getData().toString());
@@ -852,23 +852,23 @@ public class StarlingActivity extends NativeActivity {
     }
 
     /** Whether Horizon Android is on the phone, so its worlds can come over (the setup asks). */
-    public boolean horizonAndroidInstalled() {
-        return HorizonImport.installed(this);
+    public boolean sunriseAndroidInstalled() {
+        return SunriseImport.installed(this);
     }
 
     /**
      * The system's folder picker on Horizon Android's folder; its worlds and packs go to the
-     * game's import inbox (HorizonImport). False when it is not installed or nothing can pick.
+     * game's import inbox (SunriseImport). False when it is not installed or nothing can pick.
      */
-    public boolean importFromHorizonAndroid() {
-        if (!HorizonImport.installed(this)) {
+    public boolean importFromSunriseAndroid() {
+        if (!SunriseImport.installed(this)) {
             return false;
         }
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    startActivityForResult(HorizonImport.picker(), PICK_HORIZON);
+                    startActivityForResult(SunriseImport.picker(), PICK_SUNRISE);
                 } catch (ActivityNotFoundException e) {
                     // No folder picker: nothing to show.
                 }
@@ -1013,6 +1013,53 @@ public class StarlingActivity extends NativeActivity {
             }
         }
         return best;
+    }
+
+    /**
+     * The display mode of the screen's size whose refresh rate is the slowest at or above `hz`
+     * (the fastest when `hz` is 0 or none reaches it), asked of the window. ANativeWindow's frame
+     * rate vote alone left a OnePlus (#1346) at 60 Hz with the game drawing 200 frames a second;
+     * the window's preferred mode is what such phones follow.
+     */
+    @SuppressWarnings("deprecation")
+    public void preferRefreshRate(final float hz) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                android.view.Display display = Build.VERSION.SDK_INT >= 30
+                        ? getDisplay()
+                        : getWindowManager().getDefaultDisplay();
+                if (display == null || getWindow() == null) {
+                    return;
+                }
+                android.view.Display.Mode current = display.getMode();
+                android.view.Display.Mode fastest = null;
+                android.view.Display.Mode fitting = null;
+                for (android.view.Display.Mode mode : display.getSupportedModes()) {
+                    if (mode.getPhysicalWidth() != current.getPhysicalWidth()
+                            || mode.getPhysicalHeight() != current.getPhysicalHeight()) {
+                        continue;
+                    }
+                    float rate = mode.getRefreshRate();
+                    if (fastest == null || rate > fastest.getRefreshRate()) {
+                        fastest = mode;
+                    }
+                    if (hz > 0 && rate >= hz - 0.5f
+                            && (fitting == null || rate < fitting.getRefreshRate())) {
+                        fitting = mode;
+                    }
+                }
+                android.view.Display.Mode chosen = fitting != null ? fitting : fastest;
+                if (chosen == null) {
+                    return;
+                }
+                android.view.WindowManager.LayoutParams params = getWindow().getAttributes();
+                if (params.preferredDisplayModeId != chosen.getModeId()) {
+                    params.preferredDisplayModeId = chosen.getModeId();
+                    getWindow().setAttributes(params);
+                }
+            }
+        });
     }
 
     /** This APK's version (versionName), which the update prompt compares with the latest

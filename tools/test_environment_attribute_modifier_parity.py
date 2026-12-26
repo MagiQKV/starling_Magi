@@ -5,10 +5,12 @@ import json
 import random
 import struct
 
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab, oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 
 def f32(x):
@@ -79,4 +81,4 @@ if __name__ == '__main__':
         'environment_attribute_modifier_fixture', cases,
         'EnvironmentAttributeMap.Entry codec and AttributeModifier.apply for float, angle, RGB, ARGB and boolean '
         'attributes, with AttributeRange.sanitize',
-        sources=[lab.ROOT / 'crates/horizon-world/src/environment_attributes.rs'])
+        sources=[lab.ROOT / 'crates/sunrise-world/src/environment_attributes.rs'])

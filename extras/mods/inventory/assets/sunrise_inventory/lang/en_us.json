@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Sorting",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks controls",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Right-drag places one per slot, left-drag gathers the held item, Shift + left-drag moves every slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Scroll wheel moves items",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down sends one item of the slot to the other side, up brings one back.",
+  "sunrise_inventory.setting.sort": "Sort buttons",
+  "sunrise_inventory.setting.sort.tooltip": "Sorts the inventory, chests, barrels, ender chests and shulker boxes in creative tab order, merging stacks.",
+  "sunrise_inventory.setting.sort_key": "Sort key",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sorts the part under the cursor. Click, then press a key; Escape unbinds it."
+}

@@ -1,0 +1,14 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+# The cases of the shaders/ pack terrain fixtures that need flat section draws (#7078 to #7083, and the sources-reload
+# case of #7257), each re-running itself in a child process with throwaway homes under with_xvfb.py. A device has flat
+# draws only where a storage binding holds a whole section arena page, `arena::PAGE_BYTES` (256 MiB, `flat::supported`);
+# llvmpipe's `max_storage_buffer_binding_size` is 128 MiB. So they need a hardware Vulkan adapter and are reported as
+# skipped without one (#6947); on an adapter without flat draws the fixtures fail by name ("flat section draws are off
+# on this device").
+sunrise-client-render pack_block_entity_runs test:pack_block_entity_runs daily hardware-gpu
+sunrise-client-render pack_hand_terrain_quads test:pack_block_entity_runs daily hardware-gpu
+sunrise-client-render pack_terrain_ids test:pack_terrain_ids daily hardware-gpu
+sunrise-client-render pack_terrain_ids_once_sources_turn_on test:pack_terrain_ids daily hardware-gpu
+sunrise-client-render pack_terrain_normals test:pack_terrain_normals daily hardware-gpu
+sunrise-client-render pack_terrain_normals_pending_packed test:pack_terrain_normals daily hardware-gpu
+sunrise-client-render pack_terrain_normals_stream_after_flat_draws test:pack_terrain_normals daily hardware-gpu

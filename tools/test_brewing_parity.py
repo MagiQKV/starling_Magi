@@ -18,11 +18,9 @@ only the exact recipe pairs.
 import json
 from pathlib import Path
 import sys
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab
-    import oracle_harness as harness
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 POTION_ITEMS = ['potion', 'splash_potion', 'lingering_potion']
 
@@ -126,7 +124,7 @@ def tick_cases():
 
 
 def make_cases(build):
-    resources = lab.LOCAL / 'horizon-client' / '26.3'
+    resources = lab.RESOURCES
     catalog = json.loads((resources / 'items.json').read_text())
     all_recipes = recipes(resources)
     potions = sorted({p for r in all_recipes
@@ -183,6 +181,6 @@ if __name__ == '__main__':
         'bundled recipe, potion type/id and item candidate, plus the brewing-stand tick: brew time and '
         'speed multiplier, fuel uses and loading, ingredient shrink, outputs and bottle bits. --baseline '
         'leaves out the cross-product and whole-registry slot candidates; --no-tick leaves out the tick cases.',
-        sources=[lab.ROOT / 'crates/horizon-client-render/src/brewing.rs',
-                 lab.ROOT / 'crates/horizon-items/src/item_data.rs',
-                 lab.ROOT / 'crates/horizon-items/src/items.rs'])
+        sources=[lab.ROOT / 'crates/sunrise-level/src/brewing.rs',
+                 lab.ROOT / 'crates/sunrise-items/src/item_data.rs',
+                 lab.ROOT / 'crates/sunrise-items/src/items.rs'])

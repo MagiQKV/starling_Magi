@@ -6,7 +6,7 @@ connected for a while (answering keep-alives) and leave.
   vanilla_login.py --uuid NAME      print the offline UUID the server uses
 
 The server loads and saves the player's file (players/data/<uuid>.dat), so
-this checks that player data written by Horizon is accepted by vanilla:
+this checks that player data written by Sunrise is accepted by vanilla:
 its log reports the position it read, and console commands such as
 `data get entity NAME` can inspect the loaded player meanwhile.
 """
@@ -17,10 +17,11 @@ import sys
 import time
 import zlib
 
-try:
-    from . import lab
-except ImportError:
-    import lab
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab
 
 
 def string(s):

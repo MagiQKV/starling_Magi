@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Compare vanilla random ticks (and scheduled ticks) with horizon-world, state by state.
+"""Compare vanilla random ticks (and scheduled ticks) with sunrise-world, state by state.
 
 Every block state is put at the origin of a random neighbourhood and `randomTick`
 (or `tick`) is run with a seeded RNG on both sides; the resulting block changes,
 scheduled ticks, side effects and the RNG fingerprint after the call must match.
 """
 import random
-try:
-    from . import block_update_harness as h
-except ImportError:
-    import block_update_harness as h
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import block_update_harness as h
 
 
 def cases(facts, count, seed, only):

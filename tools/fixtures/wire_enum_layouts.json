@@ -51,12 +51,6 @@
       "canonical_path": "crate::world::dimension::BiomeSourceKind"
     },
     {
-      "name": "Blend",
-      "path": "crate::client::hud_layout::Blend",
-      "hash": "5027edf2d2f16269",
-      "canonical_path": "crate::client::hud_layout::Blend"
-    },
-    {
       "name": "BlockEntityError",
       "path": "crate::block::types::BlockEntityError",
       "hash": "b775b139eb9c224e",
@@ -117,12 +111,6 @@
       "canonical_path": "crate::client::camera::CameraType"
     },
     {
-      "name": "CauldronFire",
-      "path": "crate::block::cauldron_interactions::CauldronFire",
-      "hash": "81acbbcd86849277",
-      "canonical_path": "crate::block::cauldron_interactions::CauldronFire"
-    },
-    {
       "name": "ChatVisibility",
       "path": "crate::entity::types::ChatVisibility",
       "hash": "a41766187068e728",
@@ -153,22 +141,10 @@
       "canonical_path": "crate::command::command_argument::CommandArgumentKind"
     },
     {
-      "name": "ConfigEntryKind",
-      "path": "crate::content::config_files::ConfigEntryKind",
-      "hash": "f41f6f46c3f24fc5",
-      "canonical_path": "crate::content::config_files::ConfigEntryKind"
-    },
-    {
       "name": "ConfigKind",
       "path": "crate::game::ConfigKind",
       "hash": "b9dbdb5c73adc78d",
       "canonical_path": "crate::game::ConfigKind"
-    },
-    {
-      "name": "Corner",
-      "path": "crate::client::extras::Corner",
-      "hash": "35279684102ee89d",
-      "canonical_path": "crate::client::extras::Corner"
     },
     {
       "name": "CriterionTestError",
@@ -177,15 +153,10 @@
       "canonical_path": "crate::world::criteria::CriterionTestError"
     },
     {
-      "name": "DataLoadOrigin",
-      "path": "crate::world::phase::DataLoadOrigin",
-      "hash": "62bed09fc036dc1a",
-      "canonical_path": "crate::world::phase::DataLoadOrigin"
-    },
-    {
       "name": "DataMapError",
       "path": "crate::world::data_maps::DataMapError",
-      "hash": "38e6144ff0918aa9",
+      "hash": "3c338ccd2a00316e",
+      "contract_change": "arismoko/horizon#4199 appends DataMapError::InvalidKey; ordinals 0, 1, 2 remain unchanged; the frozen hash was 38e6144ff0918aa9",
       "canonical_path": "crate::world::data_maps::DataMapError"
     },
     {
@@ -215,7 +186,7 @@
     {
       "name": "DebugGroup",
       "path": "crate::client::debug_entries::DebugGroup",
-      "hash": "0ed40ec8fd186007",
+      "hash": "71b5301b988d283b",
       "canonical_path": "crate::client::debug_entries::DebugGroup"
     },
     {
@@ -257,7 +228,8 @@
     {
       "name": "DrawError",
       "path": "crate::client::world_draw::DrawError",
-      "hash": "6738751c2f3fac7a",
+      "hash": "7bfc4da231ac39e2",
+      "contract_change": "arismoko/horizon#4171 appends DrawError::TextTooDeep and DrawError::TextRefused; ordinals 0, 1, 2 remain unchanged; the frozen hash was 6738751c2f3fac7a",
       "canonical_path": "crate::client::world_draw::DrawError"
     },
     {
@@ -306,12 +278,6 @@
       "canonical_path": "crate::block::types::FakeEffect"
     },
     {
-      "name": "FileToIdConverterError",
-      "path": "crate::content::file_to_id_converter::FileToIdConverterError",
-      "hash": "1264ee92f3e87063",
-      "canonical_path": "crate::content::file_to_id_converter::FileToIdConverterError"
-    },
-    {
       "name": "FireworkShape",
       "path": "crate::item::recipe_rule::FireworkShape",
       "hash": "f30055197dbdfd54",
@@ -324,12 +290,6 @@
       "canonical_path": "crate::runtime::Flow"
     },
     {
-      "name": "FluidBoxError",
-      "path": "crate::client::fluid_draw::FluidBoxError",
-      "hash": "d9936318eaa8eaba",
-      "canonical_path": "crate::client::fluid_draw::FluidBoxError"
-    },
-    {
       "name": "FogType",
       "path": "crate::client::fog::FogType",
       "hash": "031dbdacfa581d56",
@@ -338,8 +298,9 @@
     {
       "name": "GameRuleError",
       "path": "crate::world::types::GameRuleError",
-      "hash": "e76f57d2c9f945cb",
-      "canonical_path": "crate::world::types::GameRuleError"
+      "hash": "b0678faa207c25fa",
+      "canonical_path": "crate::world::types::GameRuleError",
+      "contract_change": "arismoko/horizon#3316 appends GameRuleError::InvalidRange; ordinals 0, 1, 2 remain unchanged; the frozen hash was e76f57d2c9f945cb"
     },
     {
       "name": "Hand",
@@ -377,12 +338,6 @@
       "path": "crate::client::hud_mode::HudMode",
       "hash": "ad8b90be10cb9f30",
       "canonical_path": "crate::client::hud_mode::HudMode"
-    },
-    {
-      "name": "HumanoidPart",
-      "path": "crate::client::posed_parts::HumanoidPart",
-      "hash": "e132abe5802f54d7",
-      "canonical_path": "crate::client::posed_parts::HumanoidPart"
     },
     {
       "name": "IngredientKeysError",
@@ -445,22 +400,10 @@
       "canonical_path": "crate::world::types::LightLayer"
     },
     {
-      "name": "LoadAccess",
-      "path": "crate::world::phase::LoadAccess",
-      "hash": "37e043538dddbbc7",
-      "canonical_path": "crate::world::phase::LoadAccess"
-    },
-    {
       "name": "LogicalSide",
       "path": "crate::item::menu::LogicalSide",
       "hash": "159ff71dd6275675",
       "canonical_path": "crate::item::menu::LogicalSide"
-    },
-    {
-      "name": "LoopSide",
-      "path": "crate::world::phase::LoopSide",
-      "hash": "803b4f3ff2293bb8",
-      "canonical_path": "crate::world::phase::LoopSide"
     },
     {
       "name": "MainHand",
@@ -483,7 +426,7 @@
     {
       "name": "MoveCause",
       "path": "crate::entity::types::MoveCause",
-      "hash": "00bec45d5d6aef41",
+      "hash": "deed7d85fc9ecdfb",
       "canonical_path": "crate::entity::types::MoveCause"
     },
     {
@@ -491,12 +434,6 @@
       "path": "crate::world::types::MobCategory",
       "hash": "663292b422d610b3",
       "canonical_path": "crate::world::types::MobCategory"
-    },
-    {
-      "name": "ModPhase",
-      "path": "crate::world::phase::ModPhase",
-      "hash": "21ca5a351846af43",
-      "canonical_path": "crate::world::phase::ModPhase"
     },
     {
       "name": "ModelError",
@@ -547,12 +484,6 @@
       "canonical_path": "crate::client::pack_finders::PackType"
     },
     {
-      "name": "PackageKind",
-      "path": "crate::world::phase::PackageKind",
-      "hash": "b7d360283d1348c5",
-      "canonical_path": "crate::world::phase::PackageKind"
-    },
-    {
       "name": "ParticleBlend",
       "path": "crate::particle_groups::ParticleBlend",
       "hash": "47bb6488ff677f03",
@@ -601,12 +532,6 @@
       "canonical_path": "crate::client::render_pipeline::PipelineBlend"
     },
     {
-      "name": "PipelineVertexFormat",
-      "path": "crate::client::render_pipeline::PipelineVertexFormat",
-      "hash": "9fd68d6fbfedbcfb",
-      "canonical_path": "crate::client::render_pipeline::PipelineVertexFormat"
-    },
-    {
       "name": "Pose",
       "path": "crate::entity::mobs::Pose",
       "hash": "a59146be4f337358",
@@ -617,14 +542,6 @@
       "path": "crate::world::types::ProgressType",
       "hash": "d15b2cd0e66791ed",
       "canonical_path": "crate::world::types::ProgressType"
-    },
-    {
-      "name": "ProvidedBy",
-      "path": "crate::ProvidedBy",
-      "hash": "fe10e188155f9b86",
-      "contract_change": "arismoko/horizon#3519 appends ProvidedBy::Block; the frozen hash was 5d265204eef1d102",
-      "canonical_path": "crate::parts::shared::ProvidedBy",
-      "alias_provenance": "rustc E0603 public re-export suggestion from generated direct-type test compilation"
     },
     {
       "name": "PushReaction",
@@ -685,12 +602,6 @@
       "path": "crate::content::content_declarations::RenderShape",
       "hash": "d3ccfc9ddcb10380",
       "canonical_path": "crate::content::content_declarations::RenderShape"
-    },
-    {
-      "name": "ScheduleError",
-      "path": "crate::world::scheduler::ScheduleError",
-      "hash": "bd7d79b5cdfd02ab",
-      "canonical_path": "crate::world::scheduler::ScheduleError"
     },
     {
       "name": "ScreenOpening",
@@ -755,40 +666,10 @@
       "canonical_path": "crate::world::types::SpawnCheck"
     },
     {
-      "name": "SpawnLight",
-      "path": "crate::world::types::SpawnLight",
-      "hash": "52308115c1bf6d98",
-      "canonical_path": "crate::world::types::SpawnLight"
-    },
-    {
-      "name": "SpawnPlacementError",
-      "path": "crate::world::types::SpawnPlacementError",
-      "hash": "51c72252d1d5d3f7",
-      "canonical_path": "crate::world::types::SpawnPlacementError"
-    },
-    {
-      "name": "SpawnPlacementType",
-      "path": "crate::world::types::SpawnPlacementType",
-      "hash": "8ba0ef8dc68e1bbb",
-      "canonical_path": "crate::world::types::SpawnPlacementType"
-    },
-    {
       "name": "SpawnReason",
       "path": "crate::world::types::SpawnReason",
       "hash": "f2e8034ff82f1b76",
       "canonical_path": "crate::world::types::SpawnReason"
-    },
-    {
-      "name": "SpawnerKind",
-      "path": "crate::world::custom_spawners::SpawnerKind",
-      "hash": "d2ddf2a44e7883db",
-      "canonical_path": "crate::world::custom_spawners::SpawnerKind"
-    },
-    {
-      "name": "StackError",
-      "path": "crate::item::item_stack::StackError",
-      "hash": "e7f3dc8561be3e31",
-      "canonical_path": "crate::item::item_stack::StackError"
     },
     {
       "name": "StatType",
@@ -885,12 +766,6 @@
       "path": "crate::client::world_draw::WorldDepth",
       "hash": "4409bd351ad1b1df",
       "canonical_path": "crate::client::world_draw::WorldDepth"
-    },
-    {
-      "name": "WorldPhase",
-      "path": "crate::world::types::WorldPhase",
-      "hash": "1322c39e2b688618",
-      "canonical_path": "crate::world::types::WorldPhase"
     }
   ],
   "retired_identities": [
@@ -899,6 +774,11 @@
     "crate::content::payloads::ConnectionPhase",
     "crate::content::payloads::PayloadDirection",
     "crate::content::payloads::PayloadPhase",
-    "crate::content::payloads::PeerPolicy"
+    "crate::content::payloads::PeerPolicy",
+    "crate::item::item_stack::StackError",
+    "crate::parts::shared::ProvidedBy",
+    "crate::world::phase::DataLoadOrigin",
+    "crate::world::phase::LoopSide",
+    "crate::world::phase::PackageKind"
   ]
 }

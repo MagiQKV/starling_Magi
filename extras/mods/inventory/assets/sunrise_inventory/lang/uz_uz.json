@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Sichqonchani sozlash elementlari",
+  "sunrise_inventory.category.sorting": "Saralash tugmalari",
+  "sunrise_inventory.setting.mouse_tweaks": "Sichqonchani sozlash elementlari",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "O'ng tugmachani bosib har bir slotga bittadan joylashadi, chap tugmachani bosib ushlab turgan elementni to'playdi, Shift + chap tugmachani bosib har bir uyaga siljitadi.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "O'tkazish g'ildiragi elementlarni harakatga keltiradi",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Pastga bosish uyaning bir elementini boshqa tomonga yuboradi, yuqoriga esa yana birini qaytaradi.",
+  "sunrise_inventory.setting.sort": "Saralash tugmalari",
+  "sunrise_inventory.setting.sort.tooltip": "Inventar, sandiqlar, bochkalar, ender sandiqlar va shulker qutilarini ijodiy yorliqlar tartibida saralaydi, steklarni birlashtiradi.",
+  "sunrise_inventory.setting.sort_key": "Saralash kaliti",
+  "sunrise_inventory.setting.sort_key.tooltip": "Kursor ostidagi qismni tartiblaydi. Bosing, so'ng tugmani bosing; Escape uni bo'shatadi."
+}

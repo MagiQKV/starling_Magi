@@ -8,10 +8,11 @@ import platform
 import random
 import subprocess
 import zipfile
-try:
-    from . import lab, test_rust_parity as base, test_cuboid_model_parity as decoding
-except ImportError:
-    import lab, test_rust_parity as base, test_cuboid_model_parity as decoding
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_cuboid_model_parity as decoding
 
 
 def bundle(models, roots=None):
@@ -31,14 +32,14 @@ def corpus():
                   {'display': {'thirdperson_lefthand': {}, 'thirdperson_righthand': {'scale': [3, 2, 1]}}},
                   {'textures': {'all': 'block/dirt'}}, {'textures': {'all': '#side'}},
                   {'textures': {'side': '#absent'}}, {'textures': {'all': {'sprite': 'block/glass', 'force_translucent': True}}}]:
-        yield bundle({'horizon:parent': parent, 'horizon:child': {'parent': 'horizon:parent', **child}})
-    yield bundle({}, ['horizon:missing', 'minecraft:builtin/missing'])
-    yield bundle({'minecraft:builtin/missing': {'elements': []}, 'horizon:child': {'parent': 'builtin/missing'}})
+        yield bundle({'sunrise:parent': parent, 'sunrise:child': {'parent': 'sunrise:parent', **child}})
+    yield bundle({}, ['sunrise:missing', 'minecraft:builtin/missing'])
+    yield bundle({'minecraft:builtin/missing': {'elements': []}, 'sunrise:child': {'parent': 'builtin/missing'}})
     for chain in [
-        {'horizon:a': {'parent': 'horizon:absent'}},
-        {'horizon:a': {'parent': 'horizon:a'}},
-        {'horizon:a': {'parent': 'horizon:b'}, 'horizon:b': {'parent': 'horizon:a'}},
-        {'horizon:a': {'parent': 'horizon:b'}, 'horizon:b': {'parent': 'horizon:b'}, 'horizon:c': {'parent': 'horizon:a', 'elements': []}},
+        {'sunrise:a': {'parent': 'sunrise:absent'}},
+        {'sunrise:a': {'parent': 'sunrise:a'}},
+        {'sunrise:a': {'parent': 'sunrise:b'}, 'sunrise:b': {'parent': 'sunrise:a'}},
+        {'sunrise:a': {'parent': 'sunrise:b'}, 'sunrise:b': {'parent': 'sunrise:b'}, 'sunrise:c': {'parent': 'sunrise:a', 'elements': []}},
     ]:
         yield bundle(chain)
     for tail in ['block/stone', '#absent', '#s0000', '#s0040']:
@@ -46,19 +47,19 @@ def corpus():
             textures = {f's{i:04}': f'#s{i+1:04}' for i in range(length - 1)}
             textures[f's{length-1:04}'] = tail
             textures.update({'all': '#s0000', 'side': '#all', 'particle': '#side', '': 'block/dirt', '#all': '#'})
-            yield bundle({'horizon:chain': {'textures': textures}})
+            yield bundle({'sunrise:chain': {'textures': textures}})
     # Deep parent chains use iterative traversal, including descendant cycles.
-    for final in [{}, {'parent': 'horizon:n0'}, {'parent': 'horizon:missing'}]:
-        models = {f'horizon:n{i}': {'parent': f'horizon:n{i+1}'} for i in range(1023)}
-        models['horizon:n1023'] = final
-        yield bundle(models, ['horizon:n0', 'horizon:n512', 'horizon:n1023'])
+    for final in [{}, {'parent': 'sunrise:n0'}, {'parent': 'sunrise:missing'}]:
+        models = {f'sunrise:n{i}': {'parent': f'sunrise:n{i+1}'} for i in range(1023)}
+        models['sunrise:n1023'] = final
+        yield bundle(models, ['sunrise:n0', 'sunrise:n512', 'sunrise:n1023'])
     rng = random.Random(0x5245534f4c5645)
     for _ in range(400):
         count = rng.randrange(1, 13)
         models = {}
         for i in range(count):
             model = {}
-            if rng.randrange(4): model['parent'] = f'horizon:n{rng.randrange(count+2)}'
+            if rng.randrange(4): model['parent'] = f'sunrise:n{rng.randrange(count+2)}'
             if rng.randrange(3) == 0: model['ambientocclusion'] = rng.choice([True, False])
             if rng.randrange(3) == 0: model['gui_light'] = rng.choice(['front', 'side'])
             if rng.randrange(3) == 0: model['elements'] = rng.choice([[], [None], parent['elements']])
@@ -68,7 +69,7 @@ def corpus():
             model['textures'] = {key: rng.choice(['block/stone', '#all', '#side', '#missingno', '#', '#absent',
                                                 {'sprite': 'block/glass', 'force_translucent': True}])
                                  for key in rng.sample(['all', 'side', 'particle', '', 'missingno'], rng.randrange(6))}
-            models[f'horizon:n{i}'] = model
+            models[f'sunrise:n{i}'] = model
         yield bundle(models)
 
 
@@ -78,9 +79,9 @@ def main():
     lock, jars, libraries = base.verify_artifacts()
     build = lab.LOCAL / 'rust-model-resolution-parity'; build.mkdir(parents=True, exist_ok=True)
     report_path = build / 'report.json'; report_path.unlink(missing_ok=True)
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaModelResolutionOracle.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaModelResolutionOracle.java'
     helper = oracle.with_name('VanillaCuboidModelOracle.java')
-    crate = lab.ROOT / 'crates/horizon-assets'
+    crate = lab.ROOT / 'crates/sunrise-assets'
     sources = [oracle, helper, Path(__file__), lab.ROOT / 'tools/test_cuboid_model_parity.py',
                lab.ROOT / 'tools/lab.py', lab.ROOT / 'tools/test_rust_parity.py', lab.ROOT / 'Cargo.toml',
                lab.ROOT / 'Cargo.lock', crate / 'Cargo.toml', *sorted(crate.rglob('*.rs'))]
@@ -88,7 +89,7 @@ def main():
     with zipfile.ZipFile(jars['client']) as archive:
         names = sorted(name for name in archive.namelist() if name.startswith('assets/minecraft/models/block/') and name.endswith('.json'))
         models = {'minecraft:' + name.removeprefix('assets/minecraft/models/').removesuffix('.json'): archive.read(name).decode() for name in names}
-    rows = [{'models': models, 'roots': list(models) + ['minecraft:builtin/missing', 'horizon:missing'],
+    rows = [{'models': models, 'roots': list(models) + ['minecraft:builtin/missing', 'sunrise:missing'],
              'queries': ['particle', '#particle', 'all', '#all', 'missingno', 'unknown', '', '#']}, *corpus()]
     inputs = build / 'inputs.jsonl'; inputs.write_text(''.join(json.dumps(row) + '\n' for row in rows)); fixtures = base.source_hashes([inputs])
     classes = build / 'classes'; classes.mkdir(exist_ok=True)
@@ -96,12 +97,12 @@ def main():
         with (build / (name + '.log')).open('w') as log:
             subprocess.run(list(map(str, command)), cwd=lab.ROOT, check=True, timeout=3600, stdout=log, stderr=subprocess.STDOUT)
     dependencies = os.pathsep.join(map(str, [jars['client'], *libraries]))
-    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/horizon/src/test/java'), '-cp', dependencies, '-d', classes, oracle, helper], 'compile-java')
-    run(['cargo', 'build', '--locked', '-p', 'horizon-assets', '--example', 'model_resolution_fixture'], 'compile-rust')
+    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none','-sourcepath',str(lab.ROOT/'mods/sunrise/src/test/java'), '-cp', dependencies, '-d', classes, oracle, helper], 'compile-java')
+    run(['cargo', 'build', '--locked', '-p', 'sunrise-assets', '--example', 'model_resolution_fixture'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
     binary = Path(metadata['target_directory']) / 'debug/examples' / ('model_resolution_fixture.exe' if os.name == 'nt' else 'model_resolution_fixture')
     run([binary, inputs, build / 'rust.jsonl'], 'rust')
-    run(['java', '-Xmx512M', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaModelResolutionOracle', inputs, build / 'client.jsonl'], 'client')
+    run(['java', '-Xmx512M', '-cp', str(classes) + os.pathsep + dependencies, 'dev.sunriselab.parity.VanillaModelResolutionOracle', inputs, build / 'client.jsonl'], 'client')
     rejected = decoding.canonicalize(build / 'client.jsonl'); decoding.canonicalize(build / 'rust.jsonl')
     matched = base.compare(build / 'client.jsonl', build / 'rust.jsonl')
     base.ensure_sources_unchanged(sources, tested_sources); base.ensure_sources_unchanged([inputs], fixtures)

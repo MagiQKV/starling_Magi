@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mûs Tweaks kontrôles",
+  "sunrise_inventory.category.sorting": "Knoppen sortearje",
+  "sunrise_inventory.setting.mouse_tweaks": "Mûs Tweaks kontrôles",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Rjochts-slepe pleatst ien per slot, lofts-slepe sammelt it hâlden item, Shift + lofts-slepe ferpleatst elk slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Scroll tsjil beweecht items",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down stjoert ien item fan it slot oan 'e oare kant, up bringt ien werom.",
+  "sunrise_inventory.setting.sort": "Knoppen sortearje",
+  "sunrise_inventory.setting.sort.tooltip": "Sortearret de ynventaris, chests, barrels, ender chests en shulker doazen yn kreative ljepper folchoarder, gearfoege stacks.",
+  "sunrise_inventory.setting.sort_key": "Sortearje kaai",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sortearret it diel ûnder de rinnerke. Klikje, druk dan op in kaai; Escape ûntbindt it."
+}

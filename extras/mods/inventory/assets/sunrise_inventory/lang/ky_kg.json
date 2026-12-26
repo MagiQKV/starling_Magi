@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Чычканды Tweaks башкаруу элементтери",
+  "sunrise_inventory.category.sorting": "Сорттоо баскычтары",
+  "sunrise_inventory.setting.mouse_tweaks": "Чычканды Tweaks башкаруу элементтери",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Оңго сүйрөө ар бир уячага бирден, солго сүйрөө кармап турган нерсени чогултат, Shift + солго сүйрөө ар бир уячага жылдырат.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Сыдыруу дөңгөлөктөрү нерселерди жылдырат",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Төмөн уячанын бир нерсесин экинчи тарапка жөнөтөт, өйдө бир нерсени кайра алып келет.",
+  "sunrise_inventory.setting.sort": "Сорттоо баскычтары",
+  "sunrise_inventory.setting.sort.tooltip": "Инвентаризацияны, сандыктарды, бочкаларды, андер сандыктарын жана шулкер кутучаларын креативдүү өтмөк иретинде сорттоп, стектерди бириктирет.",
+  "sunrise_inventory.setting.sort_key": "Сорттоо ачкычы",
+  "sunrise_inventory.setting.sort_key.tooltip": "Курсордун астындагы бөлүгүн иреттейт. чыкылдатыңыз, анан баскычты басыңыз; Качуу аны бошотот."
+}

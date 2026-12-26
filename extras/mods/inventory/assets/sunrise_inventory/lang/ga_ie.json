@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Rialuithe Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Cnaipí sórtáil",
+  "sunrise_inventory.setting.mouse_tweaks": "Rialuithe Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Áitíonn an tarraingt ar dheis ceann amháin in aghaidh na sliotán, bailíonn an tarraing clé an t-earra coinnithe, bogann Shift + tarraing chlé gach sliotán.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Bogann roth scrollaigh míreanna",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Seolann an Dúin mír amháin den sliotán go dtí an taobh eile, tugann suas ceann amháin ar ais.",
+  "sunrise_inventory.setting.sort": "Cnaipí sórtáil",
+  "sunrise_inventory.setting.sort.tooltip": "Sórtálann sé an fardal, cófraí, bairillí, cófraí ender agus boscaí shulker in ord cruthaitheach cluaisíní, ag cumasc stoic.",
+  "sunrise_inventory.setting.sort_key": "Eochair sórtála",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sórtáil an chuid faoin cúrsóir. Cliceáil, ansin brúigh eochair; Dícheangail Éalú é."
+}

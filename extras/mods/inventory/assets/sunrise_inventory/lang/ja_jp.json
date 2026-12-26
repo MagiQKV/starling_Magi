@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "マウス調整コントロール",
+  "sunrise_inventory.category.sorting": "並べ替えボタン",
+  "sunrise_inventory.setting.mouse_tweaks": "マウス調整コントロール",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "右ドラッグでスロットごとに 1 つずつ配置し、左ドラッグで保持しているアイテムを収集し、Shift + 左ドラッグでスロットごとに移動します。",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "スクロール ホイールで項目を移動します",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down はスロットの 1 つの項目を反対側に送り、Up は 1 つの項目を戻します。",
+  "sunrise_inventory.setting.sort": "並べ替えボタン",
+  "sunrise_inventory.setting.sort.tooltip": "インベントリ、チェスト、バレル、エンダーチェスト、シュルカーボックスをクリエイティブなタブオーダーで並べ替え、スタックを結合します。",
+  "sunrise_inventory.setting.sort_key": "ソートキー",
+  "sunrise_inventory.setting.sort_key.tooltip": "カーソル下の部分を並べ替えます。クリックしてキーを押します。エスケープするとバインドが解除されます。"
+}

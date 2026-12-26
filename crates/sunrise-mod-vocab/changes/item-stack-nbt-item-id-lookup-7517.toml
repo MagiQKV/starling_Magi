@@ -1,0 +1,18 @@
+ids = [
+    "handle:item::item_stack::ItemStack::from_nbt",
+    "handle:item::item_stack::ItemStack::to_nbt",
+]
+why = "A crafting recipe's LoopContext and a level view's LevelHost (including the mutable LevelRandomHost of pre_remove_side_effects) can now encode and decode an ItemStack's item NBT. Before, both read an item through a Host, which those callbacks do not lend, so a mod had to write the item NBT format by hand or lose components. The format and the answers are unchanged: ItemIdLookup resolves the same load-owned item ids a Host does."
+migrate = """
+Pass the context the callback already lends. Calls that pass a `&dyn Host` keep compiling unchanged, including `&mut dyn ServerHost`:
+
+```rust
+fn remember(context: &dyn LoopContext, stack: &ItemStack) -> Option<Compound> {
+    stack.to_nbt(context)
+}
+```
+
+`to_nbt` and `from_nbt` now take `&(impl ItemIdLookup + ?Sized)` instead of `&dyn Host`. `ItemIdLookup` is implemented for every `Host`, and for the `dyn` forms of `LoopContext`, `CraftingRemainders`, `ReloadContext`, `LevelHost` and its sub-traits (`LevelRandomHost`, `HitHost`, `LevelTicksHost`, `LevelWriteHost`): a concrete type that implements one of those without `Host` is passed as the corresponding `&dyn` context type (`&dyn LoopContext`, `&dyn CraftingRemainders`, `&dyn ReloadContext`, `&dyn LevelHost`, or a sub-trait), so no wrapper or lookup copy is needed.
+
+The generic parameter also drops the deref coercion a `&dyn Host` parameter used to do: `boxed: &Box<dyn Host>` and `shared: &Arc<dyn Host>` need `boxed.as_ref()` / `shared.as_ref()`, `nested: &&dyn Host` needs `*nested`, and a noncapturing closure such as `|host, tag| ItemStack::from_nbt(host, tag)` adapts the codec where a `fn(&dyn Host, &Compound) -> Option<ItemStack>` callback pointer was expected.
+"""

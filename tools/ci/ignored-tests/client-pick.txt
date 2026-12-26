@@ -1,0 +1,9 @@
+sunrise-client cut_layout::game::native_hooks::client_pick::tests::attack_range_indicator_obeys_block_and_miss_replacements lib daily resources
+sunrise-client cut_layout::game::native_hooks::client_pick::tests::attack_range_pick_outside_interact_range_falls_through_to_item_use lib daily resources
+sunrise-client cut_layout::game::native_hooks::client_pick::tests::client_pick_listener_can_select_pig_occluded_by_closer_block lib daily resources
+sunrise-client cut_layout::game::native_hooks::client_pick::tests::forward_moving_pick_survives_a_noop_listener_and_extended_replacements lib daily resources
+sunrise-client cut_layout::game::client_side::native_hooks_client::client_pick::tests::frame_pick_is_shared_ordered_and_refuses_stale_or_invalid_output lib daily resources
+sunrise-client cut_layout::game::client_side::native_hooks_client::client_pick::tests::frame_pick_without_listeners_keeps_the_vanilla_result lib daily resources
+sunrise-client cut_layout::game::native_hooks::client_pick::tests::paused_ticks_pick_and_the_frame_can_overwrite_the_tick_target lib daily resources
+sunrise-client cut_layout::game::native_hooks::client_pick::tests::tick_pick_survives_creative_break_then_use_until_the_next_pick lib daily resources
+sunrise-client cut_layout::game::native_hooks::client_pick::tests::unchanged_attack_listener_preserves_the_committed_point_through_a_wall lib daily resources

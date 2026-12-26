@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks nəzarətləri",
+  "sunrise_inventory.category.sorting": "Çeşidləmə düymələri",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks nəzarətləri",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Sağa sürükləmək hər yuvaya bir yerləşdirir, sola sürükləmək saxlanılan elementi toplayır, Shift + sola sürükləmək hər bir yuvaya köçür.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Sürüşdürmə çarxı elementləri hərəkət etdirir",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Aşağı yuvanın bir elementini digər tərəfə göndərir, yuxarı birini geri gətirir.",
+  "sunrise_inventory.setting.sort": "Çeşidləmə düymələri",
+  "sunrise_inventory.setting.sort.tooltip": "İnventar, sandıqlar, çəlləklər, ender sandıqlar və şulker qutularını yaradıcı nişan sırası ilə çeşidləyir, yığınları birləşdirin.",
+  "sunrise_inventory.setting.sort_key": "Sıralama açarı",
+  "sunrise_inventory.setting.sort_key.tooltip": "Kursorun altındakı hissəni çeşidləyir. Basın, sonra düyməni basın; Escape onu açır."
+}

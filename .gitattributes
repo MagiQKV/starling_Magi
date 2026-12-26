@@ -1,15 +1,25 @@
 # Generated files that tests compare byte for byte with what they generate: LF on every OS, also
 # where Git for Windows' core.autocrlf would check them out with CRLF.
-docs/launcher-commands.md text eol=lf
-docs/horizon-ctl-commands.md text eol=lf
-crates/horizon-theme/tokens.css text eol=lf
+docs/sunrise-ctl-commands.md text eol=lf
+crates/sunrise-theme/tokens.css text eol=lf
 docs/api/*-reference.md text eol=lf
-crates/horizon-mod-api-gen/crossing-foreign.json text eol=lf
+crates/sunrise-mod-api-gen/crossing-foreign.json text eol=lf
+crates/sunrise-render-shaderpack/tests/spirv_dump/** text eol=lf
+crates/sunrise-client-render/tests/fixtures/extras_default.txt text eol=lf
+crates/sunrise-client-render/tests/fixtures/extras_set.txt text eol=lf
+tools/light_storage_scenario.txt text eol=lf
+tools/light_storage_witness.txt text eol=lf
+# Signed test fixtures, checked byte for byte against their signatures and hashes: never converted.
+crates/sunrise-release-sign/tests/signed/** -text
+crates/sunrise-mod-package/tests/index/** -text
+crates/cargo-sunrise-mod/src/registry_source/first-index.json* -text
 # The package layout's one number, read by Rust, Python and shell alike.
-crates/horizon-mod-package/src/sdk/package-format text eol=lf
+crates/sunrise-mod-package/src/sdk/package-format text eol=lf
 
-launcher/lang/*.json merge=horizon-lang
-crates/horizon-client/assets/horizon/lang/*.json merge=horizon-lang
+crates/sunrise-client/assets/sunrise/lang/*.json merge=sunrise-lang
 
 # The carried horizon-mixins patch is hashed into its tool's release tag: the same bytes on every OS.
 tools/mixins/*.patch text eol=lf
+
+# Third-party data shipped byte for byte (its SHA-256 is checked): never converted.
+crates/sunrise-client-render/assets/hrtf/*.mhr binary

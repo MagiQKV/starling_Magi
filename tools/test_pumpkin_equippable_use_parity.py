@@ -5,10 +5,9 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-try:
-    from . import test_command_exec_parity as driver
-except ImportError:
-    import test_command_exec_parity as driver
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_command_exec_parity as driver
 
 
 def program():
@@ -120,7 +119,7 @@ def main():
         return 0
     if '--work-dir' not in rest:
         # The automatic parity runner invokes harnesses without arguments.
-        rest += ['--work-dir', str(Path(tempfile.mkdtemp(prefix='horizon-pumpkin-use-')) / 'capture')]
+        rest += ['--work-dir', str(Path(tempfile.mkdtemp(prefix='sunrise-pumpkin-use-')) / 'capture')]
         sys.argv = [sys.argv[0]] + rest
     folder = Path(rest[rest.index('--work-dir') + 1]).resolve()
     assert not folder.exists(), 'preserve previous attempts'

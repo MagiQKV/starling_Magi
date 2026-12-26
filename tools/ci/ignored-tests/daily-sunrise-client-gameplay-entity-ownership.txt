@@ -1,0 +1,2 @@
+sunrise-client-gameplay game::client_side::native_entity_motion_client::tests::negative_width_inline_painting_keeps_raw_corners lib daily resources
+sunrise-client-gameplay game::client_side::remote_projectiles::nested_spawn_tests::remote_projectiles_told_restores_fifo_and_tracks_write_stamps lib daily resources

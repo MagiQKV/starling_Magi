@@ -1,0 +1,20 @@
+[package]
+name = "sunrise-controllers"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Built-in typed-API controller mod for Sunrise: gamepad input, DualSense feedback, radial menu, gameplay guide, and on-screen keyboard."
+
+[dependencies]
+mod-api = { package = "sunrise-mod-api", path = "../../../crates/sunrise-mod-api" }
+sunrise-dualsense = { path = "../../../crates/sunrise-dualsense" }
+sunrise-theme = { path = "../../../crates/sunrise-theme" }
+gilrs = "0.11"
+log = "0.4"
+serde_json = "1"
+# Starling: a phone's controllers, which the game gives the mod on Android (src/hardware/starling.rs).
+starling-pad-bridge = { path = "../../../crates/starling-pad-bridge" }
+
+[lints]
+workspace = true

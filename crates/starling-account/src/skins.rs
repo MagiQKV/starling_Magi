@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
 // SPDX-License-Identifier: MIT
-// Adapted from Vasysik/horizon-android (`launcher/src/skins/cloud.rs`); see THIRD_PARTY_NOTICES.md.
+// Adapted from Vasysik/sunrise-android (`launcher/src/skins/cloud.rs`); see THIRD_PARTY_NOTICES.md.
 //! A profile's skin on its account's service. A Microsoft account's goes to its Minecraft profile
 //! (`POST /minecraft/profile/skins`: the PNG and its arms), which servers then hand to the other
 //! players. Ely.by's public API takes no uploads: an Ely.by account changes its skin on the

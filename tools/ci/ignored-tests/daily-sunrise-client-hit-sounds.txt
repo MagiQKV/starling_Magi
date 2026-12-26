@@ -1,0 +1,4 @@
+sunrise-client cut_layout::game::server_side::native_hit_sounds_tests::a_cancelled_mob_hit_on_a_mob_plays_sounds_and_draws_the_attacking_mobs_random lib daily resources
+sunrise-client cut_layout::game::server_side::native_hit_sounds_tests::a_cancelled_mob_hit_on_the_player_plays_sounds_and_draws_the_attacking_mobs_random lib daily resources
+sunrise-client cut_layout::game::server_side::native_hit_sounds_tests::a_cancelled_player_hit_on_a_mob_plays_sounds_and_draws_the_players_random lib daily resources
+sunrise-client cut_layout::game::server_side::native_hit_sounds_tests::a_high_bit_mob_id_still_reaches_the_hook_view lib daily resources

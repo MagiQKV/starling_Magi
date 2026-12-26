@@ -1,0 +1,20 @@
+ids = [
+  "method:DrawContext::wrap_text",
+  "method:DrawContext::text_width_styled",
+  "method:DrawContext::sprite_whole",
+  "method:DrawContext::sprite_region",
+  "method:client::widgets::ScreenWidget::narration",
+  "type:client::widgets::WidgetNarration",
+  "type:IconLayout",
+  "type:Checkbox",
+  "type:CycleButton",
+  "type:SelectionList",
+  "type:ImageWidget",
+  "type:ResizableImageWidget",
+  "type:SpriteIconButton",
+  "type:StringWidget",
+  "type:MultiLineTextWidget",
+  "type:SolidColorWidget",
+]
+why = "#5437: the rest of the vanilla and NeoForge screen controls a mod screen lacked. `Checkbox` toggles on click or Space/Enter with vanilla's focus art and a two-line label; `CycleButton` steps through its values (Shift reverses, the wheel steps) with a change callback; `SelectionList` is `ObjectSelectionList` sharing the scroll core of `ScrollPanel`, with the constructor's row height, half-a-row wheel steps, relative scrollbar drag, padded row hit-testing, vanilla two-rectangle selection art, first-row focus entry and arrows that leave at either end; `ImageWidget` draws a metadata-aware sprite or a raw texture region, while `ResizableImageWidget` stretches a whole sprite or a region with a tint; `SpriteIconButton` draws nine-sliced button art with a centred or right-hand icon and label; `StringWidget` and `MultiLineTextWidget` lay out left-aligned styled lines with a styled ellipsis and a per-key layout cache; `SolidColorWidget` fills an ARGB rectangle. Interactive controls narrate themselves through `ScreenWidget::narration`. `DrawContext` gains `wrap_text` (`textWithWordWrap`'s floored layout), `text_width_styled`, the metadata-aware `sprite_whole` and the raw `sprite_region`. All are mounted `ScreenWidget`s, so the engine keeps focus, Tab traversal and input dispatch, and colours cross the drawing boundary as ARGB. New surface only: no existing call or widget changes."
+migrate = "Nothing to change for existing mods. Rebuild native mods against the updated SDK to mount the new widgets with ScreenWidgets::add_widget, pass SelectionList::new's row height, or to call the new DrawContext methods; `wrap_text` returns `TextFormError`."

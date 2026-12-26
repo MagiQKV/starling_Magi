@@ -4,7 +4,7 @@ use core::iter::Peekable;
 use pp_rs::token::{PreprocessorError, Token as PPToken, TokenValue as PPTokenValue};
 
 use super::{
-    ast::{FunctionKind, Profile, TypeQualifiers},
+    ast::{FunctionKind, Profile, TypeQualifiers, VariableReference},
     context::{Context, ExprPos},
     error::ExpectedToken,
     error::{Error, ErrorKind},
@@ -26,6 +26,8 @@ pub struct ParsingContext<'source> {
     /// Used to store tokens already consumed by the parser but that need to be backtracked
     backtracked_token: Option<Token>,
     last_meta: Span,
+    /// Live recursive-descent depth across all recursive GLSL parser productions.
+    recursion_depth: u32,
 }
 
 impl<'source> ParsingContext<'source> {
@@ -34,7 +36,27 @@ impl<'source> ParsingContext<'source> {
             lexer: lexer.peekable(),
             backtracked_token: None,
             last_meta: Span::default(),
+            recursion_depth: 0,
         }
+    }
+
+    /// Runs `f` one recursion level deeper, refusing with [`ErrorKind::RecursionLimitExceeded`]
+    /// at `meta` if the live parser depth exceeds [`super::MAX_RECURSION_DEPTH`].
+    pub(super) fn track_recursion<F, R>(&mut self, meta: Span, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Self) -> Result<R>,
+    {
+        self.recursion_depth += 1;
+        if self.recursion_depth > super::MAX_RECURSION_DEPTH {
+            self.recursion_depth -= 1;
+            return Err(Error {
+                kind: ErrorKind::RecursionLimitExceeded,
+                meta,
+            });
+        }
+        let ret = f(self);
+        self.recursion_depth -= 1;
+        ret
     }
 
     /// Helper method for backtracking from a consumed token
@@ -209,6 +231,9 @@ impl<'source> ParsingContext<'source> {
             frontend,
             ctx.module,
             ctx.global_expression_kind_tracker,
+            // Inside another constant expression, the names in scope are still those where
+            // the outermost one is written.
+            ctx.enclosing.unwrap_or(&ctx.symbol_table),
         )?;
 
         let res = ctx.module.to_ctx().get_const_val(const_expr);
@@ -233,14 +258,22 @@ impl<'source> ParsingContext<'source> {
         frontend: &mut Frontend,
         module: &mut Module,
         global_expression_kind_tracker: &mut crate::proc::ExpressionKindTracker,
+        enclosing: &crate::front::SymbolTable<String, VariableReference>,
     ) -> Result<(Handle<Expression>, Span)> {
-        let mut ctx = Context::new(frontend, module, true, global_expression_kind_tracker)?;
+        let meta = self
+            .peek(frontend)
+            .map(|t| t.meta)
+            .unwrap_or(self.last_meta);
+        self.track_recursion(meta, |this| {
+            let mut ctx = Context::new(frontend, module, true, global_expression_kind_tracker)?;
+            ctx.enclosing = Some(enclosing);
 
-        let mut stmt_ctx = ctx.stmt_ctx();
-        let expr = self.parse_conditional(frontend, &mut ctx, &mut stmt_ctx, None)?;
-        let (root, meta) = ctx.lower_expect(stmt_ctx, frontend, expr, ExprPos::Rhs)?;
+            let mut stmt_ctx = ctx.stmt_ctx();
+            let expr = this.parse_conditional(frontend, &mut ctx, &mut stmt_ctx, None)?;
+            let (root, meta) = ctx.lower_expect(stmt_ctx, frontend, expr, ExprPos::Rhs)?;
 
-        Ok((root, meta))
+            Ok((root, meta))
+        })
     }
 }
 

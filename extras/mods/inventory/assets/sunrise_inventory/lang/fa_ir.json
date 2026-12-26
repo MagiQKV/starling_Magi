@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "کنترل‌های ماوس توییک",
+  "sunrise_inventory.category.sorting": "دکمه های مرتب سازی",
+  "sunrise_inventory.setting.mouse_tweaks": "کنترل‌های ماوس توییک",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "با کشیدن سمت راست یک مورد در هر شکاف قرار می‌گیرد، با کشیدن چپ آیتم نگه‌داشته شده را جمع‌آوری می‌کند، Shift + کشیدن چپ هر شکاف را حرکت می‌دهد.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "چرخ اسکرول آیتم ها را جابجا می کند",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Down یک مورد از شکاف را به طرف دیگر می فرستد، بالا یکی را برمی گرداند.",
+  "sunrise_inventory.setting.sort": "دکمه های مرتب سازی",
+  "sunrise_inventory.setting.sort.tooltip": "موجودی، سینه‌ها، بشکه‌ها، صندوق‌های انتهایی و جعبه‌های شالکر را به ترتیب برگه خلاقانه مرتب می‌کند و پشته‌ها را ادغام می‌کند.",
+  "sunrise_inventory.setting.sort_key": "کلید مرتب سازی",
+  "sunrise_inventory.setting.sort_key.tooltip": "قسمت زیر مکان نما را مرتب می کند. کلیک کنید، سپس یک کلید را فشار دهید؛ فرار آن را باز می کند."
+}

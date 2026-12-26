@@ -1,0 +1,15 @@
+sunrise-client cut_layout::game::native_chunk_relight_tests::a_chunk_is_resent_only_when_loaded lib daily resources
+sunrise-client cut_layout::game::native_chunk_relight_tests::a_client_cannot_relight_or_resend lib daily resources
+sunrise-client cut_layout::game::native_chunk_relight_tests::a_mod_queues_the_chunks_it_wrote lib daily resources
+sunrise-client cut_layout::game::native_chunk_relight_tests::a_stale_handle_is_refused_by_name lib daily resources
+sunrise-client cut_layout::game::server_side::native_level_placement_tests::a_block_placed_without_a_player_runs_set_placed_by lib daily resources
+sunrise-client cut_layout::game::server_side::native_level_placement_tests::a_break_effect_is_played_for_a_state lib daily resources
+sunrise-client cut_layout::game::server_side::native_level_placement_tests::a_state_is_fitted_to_its_neighbours_without_a_write lib daily resources
+sunrise-gameplay game::server_side::native_level_sound_except_tests::a_level_sound_leaves_out_the_player_asked lib daily resources
+sunrise-client cut_layout::game::native_player_place_tests::a_block_placed_as_a_player_runs_set_placed_by lib daily resources
+sunrise-client cut_layout::game::native_player_place_tests::a_client_cannot_place_a_block_as_a_player lib daily resources
+sunrise-client cut_layout::game::native_player_place_tests::a_level_not_in_place_is_other_level lib daily resources
+sunrise-client cut_layout::game::native_player_place_tests::each_place_block_refusal_has_its_own_name_and_writes_nothing lib daily resources
+sunrise-client cut_layout::game::client_side::native_small_reads_tests::a_client_reads_the_light_of_its_level lib daily resources
+sunrise-client cut_layout::game::client_side::native_small_reads_tests::a_guests_sprinting_survives_a_turn lib daily resources
+sunrise-client cut_layout::game::client_side::native_small_reads_tests::the_tick_rate_is_frozen_on_a_server_only lib daily resources

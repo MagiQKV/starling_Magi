@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "الضوابط بتعديل الماوس",
+  "sunrise_inventory.category.sorting": "أزرار الفرز",
+  "sunrise_inventory.setting.mouse_tweaks": "الضوابط بتعديل الماوس",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "يؤدي السحب الأيمن إلى وضع عنصر واحد في كل فتحة، بينما يقوم السحب الأيسر بتجميع العنصر المحفوظ، بينما يقوم Shift + السحب الأيسر بنقل كل فتحة.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "عجلة التمرير تنقل العناصر",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "يرسل الجزء السفلي عنصرًا واحدًا من الفتحة إلى الجانب الآخر، بينما يقوم الجزء العلوي بإحضار عنصر واحد مرة أخرى.",
+  "sunrise_inventory.setting.sort": "أزرار الفرز",
+  "sunrise_inventory.setting.sort.tooltip": "يقوم بفرز المخزون والصناديق والبراميل وصناديق النهاية وصناديق الشولكر بترتيب علامات تبويب إبداعية، ودمج الأكوام.",
+  "sunrise_inventory.setting.sort_key": "مفتاح الفرز",
+  "sunrise_inventory.setting.sort_key.tooltip": "فرز الجزء الموجود تحت المؤشر. انقر، ثم اضغط على مفتاح؛ الهروب يفككه."
+}

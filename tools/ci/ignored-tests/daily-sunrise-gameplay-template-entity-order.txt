@@ -1,0 +1,1 @@
+sunrise-gameplay game::server_side::structure_blocks::tests::captured_sections_assign_placement_uuids_in_section_order lib daily resources

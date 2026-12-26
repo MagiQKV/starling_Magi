@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Kontrol Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Tombol urutkan",
+  "sunrise_inventory.setting.mouse_tweaks": "Kontrol Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Seret dengan klik kanan menaruh satu per slot, seret dengan klik kiri mengumpulkan item yang dipegang, Shift + seret klik kiri memindahkan setiap slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Roda gulir memindahkan item",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Gulir ke bawah mengirim satu item dari slot ke sisi lain, gulir ke atas mengembalikannya.",
+  "sunrise_inventory.setting.sort": "Tombol urutkan",
+  "sunrise_inventory.setting.sort.tooltip": "Mengurutkan inventaris, peti (chest), barel, ender chest, dan shulker box sesuai urutan tab kreatif, sekaligus menggabungkan tumpukan.",
+  "sunrise_inventory.setting.sort_key": "Tombol urutkan",
+  "sunrise_inventory.setting.sort_key.tooltip": "Mengurutkan bagian di bawah kursor. Klik, lalu tekan tombol; Escape untuk melepasnya."
+}

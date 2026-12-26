@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The bots' runners and two checks runners on playhorizon (the partner's Linux server, docs/ci-runners.md): GitHub's
+# The bots' runners and two checks runners on playsunrise (the partner's Linux server, docs/ci-runners.md): GitHub's
 # 20 hosted jobs at a time are shared by every pull request and every bot, so the bots run here instead.
 #
 #   bash tools/ci/checks-runners.sh install < token   # register (token on stdin), install, start; again to update
@@ -7,25 +7,25 @@
 #   bash tools/ci/checks-runners.sh uninstall < token  # stop and unregister (a remove-token)
 #
 # The token is made on a machine whose gh has admin on the repository, never printed or stored here:
-#   gh api -X POST repos/horizon-rust/horizon/actions/runners/registration-token --jq .token |
-#     ssh ludovic@playhorizon 'bash ~/horizon-install/checks-runners.sh install'   # git-slim.sh beside it
+#   gh api -X POST repos/sunrise-org/sunrise/actions/runners/registration-token --jq .token |
+#     ssh ludovic@playsunrise 'bash ~/sunrise-install/checks-runners.sh install'   # git-slim.sh and job-started.sh beside it
 #
 # Two kinds of runner, each a systemd user service in ~/.actions-runners/<name>:
-# - horizon-ci-<n> (label playhorizon-ci, CI_RUNNERS of them, default 2): this repository's own verify and launcher
-#   jobs (no workflow routes them here since 2026-11-03: the desktop's horizon-checks runners take them). Each has
+# - sunrise-ci-<n> (label playsunrise-ci, CI_RUNNERS of them, default 2): this repository's own verify and launcher
+#   jobs (no workflow routes them here since 2026-11-03: the desktop's sunrise-checks runners take them). Each has
 #   its own work folder, rustup home and cargo target folder (outside the checkout, so the checkout's clean leaves it),
 #   and they share one cargo home (registry and git sources).
-# - horizon-light-<n> (labels playhorizon-light and horizon-light, LIGHT_RUNNERS, default 12): the bots that run main's
+# - sunrise-light-<n> (labels playsunrise-light and sunrise-light, LIGHT_RUNNERS, default 12): the bots that run main's
 #   own scripts on pull_request_target, comment, schedule and main's push events (pr labels, overlap note,
-#   cancel-on-close, claim command...). No Rust. Their jobs last seconds, so they are many; horizon-light is the label
+#   cancel-on-close...). No Rust. Their jobs last seconds, so they are many; sunrise-light is the label
 #   the workflows ask for.
-# All of them run nice, pinned to CPUs 4-7 inside horizon-ci.slice (linux-runner.sh: CPU quota and memory cap for
+# All of them run nice, pinned to CPUs 4-7 inside sunrise-ci.slice (linux-runner.sh: CPU quota and memory cap for
 # all CI on the machine), so CPUs 0-3 stay for tools/remote.sh runs, benchmarks and the servers.
 # Before every job, ci-shared/job-started.sh fails a job from a fork's pull request (whatever its workflow file says),
 # empties a cargo target folder grown past MAX_TARGET_GB and drops a checkout's .git grown past MAX_GIT_GB (every
 # fetch adds a pack and nothing repacks them: 6822 packs, 50 GB, in each light runner's checkout on 2026-11-03).
 set -euo pipefail
-repo=horizon-rust/horizon
+repo=sunrise-org/sunrise
 base=$HOME/.actions-runners
 shared=$base/ci-shared
 units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
@@ -36,8 +36,8 @@ packages="build-essential pkg-config git curl jq gh libasound2-dev libudev-dev l
   libx11-xcb-dev libfontconfig-dev libvulkan-dev"
 
 runners() {
-  for i in $(seq 1 "$ci"); do echo "horizon-ci-$i playhorizon-ci"; done
-  for i in $(seq 1 "$light"); do echo "horizon-light-$i playhorizon-light,horizon-light"; done
+  for i in $(seq 1 "$ci"); do echo "sunrise-ci-$i playsunrise-ci"; done
+  for i in $(seq 1 "$light"); do echo "sunrise-light-$i playsunrise-light,sunrise-light"; done
 }
 
 shared_files() {
@@ -47,43 +47,7 @@ shared_files() {
   [ -x "$python" ] || { echo "No python3.13: uv python install 3.13, then link it into ~/.local/bin"; exit 1; }
   ln -sfn "$python" "$shared/bin/python3"
   ln -sfn "$python" "$shared/bin/python"
-  cat > "$shared/job-started.sh" <<'EOF'
-#!/usr/bin/env bash
-# ACTIONS_RUNNER_HOOK_JOB_STARTED of the checks runners (tools/ci/checks-runners.sh): runs before each job's steps;
-# a failure fails the job. A fork's pull request runs its own copy of the workflows, so its runs-on can name these
-# runners whatever ci.yml says: such a job stops here, before any of its code is on disk.
-set -euo pipefail
-case ${GITHUB_EVENT_NAME:-} in
-  pull_request|pull_request_review|pull_request_review_comment|merge_group)
-    head=$(jq -r '.pull_request.head.repo.full_name // "unknown"' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null || echo unknown)
-    if [ "$head" != "${GITHUB_REPOSITORY:-}" ]; then
-      echo "::error::A pull request from $head never runs on a self-hosted runner: use runs-on ubuntu-latest for forks"
-      exit 1
-    fi;;
-esac
-if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
-  size=$(du -s --block-size=1G "$CARGO_TARGET_DIR" | cut -f1)
-  if [ "$size" -gt "${MAX_TARGET_GB:-40}" ]; then
-    echo "Cargo target folder at ${size} GB (over ${MAX_TARGET_GB:-40}): emptied, this job builds from scratch"
-    rm -rf "${CARGO_TARGET_DIR:?}"
-  fi
-fi
-# The checkout's history: actions/checkout fetches into the same .git every job and never repacks. git-slim.sh (beside
-# this hook) collects it past 1.5 GB (a healthy one is ~0.5 GB) and folds many packs; one that is still over MAX_GIT_GB
-# is removed: the checkout then clones again (and replaces the rest of the folder).
-if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "$GITHUB_WORKSPACE/.git" ]; then
-  MAX_GIT_MB=${MAX_GIT_MB:-1536} bash "$(dirname "$0")/git-slim.sh" "$GITHUB_WORKSPACE" || true
-  size=$(du -s --block-size=1G "$GITHUB_WORKSPACE/.git" | cut -f1)
-  if [ "$size" -gt "${MAX_GIT_GB:-4}" ]; then
-    echo "Checkout's .git at ${size} GB (over ${MAX_GIT_GB:-4}): removed, this job clones again"
-    rm -rf "${GITHUB_WORKSPACE:?}/.git"
-  fi
-fi
-# The runner's own diagnostic logs (a file per job, 1.3 GB a light runner in an hour on 2026-11-03): a day's worth.
-if [ -n "${RUNNER_WORKSPACE:-}" ] && [ -d "$RUNNER_WORKSPACE/../../_diag" ]; then
-  find "$RUNNER_WORKSPACE/../../_diag" -maxdepth 1 -type f -name '*.log' -mmin +1440 -delete 2>/dev/null || true
-fi
-EOF
+  cp "$(dirname "$0")/job-started.sh" "$shared/job-started.sh"
   chmod +x "$shared/job-started.sh"
 }
 
@@ -120,14 +84,14 @@ install() {
   if [ -n "${missing// /}" ]; then
     sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $missing > /dev/null
   fi
-  [ -f "$units/horizon-ci.slice" ] || { echo "No horizon-ci.slice: install tools/ci/linux-runner.sh first"; exit 1; }
+  [ -f "$units/sunrise-ci.slice" ] || { echo "No sunrise-ci.slice: install tools/ci/linux-runner.sh first"; exit 1; }
   shared_files
   cp "$0" "$shared/checks-runners.sh"
   cp "$(dirname "$0")/git-slim.sh" "$shared/git-slim.sh"
   # The checks' share of the CI slice's memory: a build that runs out stops there, not the parity runner's jobs.
-  cat > "$units/horizon-ci-checks.slice" <<EOF
+  cat > "$units/sunrise-ci-checks.slice" <<EOF
 [Unit]
-Description=Horizon CI: the checks runners' jobs (tools/ci/checks-runners.sh)
+Description=Sunrise CI: the checks runners' jobs (tools/ci/checks-runners.sh)
 [Slice]
 MemoryHigh=12G
 MemoryMax=16G
@@ -137,17 +101,17 @@ EOF
     if [ ! -f "$dir/.runner" ]; then
       unpack "$dir"
       (cd "$dir" && ./config.sh --unattended --replace --url "https://github.com/$repo" --token "$token" \
-        --name "playhorizon-${name#horizon-}" --labels "$label" --work _work > /dev/null)
+        --name "playsunrise-${name#sunrise-}" --labels "$label" --work _work > /dev/null)
     fi
     mkdir -p "$dir/home"
     {
       echo "LANG=C.UTF-8"
       echo "HOME=$dir/home"
       echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$shared/job-started.sh"
-      echo "HORIZON_NO_AUDIO=1"
-      echo "HORIZON_LAUNCHER_NO_SELF_UPDATE=1"
+      echo "SUNRISE_NO_AUDIO=1"
+      echo "SUNRISE_LAUNCHER_NO_SELF_UPDATE=1"
       echo "GH_PROMPT_DISABLED=1"
-      if [ "$label" = playhorizon-ci ]; then
+      if [ "$label" = playsunrise-ci ]; then
         rust "$dir"
         echo "RUSTUP_HOME=$dir/rustup"
         echo "CARGO_HOME=$shared/cargo"
@@ -157,11 +121,11 @@ EOF
       fi
     } > "$dir/.env"
     echo "$shared/bin:$shared/cargo/bin:/usr/local/bin:/usr/bin:/bin" > "$dir/.path"
-    slice=horizon-ci.slice
-    [ "$label" = playhorizon-ci ] && slice=horizon-ci-checks.slice
-    cat > "$units/horizon-runner-${name#horizon-}.service" <<EOF
+    slice=sunrise-ci.slice
+    [ "$label" = playsunrise-ci ] && slice=sunrise-ci-checks.slice
+    cat > "$units/sunrise-runner-${name#sunrise-}.service" <<EOF
 [Unit]
-Description=GitHub Actions runner playhorizon-${name#horizon-} for $repo ($label, tools/ci/checks-runners.sh)
+Description=GitHub Actions runner playsunrise-${name#sunrise-} for $repo ($label, tools/ci/checks-runners.sh)
 After=network-online.target
 [Service]
 Slice=$slice
@@ -182,7 +146,7 @@ EOF
   done < <(runners)
   systemctl --user daemon-reload
   while read -r name label; do
-    local unit=horizon-runner-${name#horizon-}.service
+    local unit=sunrise-runner-${name#sunrise-}.service
     systemctl --user enable "$unit" > /dev/null 2>&1
     # The runner reads .env when it starts: restart only an idle one (a restart cancels its job).
     if pgrep -f "$base/$name/bin[^/]*/Runner.Worker" > /dev/null; then echo "$name in a job: restart $unit after it"
@@ -192,9 +156,9 @@ EOF
 }
 
 status() {
-  systemctl --user --no-pager list-units 'horizon-runner-ci-*' 'horizon-runner-light-*'
+  systemctl --user --no-pager list-units 'sunrise-runner-ci-*' 'sunrise-runner-light-*'
   local dir
-  for dir in "$base"/horizon-ci-* "$base"/horizon-light-*; do
+  for dir in "$base"/sunrise-ci-* "$base"/sunrise-light-*; do
     [ -d "$dir" ] || continue
     printf '%-16s %s, target %s\n' "$(basename "$dir")" \
       "$(pgrep -f "$dir/bin[^/]*/Runner.Worker" > /dev/null && echo busy || echo idle)" \
@@ -206,11 +170,11 @@ uninstall() {
   local token name label
   token=$(cat)
   while read -r name label; do
-    systemctl --user disable --now "horizon-runner-${name#horizon-}.service" 2>/dev/null || true
+    systemctl --user disable --now "sunrise-runner-${name#sunrise-}.service" 2>/dev/null || true
     [ -f "$base/$name/.runner" ] && (cd "$base/$name" && ./config.sh remove --token "$token" > /dev/null)
-    rm -f "$units/horizon-runner-${name#horizon-}.service"
+    rm -f "$units/sunrise-runner-${name#sunrise-}.service"
   done < <(runners)
-  rm -f "$units/horizon-ci-checks.slice"
+  rm -f "$units/sunrise-ci-checks.slice"
   systemctl --user daemon-reload
 }
 

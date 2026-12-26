@@ -1,0 +1,2 @@
+# #6944: generator region biome test reads prepared worldgen resources through prepared_test_root::prepared_root.
+sunrise-world worldgen::generator::region_tests::structure_biome_checks_read_the_region_at_their_own_quart lib daily resources

@@ -1,0 +1,13 @@
+sunrise-client cut_layout::game::client_side::mod_menu_decisions_tests::a_block_menu_click_commits_only_the_replacement_or_a_fresh_default lib daily resources
+sunrise-client cut_layout::game::client_side::mod_menu_decisions_tests::a_display_replacement_is_journaled_along_with_the_click lib daily resources
+sunrise-client cut_layout::game::client_side::mod_menu_decisions_tests::a_listener_for_another_menu_type_does_not_admit_a_click_decision lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::a_click_can_close_or_replace_a_live_menu_without_a_transaction lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::a_replaced_or_aborted_drag_step_keeps_the_existing_drag lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::a_transactional_replacement_keeps_the_old_menu_until_commit lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::an_item_opened_menu_has_two_empty_owned_slots_with_individual_caps lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::closing_discards_owned_slots_unless_the_listener_returns_their_contents lib daily child-process
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::opening_an_owned_menu_with_crafting_keeps_the_old_window lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::owned_click_prediction_applies_caps_and_the_server_corrects_an_override lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::owned_slot_queries_use_the_rule_a_click_will_apply lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::scoped_owned_clicks_replace_or_continue_each_input_mode lib daily resources
+sunrise-client cut_layout::game::server_side::native_menus::owned_slots_tests::the_part_closes_the_menu_when_the_opening_stack_leaves_its_hand lib daily resources

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Los contraròtles de modificacions de la mirga",
+  "sunrise_inventory.category.sorting": "Los botons de classament",
+  "sunrise_inventory.setting.mouse_tweaks": "Los contraròtles de modificacions de la mirga",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "L'arrossegament drech ne plaça un per ranura, l'arrossegament esquèrre recampa l'element tengut, Maj + arrossegament esquèrra desplaça cada ranura.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "La ròda de desfilament desplaça los elements",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "En bas manda un element de la ranura de l'autre costat, en naut ne torna un.",
+  "sunrise_inventory.setting.sort": "Los botons de classament",
+  "sunrise_inventory.setting.sort.tooltip": "Tria l'inventari, los cofres, los barrils, los cofres d'ender e las bóstias de shulker dins l'òrdre d'onglets creatius, en fusionant de pilas.",
+  "sunrise_inventory.setting.sort_key": "Clau de classament",
+  "sunrise_inventory.setting.sort_key.tooltip": "Tria la partida jos lo cursor. Clicatz, puèi quichatz sus una tòca ; L'escapament lo desliga."
+}

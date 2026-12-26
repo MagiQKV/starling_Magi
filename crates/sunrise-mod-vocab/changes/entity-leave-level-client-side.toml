@@ -1,0 +1,3 @@
+ids = ["hook:entity_leave_level", "method:Hooks::entity_leave_level"]
+why = "Fires entity_leave_level on both logical sides (HostSide::Server and HostSide::Client), matching NeoForge 26.3's EntityLeaveLevelEvent (ClientLevel.EntityCallbacks.onTrackingEnd) so client-side caches keyed by entity ID (such as GeckoLib's AnimatableInstanceCache) can evict entries when an entity leaves the client level."
+migrate = "Change the host parameter in Hooks::entity_leave_level from &mut dyn ServerHost to HostSide<'_> and match on HostSide::Server(_) / HostSide::Client(_) as needed."

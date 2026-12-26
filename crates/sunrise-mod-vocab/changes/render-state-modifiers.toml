@@ -1,0 +1,11 @@
+ids = [
+    "hook:register_render_state_modifiers",
+    "trait:EntityRenderStateModifier",
+    "trait:RenderStateModifiers",
+    "type:RenderDataKey",
+    "type:RenderStateData",
+]
+why = "Adds RegisterRenderStateModifiersEvent (`Hooks::register_render_state_modifiers`) and typed per-frame render-state data (`RenderDataKey<T>`, `EntityRenderState::render_data` / `set_render_data`) so entity renderers and layers can carry extracted data into host-less submission without keeping a live entity borrow across frames."
+migrate = """
+Define a `RenderDataKey<T>` with a namespaced `Identifier`, register an `EntityRenderStateModifier` for a `LayerTarget` in `Hooks::register_render_state_modifiers`, write values with `state.set_render_data(&KEY, value)` during extraction, and read them with `entity.render_data(&KEY)` inside `EntityRenderer::submit` or `EntityRenderLayer::submit`.
+"""

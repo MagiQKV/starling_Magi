@@ -1,0 +1,10 @@
+ids = [
+    "trait:item::menu::AnvilUpdateHost",
+    "method:item::menu::AnvilUpdateHost::anvil_update_host",
+    "trait:backend::HostSideMut",
+    "method:backend::HostSideMut::host_side_mut",
+    "type:HostSide",
+    "handle:PlayerRef::anvil_update",
+]
+why = "Replace the anvil-specific `AnvilUpdateHost` trait with the general `HostSideMut` trait in `backend` (re-exported at the API root as `HostSideMut`) so both-sided handle operations share one trait instead of duplicating it."
+migrate = "Replace any `AnvilUpdateHost` import, bound, or `anvil_update_host` call with `HostSideMut` and `host_side_mut`. Existing callers passing `&mut dyn ServerHost`, `&mut dyn ClientHost`, `&mut HostSide<'_>`, or a `ServerHost` to `PlayerRef::anvil_update` need no source change; rebuild against this SDK."

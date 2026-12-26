@@ -46,10 +46,10 @@ class ScaffoldTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
         for rel, text in {
-            'crates/horizon-mod-vocab/src/lib.rs': 'pub struct Vec3;\n',
-            'crates/horizon-mod-vocab/src/world/point.rs': '//! Hand-written.\npub struct Keep;\n',
-            'crates/horizon-client/src/game/modding/api_values.rs':
-                '#[path = "api_values/a.rs"]\npub(in crate::game) mod a;\n\nfn tail() {}\n',
+            'crates/sunrise-mod-vocab/src/lib.rs': 'pub struct Vec3;\n',
+            'crates/sunrise-mod-vocab/src/world/point.rs': '//! Hand-written.\npub struct Keep;\n',
+            'crates/sunrise-gameplay-common/src/game/modding/api_values.rs':
+                '#[path = "api_values/a.rs"]\npub mod a;\n\nfn tail() {}\n',
         }.items():
             self.write(rel, text)
         self.config = self.root / 'cfg.toml'
@@ -72,52 +72,45 @@ class ScaffoldTest(unittest.TestCase):
         self.assertEqual(len(list(self.root.rglob('*.rs'))), len(before))
 
     def test_existing_type_is_refused_and_nothing_is_written(self):
-        self.write('crates/horizon-mod-vocab/src/other.rs', 'pub enum Dir {}\n')
+        self.write('crates/sunrise-mod-vocab/src/other.rs', 'pub enum Dir {}\n')
         done = self.run_tool('--apply')
         self.assertNotEqual(done.returncode, 0)
         self.assertIn('already declared', done.stderr)
-        self.assertFalse((self.root / 'crates/horizon-mod-vocab/src/exports/dir.rs').exists())
+        self.assertFalse((self.root / 'crates/sunrise-mod-vocab/src/exports/dir.rs').exists())
 
     def test_lib_is_never_a_target(self):
         self.config.write_text(CONFIG.replace('topic = "dir"', 'topic = "lib"'))
         done = self.run_tool('--apply')
         self.assertIn('lib.rs is never a target', done.stderr)
-        self.assertEqual((self.root / 'crates/horizon-mod-vocab/src/lib.rs').read_text(), 'pub struct Vec3;\n')
+        self.assertEqual((self.root / 'crates/sunrise-mod-vocab/src/lib.rs').read_text(), 'pub struct Vec3;\n')
 
     def test_apply_appends_and_creates(self):
         self.assertEqual(self.run_tool('--apply').returncode, 0)
-        api = self.root / 'crates/horizon-mod-vocab/src'
+        api = self.root / 'crates/sunrise-mod-vocab/src'
         point = (api / 'world/point.rs').read_text()
         self.assertTrue(point.startswith('//! Hand-written.\npub struct Keep;\n'))
         self.assertIn('pub struct Pt {\n    /// The `x` component.\n    pub x: i32,', point)
         self.assertIn('pub const fn new(x: i32, y: i32) -> Self', point)
         self.assertEqual((api / 'exports/dir.rs').read_text().splitlines()[-1], 'pub use crate::world::dir::Dir;')
         self.assertIn('pub(crate) mod boat;', (api / 'entity/mod.rs').read_text())
-        self.assertIn('horizon_mod_api_macros::Wire', point)
-        self.assertIn('horizon_mod_api_macros::Wire', (api / 'world/dir.rs').read_text())
         self.assertIn('pub struct BoatRef {', (api / 'entity/boat.rs').read_text())
         self.assertIn('fn boat_is_wet(&self, handle: BoatRef) -> Option<bool>;', (api / 'host/boat.rs').read_text())
-        conv = (self.root / 'crates/horizon-client/src/game/modding/api_values/dir.rs').read_text()
+        conv = (self.root / 'crates/sunrise-gameplay-common/src/game/modding/api_values/dir.rs').read_text()
         self.assertIn('_ => return Err(UnsupportedDir)', conv)
-        boat = (self.root / 'crates/horizon-client/src/game/modding/api_values/boat.rs').read_text()
+        boat = (self.root / 'crates/sunrise-gameplay-common/src/game/modding/api_values/boat.rs').read_text()
+        self.assertIn("impl crate::game::CommonGame<'_>", boat)
         self.assertIn('pub(crate) fn boat_is_wet(&self, handle: mod_api::BoatRef) -> Option<bool>', boat)
-        self.assertIn('horizon_mod_api_macros::Wire', (api / 'entity/boat.rs').read_text())
-        values = (self.root / 'crates/horizon-client/src/game/modding/api_values.rs').read_text()
+        self.assertIn('impl crate::__private::game::Fields for BoatRef', (api / 'entity/boat.rs').read_text())
+        values = (self.root / 'crates/sunrise-gameplay-common/src/game/modding/api_values.rs').read_text()
         self.assertIn('mod dir;', values)
         self.assertTrue(values.endswith('\n\nfn tail() {}\n'))
         self.assertLess(values.index('mod a;'), values.index('mod dir;'))
 
-    def test_explicit_wire_derives_cover_all_emitted_values(self):
+    def test_scaffolded_values_have_no_default_codec(self):
         self.assertEqual(self.run_tool('--apply').returncode, 0)
-        api = self.root / 'crates/horizon-mod-vocab/src'
-        for rel, declarations in [('world/dir.rs', ['Dir']), ('world/point.rs', ['Pt']),
-                                  ('entity/boat.rs', ['BoatRef', 'BoatRefFields'])]:
-            source = (api / rel).read_text()
-            for name in declarations:
-                self.assertRegex(source, rf'(?s)#\[derive\([^)]*horizon_mod_api_macros::Wire[^)]*\)\]'
-                                 rf'(?:(?!pub (?:struct|enum)).)*pub (?:struct|enum) {name}\b')
-            self.assertNotIn('impl crate::wire::Wire', source)
-            self.assertNotIn('NativeWorldEpoch', source)
+        api = self.root / scaffold.API
+        for rel in ('world/dir.rs', 'world/point.rs', 'entity/boat.rs'):
+            self.assertNotIn('Wire', (api / rel).read_text())
         self.assertIn('crate::WorldEpoch', (api / 'entity/boat.rs').read_text())
 
     def test_native_engine_names_are_preserved_only_on_engine_side(self):
@@ -143,9 +136,9 @@ class ScaffoldTest(unittest.TestCase):
         self.config.write_text(CONFIG.replace('fields = ["x: i32", "y: i32"]',
                                               'fields = ["x: i32", "y: i32"]\nexhaustive = "two ints"'))
         self.assertEqual(self.run_tool('--apply').returncode, 0)
-        conv = (self.root / 'crates/horizon-client/src/game/modding/api_values/point.rs').read_text()
+        conv = (self.root / 'crates/sunrise-gameplay-common/src/game/modding/api_values/point.rs').read_text()
         self.assertIn('mod_api::Pt { x: self.x, y: self.y }', conv)
-        self.assertNotIn('pub const fn new', (self.root / 'crates/horizon-mod-vocab/src/world/point.rs').read_text())
+        self.assertNotIn('pub const fn new', (self.root / 'crates/sunrise-mod-vocab/src/world/point.rs').read_text())
 
     def test_handle_reads_must_be_optional(self):
         self.config.write_text(CONFIG.replace('ret = "Option<bool>"', 'ret = "bool"'))
@@ -195,7 +188,7 @@ class RankTest(unittest.TestCase):
 
     def test_ref_and_key_names_carry_the_engine_type(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / 'crates/horizon-mod-vocab/src'
+            src = Path(tmp) / 'crates/sunrise-mod-vocab/src'
             src.mkdir(parents=True)
             (src / 'a.rs').write_text('pub struct MobRef;\npub use x::{Foo, Bar};\n')
             self.assertLessEqual({'MobRef', 'Mob', 'Foo', 'Bar'}, scaffold.available(Path(tmp)))

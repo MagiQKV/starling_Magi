@@ -1,0 +1,219 @@
+options defaults {}
+subgroups false
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    note shadow: uses a geometry stage (supported for the shadow pass's terrain and entities only); skipped
+    note shadow: no program; the shadow map stays clear
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    note shadow: uses a geometry stage (supported for the shadow pass's terrain and entities only); skipped
+    note shadow: no program; the shadow map stays clear
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    note shadow: uses a geometry stage (supported for the shadow pass's terrain and entities only); skipped
+    note shadow: no program; the shadow map stays clear
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 3 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 4 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 5 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+subgroups true
+  folder "" draws Attributes
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    note shadow: uses a geometry stage (supported for the shadow pass's terrain and entities only); skipped
+    note shadow: no program; the shadow map stays clear
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+  folder "" draws Pages
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    note shadow: uses a geometry stage (supported for the shadow pass's terrain and entities only); skipped
+    note shadow: no program; the shadow map stays clear
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+  folder "" draws Normals
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    note shadow: uses a geometry stage (supported for the shadow pass's terrain and entities only); skipped
+    note shadow: no program; the shadow map stays clear
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+  folder "" draws Flat
+    note no program for terrain; nothing draws it
+    note no program for translucent terrain; nothing draws it
+    sizes 7c72221e55a2a07da8d7677f435a9e7ef2278c125c142620e28251595a4c3538
+    program 0 composite Composite
+      settings 370e2fbb86ede7a0cded3ae375442faebc50f84adacae12083bd6086c165d1ef
+      vertex spirv 019d1b59139a6e01b99e7be1e53171fa449b8a4fcf278224cc98ce2a37a2150c words 1924
+      fragment spirv 173be181c727fe50b834050d062aa198de42c55611b093fb755c192014776307 words 5381
+      interface b67836f5d7a8d873049b4ad3679a9cfca7dead39fd26615b5d7240cf4b70f341
+    program 1 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 2 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 3 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 60cc6f3a5b1a17c535ba438003863b82647ea378aa873324fc252b79bf05cd26 words 10000
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 4 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97
+    program 5 shadow Shadow
+      settings acf8ab3123a126567b2429c08e1bff18cf3a25759f003cbd2d4854f6a20e0ec6
+      geometry triangles 4
+      geometry-vertex spirv 97b4d36a436d5c5996d57069da36788a49661c21d95a9c0185fc185e03489313 words 6561
+      fragment spirv 70e5b7c25727015c546dc816f4836136610a26feae19d9a57713b7f0cda37a33 words 2471
+      interface 0507b1acc604163e9954ed162f67b5ad1f49b89ce63699eeae04363d5291dd97

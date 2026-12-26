@@ -2,8 +2,8 @@
 """The dedicated server against vanilla's, seen from a vanilla client.
 
 The pinned server JAR first generates a world (offline mode, a fixed seed,
-respawn_radius 0) and stops; a vanilla dedicated server and Horizon's
-(`horizon-client --dedicated --nogui`) then serve copies of it with the same
+respawn_radius 0) and stops; a vanilla dedicated server and Sunrise's
+(`sunrise-client --dedicated --nogui`) then serve copies of it with the same
 server.properties, server-icon.png and lists. VanillaProtocolClient, a
 headless client made of vanilla's own codecs (any byte vanilla would not
 read is an error), pings each server, joins it in offline mode through
@@ -27,10 +27,10 @@ exactly:
 - the status response (MOTD, players, version, favicon) and the ping;
 - the legacy (pre-1.7, 0xFE) ping reply;
 - the login and configuration packets in order (compression, profile,
-  brand (Horizon's server says "horizon", vanilla's "vanilla"), features,
+  brand (Sunrise's server says "sunrise", vanilla's "vanilla"), features,
   known packs, every registry, tags);
 - the play packets up to the first chunk batch, in order, with entity ids,
-  keep-alive ids and times and the anticheat's pings left out (the recipe property sets and
+  keep-alive ids and times left out (the recipe property sets and
   advancements, which vanilla keeps in hash maps, sorted); the command tree
   node by node; the chunks sent and their bytes; the replies to the chat
   message, /list and the failing commands, as text components;
@@ -39,7 +39,7 @@ exactly:
 - after /kill, the packets from the death screen to the respawned
   inventory (PlayerList.respawn; chat, chunk data, light and keep-alives
   left out, runs of a packet counted), then that the level loads where the
-  player respawned (guests' death messages aren't Horizon's yet: left out);
+  player respawned (guests' death messages aren't Sunrise's yet: left out);
 - the furnace menu: its type and title, its contents, the slots each
   shift-click changes and its lit and cooking totals;
 - the snowballs each right click throws: one, though the client sends the
@@ -70,16 +70,11 @@ import tempfile
 import time
 import zlib
 
-try:
-    from . import lab, oracle_harness as oh, test_rust_parity as base
-    from .integration_env import game_environment, run_game
-    from .lab import free_port  # the other server harnesses import it from here
-except ImportError:
-    from integration_env import game_environment, run_game
-    import lab
-    import oracle_harness as oh
-    import test_rust_parity as base
-    from lab import free_port
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as oh, test_rust_parity as base
+from tools.integration_env import game_environment, run_game
+from tools.lab import free_port  # the other server harnesses import it from here
 
 NAME = 'dedicated-server-parity'
 SEED = 12345
@@ -93,9 +88,12 @@ PROPERTIES = {
     'simulation-distance': '4',
     'spawn-protection': '0',
     'max-players': '5',
-    'motd': '\\u00a7aHorizon \\u00a7rparity \\u00e9t\\u00e9',
+    'motd': '\\u00a7aSunrise \\u00a7rparity \\u00e9t\\u00e9',
     'pause-when-empty-seconds': '-1',
 }
+# The client requests distance 2; ChunkTrackingView reaches three chunks from
+# the centre. Keep the existing five-chunk fixture radius for its fluid buffer.
+INITIAL_VIEW_RING = 80
 
 
 def icon_png():
@@ -125,12 +123,12 @@ def write_server_dir(directory, port, world=None):
 class Server:
     """A server process with its console on stdin and its log collected."""
 
-    def __init__(self, command, directory, log_name):
+    def __init__(self, command, directory, log_name, *, env=None):
         self.log_path = directory.parent / f'{log_name}.log'
         self.log = self.log_path.open('w', encoding='utf-8')
         self.lines = []
         self.scratch = tempfile.TemporaryDirectory(prefix='hz-server-')
-        env = game_environment(os.environ, self.scratch.name)
+        env = game_environment(os.environ if env is None else env, self.scratch.name)
         self.process = subprocess.Popen(list(map(str, command)), cwd=directory, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                         encoding='utf-8', errors='replace')
@@ -143,11 +141,11 @@ class Server:
             self.log.write(line)
             self.log.flush()
 
-    def wait_for(self, pattern, timeout=300):
+    def wait_for(self, pattern, timeout=300, *, after=0):
         deadline = time.time() + timeout
         regex = re.compile(pattern)
         while time.time() < deadline:
-            if any(regex.search(l) for l in self.lines):
+            if any(regex.search(l) for l in self.lines[after:]):
                 return
             if self.process.poll() is not None:
                 time.sleep(0.5)
@@ -177,7 +175,7 @@ def settle(server, ticks=600, timeout=600):
     """Waits until every force-loaded chunk is loaded, then for `ticks` game
     ticks, so their fluids have finished flowing however slow the machine."""
     deadline = time.time() + timeout
-    offsets = range(-80, 81, 16)
+    offsets = range(-INITIAL_VIEW_RING, INITIAL_VIEW_RING + 1, 16)
     for poll in range(1_000_000):
         start = len(server.lines)
         for dx in offsets:
@@ -240,11 +238,10 @@ def legacy_ping(port):
 
 
 CONSOLE_LINE = re.compile(r'^\[\d\d:\d\d:\d\d\] \[([^\]]+)\]: (.*)$')
-PLAY_PING = re.compile(r'play-\S* minecraft:ping\b')
 KEPT = re.compile(r'Tester|\[Server\]|\[Not Secure\]|There are|Stopping|Saving|ThreadedAnvilChunkStorage|All dimensions|Unknown or incomplete')
 
 
-# Guests' death messages and advancement announcements aren't Horizon's yet (the client's
+# Guests' death messages and advancement announcements aren't Sunrise's yet (the client's
 # own transcript leaves the death message out as well).
 NOT_YET = re.compile(r'Tester was killed|Tester has made the advancement')
 
@@ -322,6 +319,14 @@ def forced_chunk_barrier(server, label):
     server.console('forceload remove 20000 20000')
 
 
+def force_initial_view(server):
+    # Keep one more ring at FULL so the initial-view edges have published light too.
+    radius = INITIAL_VIEW_RING
+    start = len(server.lines)
+    server.console(f'forceload add ~-{radius} ~-{radius} ~{radius} ~{radius}')
+    server.wait_for(r'chunks in the Overworld are now force loaded|forceloaded|force loaded', timeout=120, after=start)
+
+
 def run_side(label, command, directory, client):
     server = Server(command, directory, label)
     try:
@@ -337,6 +342,7 @@ def run_side(label, command, directory, client):
         # each run, vanilla sends a different set of them already flowed. Frozen until the client
         # has its chunks, both servers send the world as saved; blocks tick again from the chat on.
         server.console('tick freeze')
+        force_initial_view(server)
         port = int(PROPERTIES_PORTS[label])
         legacy = legacy_ping(port)
         # The client asks to be made an operator once it has traded, runs /kill and respawns.
@@ -373,34 +379,96 @@ def run_side(label, command, directory, client):
     finally:
         server.stop()
     transcript = (directory.parent / f'{label}-client.txt').read_text(encoding='utf-8').splitlines()
-    # Horizon's anticheat, on by default, ends each server tick with a play ping for its movement
-    # prediction (docs/anticheat.md); vanilla's server sends none, and a client only answers them.
-    transcript = [l for l in transcript if not PLAY_PING.match(l)]
     return (['legacy-ping ' + legacy] + transcript + ['console ' + l for l in console_lines(server.lines)]
             + ['file ' + l for l in server_files(directory)])
+
+
+CONVENTION_TAGS_PATH = ROOT / 'crates/sunrise-world/data/convention_tags.json'
+
+
+def convention_tag_sets(path=CONVENTION_TAGS_PATH):
+    """Built-in convention tag IDs per registry published by Sunrise (#7515)."""
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    result = {}
+    for entry in data['registries']:
+        registry = entry['registry']
+        if ':' not in registry:
+            registry = f'minecraft:{registry}'
+        result[registry] = {tag['id'] for tag in entry['tags']}
+    return result
+
+
+def check_convention_tags(sunrise, expected_tags=None):
+    """Verify Sunrise's non-minecraft: configuration tags match the built-in convention set exactly.
+
+    Returns (filtered_sunrise, errors) with verified `config-extra-tags` lines removed so the
+    remaining transcript (including every `minecraft:` tag hash in `config-tags`) compares
+    identically against vanilla.
+    """
+    if expected_tags is None:
+        expected_tags = convention_tag_sets()
+    synced_registries = set()
+    actual_extra = {}
+    errors = []
+    filtered = []
+    for line in sunrise:
+        if line.startswith('config-tags '):
+            parts = line.split(' ', 2)
+            if len(parts) >= 2:
+                synced_registries.add(parts[1])
+            filtered.append(line)
+        elif line.startswith('config-extra-tags '):
+            parts = line.split(' ')
+            registry = parts[1]
+            tags = set(parts[2:])
+            if registry in actual_extra:
+                errors.append(f'error: duplicate config-extra-tags line for {registry}')
+            else:
+                actual_extra[registry] = tags
+        else:
+            filtered.append(line)
+
+    if not synced_registries:
+        errors.append('error: transcript contains no config-tags rows')
+    expected_synced = {
+        reg: tags for reg, tags in expected_tags.items()
+        if reg in synced_registries and tags
+    }
+    if synced_registries and not expected_synced:
+        errors.append('error: no expected built-in convention tags matched synced config-tags registries')
+    for reg in sorted(set(actual_extra) | set(expected_synced)):
+        want = expected_synced.get(reg, set())
+        got = actual_extra.get(reg, set())
+        missing = sorted(want - got)
+        unexpected = sorted(got - want)
+        if missing:
+            errors.append(f'error: {reg} missing built-in convention tags: {", ".join(missing)}')
+        if unexpected:
+            errors.append(f'error: {reg} sent unexpected non-minecraft tags: {", ".join(unexpected)}')
+    return filtered, errors
 
 
 PROPERTIES_PORTS = {}
 
 
-def horizon_client_joins(vanilla_server, binary, world, build, reference):
-    """Horizon's client joins a vanilla dedicated server headless: it must
+def sunrise_client_joins(vanilla_server, binary, world, build, reference):
+    """Sunrise's client joins a vanilla dedicated server headless: it must
     land where the vanilla client did, receive as many chunks, see its chat
     and /list reply, and leave as a vanilla client does (the server's log)."""
-    label = 'vanilla-for-horizon-client'
+    label = 'vanilla-for-sunrise-client'
     PROPERTIES_PORTS[label] = port = free_port()
     directory = build / label
     write_server_dir(directory, port, world)
-    client_dir = build / 'horizon-client'
+    client_dir = build / 'sunrise-client'
     shutil.rmtree(client_dir, ignore_errors=True)
     client_dir.mkdir()
-    report = build / 'horizon-client-report.json'
+    report = build / 'sunrise-client-report.json'
     report.unlink(missing_ok=True)
     server = Server(vanilla_server, directory, label)
     try:
         server.wait_for(r'Done \(')
-        env = lab.game_env(HORIZON_NET_REPORT=report)
-        with (build / 'horizon-client-run.log').open('w') as log:
+        env = lab.game_env(SUNRISE_NET_REPORT=report)
+        with (build / 'sunrise-client-run.log').open('w') as log:
             run_game([str(c) for c in [binary, '--resources', lab.RESOURCES, '--render-distance', 2,
                                              '--server', f'127.0.0.1:{port}', '--name', PLAYER]],
                            cwd=client_dir, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=300, check=True)
@@ -417,7 +485,7 @@ def horizon_client_joins(vanilla_server, binary, world, build, reference):
         'chunks received': want_chunks,
         'own chat shown': True,
         '/list reply shown': True,
-        'server log': ['logged in', 'Tester joined the game', '[Not Secure] <Tester> hello from the horizon client',
+        'server log': ['logged in', 'Tester joined the game', '[Not Secure] <Tester> hello from the sunrise client',
                        'Tester lost connection: Disconnected', 'Tester left the game'],
     }
     log = '\n'.join(server.lines)
@@ -425,11 +493,11 @@ def horizon_client_joins(vanilla_server, binary, world, build, reference):
         'connected throughout': got['error'],
         'spawn position': got['position'],
         'chunks received': got['chunks'],
-        'own chat shown': any('<Tester> hello from the horizon client' in c for c in got['chat']),
+        'own chat shown': any('<Tester> hello from the sunrise client' in c for c in got['chat']),
         '/list reply shown': any('There are 1 of a max of 5 players online: Tester' in c for c in got['chat']),
         'server log': [k for k in expected['server log'] if k in log],
     }
-    return [f'horizon-client {k}: {"ok" if actual[k] == v else f"expected {v!r}, got {actual[k]!r}"}'
+    return [f'sunrise-client {k}: {"ok" if actual[k] == v else f"expected {v!r}, got {actual[k]!r}"}'
             for k, v in expected.items()]
 
 
@@ -439,21 +507,21 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaProtocolClient.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaProtocolClient.java'
     classes = build / 'classes'
     shutil.rmtree(classes, ignore_errors=True)
     classes.mkdir()
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
     oh.run_logged(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-sourcepath',
-                   lab.ROOT / 'mods/horizon/src/test/java', '-cp', dependencies, '-d', classes, oracle],
+                   lab.ROOT / 'mods/sunrise/src/test/java', '-cp', dependencies, '-d', classes, oracle],
                   build, 'compile-java')
-    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-game', '--bin', 'horizon-client'], build,
+    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game', '--bin', 'sunrise-client', *lab.VANILLA_GAME], build,
                   'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
-    binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
+    binary = Path(metadata['target_directory']) / 'fast' / ('sunrise-client.exe' if os.name == 'nt' else 'sunrise-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
+    sunrise_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
 
     # The world, generated once by vanilla.
     generate = build / 'generate'
@@ -471,8 +539,7 @@ def main():
         # send the world as it was saved.
         server.console('gamerule random_tick_speed 0')
         server.wait_for(r'random_tick_speed', timeout=30)
-        server.console('forceload add ~-80 ~-80 ~80 ~80')
-        server.wait_for(r'chunks in the Overworld are now force loaded|forceloaded|force loaded', timeout=60)
+        force_initial_view(server)
         settle(server)
         server.console('forceload remove all')
         server.console('save-all flush')
@@ -485,49 +552,55 @@ def main():
     def client(port, out):
         try:
             oh.run_logged(['java', '-Xmx1g', '-Duser.timezone=UTC', '-cp', str(classes) + os.pathsep + dependencies,
-                           'dev.horizonlab.parity.VanillaProtocolClient', '127.0.0.1', port, PLAYER, out], build,
+                           'dev.sunriselab.parity.VanillaProtocolClient', '127.0.0.1', port, PLAYER, out], build,
                           out.stem, timeout=300)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             log = (build / f'{out.stem}.log').read_text(encoding='utf-8', errors='replace').splitlines()
             raise AssertionError(f'{out.stem}: {error}:\n' + '\n'.join(log[-30:])) from None
 
     results = {}
-    for label, command in [('vanilla', vanilla_server), ('horizon', horizon_server)]:
+    for label, command in [('vanilla', vanilla_server), ('sunrise', sunrise_server)]:
         PROPERTIES_PORTS[label] = free_port()
         directory = build / label
         write_server_dir(directory, PROPERTIES_PORTS[label], world)
         results[label] = run_side(label, command, directory, client)
         (build / f'{label}.txt').write_text('\n'.join(results[label]) + '\n', encoding='utf-8')
-    client_checks = horizon_client_joins(vanilla_server, binary, world, build, results['vanilla'])
-    vanilla, horizon = results['vanilla'], results['horizon']
-    # The one intended difference: MinecraftServer.getServerModName is "vanilla" there, and Horizon's server names
-    # itself "horizon" as a modded server does (#3756). Check that, then compare the rest as vanilla's.
+    for label, lines in results.items():
+        errors = [line for line in lines if line.startswith('error')]
+        if errors:
+            raise AssertionError(f'{label} protocol client failed:\n' + '\n'.join(errors))
+    client_checks = sunrise_client_joins(vanilla_server, binary, world, build, results['vanilla'])
+    vanilla, sunrise = results['vanilla'], results['sunrise']
+    # Intended differences: server brand "sunrise" (#3756) and built-in convention tags (#7515).
     brand = 'config minecraft:custom_payload BrandPayload[brand={}]'
-    errors_brand = [] if brand.format('horizon') in horizon else ['error: Horizon\'s server did not send the brand "horizon"']
-    horizon = [brand.format('vanilla') if l == brand.format('horizon') else l for l in horizon]
-    errors = [l for l in vanilla + horizon if l.startswith('error')] + [l for l in client_checks if not l.endswith(': ok')] + errors_brand
+    errors_brand = [] if brand.format('sunrise') in sunrise else ['error: Sunrise\'s server did not send the brand "sunrise"']
+    sunrise = [brand.format('vanilla') if l == brand.format('sunrise') else l for l in sunrise]
+    sunrise, errors_tags = check_convention_tags(sunrise)
+    errors = ([l for l in vanilla + sunrise if l.startswith('error')]
+              + [l for l in client_checks if not l.endswith(': ok')]
+              + errors_brand + errors_tags)
     for line in client_checks:
         print(line)
     differences = []
     import difflib
-    for line in difflib.unified_diff(vanilla, horizon, 'vanilla', 'horizon', n=0, lineterm=''):
+    for line in difflib.unified_diff(vanilla, sunrise, 'vanilla', 'sunrise', n=0, lineterm=''):
         differences.append(line[:400])
     # Name the chunks that differ instead of the whole line.
     chunk_lines = [dict(re.findall(r'(-?\d+,-?\d+)=(\w+)', next((l for l in side if l.startswith('play-chunks')), '')))
-                   for side in (vanilla, horizon)]
+                   for side in (vanilla, sunrise)]
     for key in sorted(set(chunk_lines[0]) | set(chunk_lines[1])):
         a, b = chunk_lines[0].get(key), chunk_lines[1].get(key)
         if a != b:
-            differences.append(f'chunk {key}: vanilla {a} horizon {b}')
+            differences.append(f'chunk {key}: vanilla {a} sunrise {b}')
     if differences or errors:
-        notes = [line for name in ('vanilla', 'vanilla-client', 'horizon', 'horizon-client')
+        notes = [line for name in ('vanilla', 'vanilla-client', 'sunrise', 'sunrise-client')
                  for line in notable_lines(build / f'{name}.log')]
-        raise AssertionError(f'{len([d for d in differences if d[:1] in "+-" and d[:3] not in ("+++", "---")])} differing lines '
-                             f'(see {build}/vanilla.txt and horizon.txt):\n' + '\n'.join(differences[:80] + notes))
+        raise AssertionError(f'{len([d for d in differences if d[:1] in "+-" and d[:3] not in ("+++", "---")])} differing lines, {len(errors)} errors '
+                             f'(see {build}/vanilla.txt and sunrise.txt):\n' + '\n'.join(errors + differences[:80] + notes))
     lab.write_json(report, dict(
         schema=1, minecraft=lock['minecraft']['version'], platform=platform.platform(),
         java=subprocess.check_output(['java', '--version'], text=True).splitlines()[0],
-        lines=len(vanilla), output_sha256=lab.digest(build / 'horizon.txt', 'sha256'),
+        lines=len(vanilla), output_sha256=lab.digest(build / 'sunrise.txt', 'sha256'),
         scope='Dedicated server seen by a vanilla-codec client: status, legacy ping, login, configuration, play '
               'start (recipes, advancements, command tree), chunks, chat, /list, failing commands\' replies, '
               'console list/say/stop, files written. Offline mode.'))

@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Controale Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Butoanele de sortare",
+  "sunrise_inventory.setting.mouse_tweaks": "Controale Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Trageți-dreapta plasează câte unul pe slot, trageți stânga adună elementul reținut, Shift + trageți stânga mută fiecare slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Rotița de derulare mută elementele",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Jos trimite un element al slotului pe cealaltă parte, sus aduce unul înapoi.",
+  "sunrise_inventory.setting.sort": "Butoanele de sortare",
+  "sunrise_inventory.setting.sort.tooltip": "Sortează inventarul, cuferele, butoaiele, cuferele ender și cutiile shulker în ordine creativă a filelor, îmbinând stivele.",
+  "sunrise_inventory.setting.sort_key": "Tasta de sortare",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sortează partea de sub cursor. Faceți clic, apoi apăsați o tastă; Evadarea o dezlega."
+}

@@ -1,0 +1,7 @@
+# Data maps end-to-end client API and real `/reload` daily proofs (#7123, #1097).
+# Rows: PACKAGE TEST TARGET daily REASON.
+sunrise-client cut_layout::game::data_map_daily_proofs_tests::client_join_reads_synced_data_map_through_typed_api_and_fires_client_sync lib daily resources
+sunrise-client cut_layout::game::data_map_daily_proofs_tests::failed_reload_leaves_server_and_client_data_maps_unchanged lib daily resources
+sunrise-client cut_layout::game::data_map_daily_proofs_tests::large_snapshot_above_one_mib_syncs_and_replaces_on_joined_client lib daily resources
+sunrise-client cut_layout::game::data_map_daily_proofs_tests::real_reload_updates_client_data_map_and_fires_client_sync_again lib daily resources
+sunrise-client cut_layout::game::data_map_daily_proofs_tests::server_only_data_map_is_absent_on_joined_client lib daily resources

@@ -1,0 +1,8 @@
+# Both-sided EntityRef movement writes (#5072, #5197, #5073).
+sunrise-client cut_layout::game::client_side::native_movement_writes_client_tests::client_move_by_enforces_can_simulate_movement_and_other_writes_accept_remote_bodies lib daily resources
+sunrise-client cut_layout::game::client_side::native_movement_writes_client_tests::client_non_finite_movement_writes_refuse_without_drawing_random lib daily resources
+sunrise-client cut_layout::game::client_side::native_movement_writes_client_tests::client_piston_move_by_shares_tick_budget_and_resets_next_tick lib daily resources
+sunrise-client cut_layout::game::server_side::native_movement_writes_server_tests::server_move_by_refuses_self_on_client_driven_boat_and_accepts_piston_and_unridden lib daily resources
+sunrise-client cut_layout::game::server_side::native_movement_writes_server_tests::server_player_movement_writes_match_vanilla_packets_for_self_and_trackers lib daily resources
+sunrise-client cut_layout::game::server_side::native_movement_writes_server_tests::server_player_in_place_move_corrects_survival_and_lets_creative_win lib daily resources
+sunrise-client cut_layout::game::server_side::native_movement_writes_server_tests::server_non_finite_movement_writes_refuse_without_drawing_random lib daily resources

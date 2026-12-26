@@ -5,41 +5,41 @@ launcher generates an extension trait and its implementation in the function-rep
 Your helpers call the trait method with ordinary method syntax.
 
 Use one when a [mixin helper](2-mixins.md#writing-a-helper) needs a field or method that Rust's privacy hides
-from the target's module. For a value a hook or `[[inject]]` listener already gets, you need no bridge.
+from the target's module. If a hook already exposes the value, use the hook instead.
 
 ## Example
 
-This example declares a mutable getter for `Game::ticks_until_autosave` and uses it from a `HEAD` mixin
+This example declares a mutable getter for `ServerState::ticks_until_autosave` and uses it from a `HEAD` mixin
 in a mod named `fnr_support`. The manifest's header is as on [Mixins](2-mixins.md#example). The helper also
 calls a [support module](5-support-modules.md) of the same mod, so the example keeps its row.
 
 ```toml
 [[native.module]]
 id = "runtime"
-file = "crates/horizon-client/src/game/world/autosave.rs"
+file = "crates/sunrise-gameplay/src/game/world/autosave_server.rs"
 name = "fnr_runtime"
 source = "src/runtime.rs"
 
 [[native.bridge]]
 id = "ticks"
 kind = "GET_MUT"
-target = "horizon_client::game::Game"
+target = "sunrise_gameplay::game::server_side::ServerState"
 member = "ticks_until_autosave"
 
 [[native.mixin]]
 id = "head"
-target = "horizon_client::game::autosave::Game<'_>::on_tick_rate_changed"
+target = "sunrise_gameplay::game::server_side::autosave_server::crate::game::ServerGame<'_>::on_tick_rate_changed"
 kind = "HEAD"
 helper = "src/mixins/head.rs"
-bindings = [{ name = "game", ty = "&mut Game<'_>", value = "&mut *self" }]
+bindings = [{ name = "game", ty = "&mut crate::game::ServerGame<'_>", value = "&mut *self" }]
 ```
 
 `src/mixins/head.rs`:
 
 ```rust,ignore
-fn head(game: &mut Game<'_>) {
-    let ticks = game.__horizon_mixins_fnr_support_ticks();
-    *ticks = crate::game::autosave::fnr_runtime::bumped(*ticks);
+fn head(game: &mut crate::game::ServerGame<'_>) {
+    let ticks = game.server.__horizon_mixins_fnr_support_ticks();
+    *ticks = crate::game::server_side::autosave_server::fnr_runtime::bumped(*ticks);
     fnr_support::note(&format!("module and bridge: ticks_until_autosave {}", *ticks));
 }
 ```
@@ -54,7 +54,7 @@ So use only letters, digits, `_` and `-` in a bridge id, and keep ids distinct a
 
 | `kind` | Method | `target` | `member` |
 | --- | --- | --- | --- |
-| `GET` | `fn(&self) -> &T` | The struct: `horizon_client::game::Game` | The field's name, or its index in a tuple struct as a string (`"0"`) |
+| `GET` | `fn(&self) -> &T` | The struct: `sunrise_gameplay_common::game::CommonGame` | The field's name, or its index in a tuple struct as a string (`"0"`) |
 | `GET_MUT` | `fn(&mut self) -> &mut T` | The struct | The field |
 | `SET` | `fn(&mut self, value: T)` | The struct | The field |
 | `INVOKE` | The method's own signature, renamed | The method, written like a [mixin target](2-mixins.md#naming-the-target) | leave it out |
@@ -63,8 +63,10 @@ So use only letters, digits, `_` and `-` in a bridge id, and keep ids distinct a
 bridge is called as `value.__horizon_mixins_<mod>_<id>(…)`, or `Type::__horizon_mixins_<mod>_<id>(…)` for a
 function without `self`.
 
-Name a field bridge's struct by the module that declares it, without lifetimes (`horizon_client::game::Game`).
-Mixin helpers on game-crate functions can call the method. Your mod's own crate cannot, so
+Name a field bridge's struct by the module that declares it, without lifetimes (`sunrise_gameplay_common::game::CommonGame`, `sunrise_gameplay::game::ServerGame`, or `sunrise_client_gameplay::game::ClientGame`).
+Types and methods live in their gameplay crate (`sunrise_gameplay_common`, `sunrise_gameplay`, or `sunrise_client_gameplay`), under `server_side` or `client_side` where mounted there
+(see [Repinning native targets for gameplay crates](../../how-to/native-mods/16-repinning-side-module-targets.md) and [Moving a native mod to the gameplay crates](../../how-to/native-mods/17-moving-to-the-gameplay-crates.md)).
+Mixin helpers on functions in the same gameplay crate can call the method. Your mod's own crate cannot, so
 read the value in a helper and pass it to your crate.
 
 ## Fields
@@ -78,7 +80,7 @@ read the value in a helper and pass it to your crate.
 
 Limits:
 
-- The struct or method is in the game crate, `horizon_client`.
+- The struct or method is in one of the three gameplay crates (`sunrise_gameplay_common`, `sunrise_gameplay`, or `sunrise_client_gameplay`).
 - A field bridge's struct may be generic over lifetimes, not types or consts.
 - An `INVOKE` target's type and method are not generic.
 - An `INVOKE` bridge qualifies associated items such as `Self::Error` through the target's trait when it

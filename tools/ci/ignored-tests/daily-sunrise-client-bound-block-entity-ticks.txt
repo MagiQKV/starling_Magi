@@ -1,0 +1,8 @@
+# Mod block entity tickers as block_entities.tick reads them: order, removal, state checks, a disabled mod, a slot that turns the mod off, the sampler label, a panicking ticker.
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::bound_tests::a_bound_ticker_checks_its_block_state_on_every_visit lib daily child-process
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::bound_tests::a_disabled_mods_ticker_stops_until_the_mod_is_on_again lib daily child-process
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::bound_tests::a_mod_disabled_by_the_visiting_slot_does_not_tick_that_entry lib daily child-process
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::bound_tests::a_panicking_ticker_is_isolated_and_the_pass_goes_on lib daily child-process
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::bound_tests::a_removed_or_replaced_mod_block_entity_ticks_no_more_as_the_old_one lib daily child-process
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::bound_tests::each_mod_tick_runs_under_the_mod_block_entity_label lib daily child-process
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::bound_tests::mod_block_entities_tick_in_ticker_order_only_in_block_ticking_chunks lib daily child-process

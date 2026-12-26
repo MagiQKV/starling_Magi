@@ -1,0 +1,3 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-client-gameplay game::client_side::native_local_sounds::tests::client_level_play_sound_paths_use_sound_seed_generator_not_level_random lib daily resources
+sunrise-client-gameplay game::client_side::native_local_sounds::tests::client_level_with_random_and_local_sounds_advance_one_stream_in_vanilla_order lib daily resources

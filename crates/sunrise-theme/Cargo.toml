@@ -1,0 +1,12 @@
+[package]
+name = "sunrise-theme"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "PolyForm-Shield-1.0.0"
+description = "Sunrise's design tokens, fonts and icons, shared by the launcher, the website and the game's menus"
+
+[dependencies]
+
+[lints]
+workspace = true

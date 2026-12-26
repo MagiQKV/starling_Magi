@@ -1,0 +1,38 @@
+{
+  "repo": "sunrise-org/sunrise",
+  "target": "refs/heads/main",
+  "policy_ref": null,
+  "toolchain_digest": null,
+  "inputs_digest": null,
+  "image_digest": null,
+  "memory": "alone",
+  "checks": [
+    {
+      "name": "changes",
+      "argv": ["/usr/bin/python3", "-I", "/opt/sunny/sunrise/tools/ci/sunny_gate.py", "changes"],
+      "max_seconds": 900
+    },
+    {
+      "name": "verify-static",
+      "argv": ["/usr/bin/python3", "-I", "/opt/sunny/sunrise/tools/ci/sunny_gate.py", "verify-static"],
+      "max_seconds": 2700
+    },
+    {
+      "name": "lint",
+      "argv": ["/usr/bin/python3", "-I", "/opt/sunny/sunrise/tools/ci/sunny_gate.py", "lint"],
+      "max_seconds": 4500
+    },
+    {
+      "name": "verify",
+      "argv": ["/usr/bin/python3", "-I", "/opt/sunny/sunrise/tools/ci/sunny_gate.py", "verify"],
+      "max_seconds": 3000
+    },
+    {
+      "name": "format",
+      "argv": ["/usr/bin/python3", "-I", "/opt/sunny/sunrise/tools/ci/sunny_gate.py", "format"],
+      "max_seconds": 900
+    }
+  ],
+  "parity_max_seconds": 19800,
+  "trusted_main": false
+}

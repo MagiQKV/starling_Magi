@@ -10,7 +10,7 @@ inventory; the grid is empty, holds the same recipe already (placing again
 adds one set, or a full stack with shift) or something else. The Java oracle
 (VanillaPlaceRecipeOracle) runs RecipeBookMenu.handlePlacement as the server's
 packet handler does; examples/probe/place_recipe_fixture runs
-horizon_client::menu's place_recipe. Every menu slot, the whole inventory,
+sunrise_client::menu's place_recipe. Every menu slot, the whole inventory,
 the drops and whether the client gets a ghost recipe are compared.
 
 Vanilla counts the available items in a hash map ordered by identity hash
@@ -21,11 +21,12 @@ and the Rust side follows it.
 import argparse
 import json
 import random
-try:
-    from . import interaction_lab as lib, test_crafter_parity as crafter
-except ImportError:
-    import interaction_lab as lib
-    import test_crafter_parity as crafter
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import interaction_lab as lib, test_crafter_parity as crafter
 
 GRIDS = {'inventory': 2, 'crafting': 3}
 COOKING = {'furnace': 'minecraft:smelting', 'blast_furnace': 'minecraft:blasting', 'smoker': 'minecraft:smoking'}
@@ -169,7 +170,7 @@ def main():
     cases = [gen.case(menus[n % len(menus)]) for n in range(args.cases)]
     (work / 'cases.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in cases))
     vanilla.run('VanillaPlaceRecipeOracle', work / 'cases.jsonl', work / 'native.txt', work / 'orders.txt')
-    lib.cargo_example('horizon-client', 'place_recipe_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'orders.txt',
+    lib.cargo_example('sunrise-client', 'place_recipe_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'orders.txt',
                       work / 'rust.txt')
     bad = lib.compare(cases, work / 'native.txt', work / 'rust.txt',
                       lambda case, line: f'{case["menu"]} {line.split(" ")[1] if line.startswith("post") else "error"}',

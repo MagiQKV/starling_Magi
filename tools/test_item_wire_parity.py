@@ -7,21 +7,20 @@ default component value of every vanilla item, the SNBT fixtures below
 (direct holders, tags and lists, optional fields, every consume effect,
 block predicates with component matchers, the mob variants) and patches
 built in Java (components without a persistent codec, removals). The Rust
-probe decodes each with horizon_protocol::item::Slot and must consume every
+probe decodes each with sunrise_protocol::item::Slot and must consume every
 byte and find the same component ids in the same order; a stack whose
-components Horizon only reads past must also encode back to the same bytes.
+components Sunrise only reads past must also encode back to the same bytes.
 Every id in DataComponents must be covered."""
 import argparse
 import json
 import os
 import platform
 import subprocess
+import sys
 from pathlib import Path
-try:
-    from . import lab, test_rust_parity as base
-except ImportError:
-    import lab
-    import test_rust_parity as base
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
 
 COMPONENT_TYPES = 122
 
@@ -40,9 +39,12 @@ FIXTURES = [
     ('repair_cost', '{repair_cost:7}'),
     ('intangible_projectile', '{intangible_projectile:{}}'),
     ('tooltip_style', '{tooltip_style:"minecraft:fancy"}'),
+    ('tooltip_style custom', '{tooltip_style:"lobby:gold"}'),
+    ('tooltip_style nested', '{tooltip_style:"lobby:themes/royal"}'),
     ('interact_animation', '{interact_animation:{type:"stab",duration:9}}'),
     ('dyed_color', '{dyed_color:16711935}'),
     ('map_id', '{map_id:42}'),
+    ('writable_book_content', '{writable_book_content:{pages:["one",{raw:"two",filtered:"t*o"}]}}'),
     ('written_book_content', '{written_book_content:{title:{raw:"T",filtered:"F"},author:"me",generation:1,pages:[{raw:"p1",filtered:"q1"},"p2"],resolved:1b}}'),
     ('trim registry', '{trim:{material:"minecraft:gold",pattern:"minecraft:coast"}}'),
     ('trim direct', '{trim:{material:{palette_id:"minecraft:x",description:"X"},pattern:{asset_id:"minecraft:y",description:"Y",decal:1b}}}'),
@@ -105,7 +107,8 @@ FIXTURES = [
 # Fixtures on another item than a stick (the components need it, or read better there).
 ITEMS = {'profile name': 'player_head', 'profile full': 'player_head', 'trim registry': 'diamond_chestplate',
          'trim direct': 'diamond_chestplate', 'banner_patterns': 'white_banner', 'pot_decorations': 'decorated_pot',
-         'everything at once': 'diamond_chestplate', 'instrument registry': 'goat_horn'}
+         'everything at once': 'diamond_chestplate', 'instrument registry': 'goat_horn',
+         'writable_book_content': 'writable_book', 'tooltip_style custom': 'stone', 'tooltip_style nested': 'stone'}
 
 
 def compare(vanilla, rust):
@@ -130,18 +133,83 @@ def compare(vanilla, rust):
     return failures, len(vanilla), covered
 
 
+TOOLTIP_STYLE_WIRE_TEST = 'item_sync::tests::a_tooltip_style_crosses_the_wire'
+
+
+def java_version_string():
+    result = subprocess.run(['java', '-version'], capture_output=True, text=True, check=True)
+    return (result.stderr or result.stdout).strip().splitlines()[0]
+
+
+def write_tooltip_style_witness(lock, jars, oracle, fixtures_path, vanilla_rows, output_path=None):
+    """Write tooltip_style wire witness JSON and meta.json from VanillaItemWireOracle rows."""
+    version = lock['minecraft']['version']
+    wanted = [label for label, _ in FIXTURES if label.startswith('tooltip_style')]
+    by_label = {row['label']: row for row in vanilla_rows}
+    cases = []
+    for label in wanted:
+        row = by_label.get(label)
+        if row is None or 'error' in row:
+            raise AssertionError(f'Missing or failed oracle row for {label}: {row}')
+        if len(row['added']) != 1 or row['removed']:
+            raise AssertionError(f'Unexpected component patch for {label}: {row}')
+        cases.append({
+            'label': label,
+            'item': row['item'],
+            'item_id': row['item_id'],
+            'component_id': row['added'][0],
+            'tooltip_style': row['tooltip_style'],
+            'hex': row['hex'],
+        })
+    dest = Path(output_path) if output_path is not None else (
+        lab.LOCAL / 'witness' / version / 'item_wire' / 'tooltip_style_wire.json'
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps({
+        'minecraft_version': version,
+        'oracle': 'VanillaItemWireOracle',
+        'cases': cases,
+    }, indent=2) + '\n', encoding='utf-8')
+    oracle_rel = oracle.relative_to(lab.ROOT).as_posix()
+    lab.write_json(dest.parent / 'meta.json', {
+        'game_version': version,
+        'java_major': lock['minecraft']['java_major'],
+        'java_version': java_version_string(),
+        'harness': 'tools/test_item_wire_parity.py',
+        'command': 'python3 tools/test_item_wire_parity.py',
+        'oracle': oracle_rel,
+        'witness_env': 'SUNRISE_TOOLTIP_STYLE_WIRE_WITNESS',
+        'input_hashes': {
+            'research-lock.json': lab.digest(lab.LOCK, 'sha256'),
+            'server.jar': lab.digest(jars['server'], 'sha256'),
+            oracle_rel: lab.digest(oracle, 'sha256'),
+            'fixtures.tsv': lab.digest(fixtures_path, 'sha256'),
+        },
+        'outputs': {
+            dest.name: {'sha256': lab.digest(dest, 'sha256'), 'bytes': dest.stat().st_size},
+        },
+    })
+    return dest, len(cases)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare', action='store_true')
+    parser.add_argument('--record-only', action='store_true',
+                        help='Record 26.3 tooltip_style wire witness into .local/witness/<version>/item_wire/ using Java only')
+    parser.add_argument('--record-tooltip-style', nargs='?', const='default', default=None,
+                        help='Record 26.3 tooltip_style wire witness JSON using Java only (defaults to .local/witness/<version>/item_wire/tooltip_style_wire.json)')
     args = parser.parse_args()
+    record_only = args.record_only or args.record_tooltip_style is not None
     build = lab.LOCAL / 'item-wire-parity'
     build.mkdir(parents=True, exist_ok=True)
     report_path = build / 'report.json'
-    report_path.unlink(missing_ok=True)
+    if not record_only:
+        report_path.unlink(missing_ok=True)
     if args.prepare:
         lab.prepare()
     lock, jars, libraries = base.verify_artifacts()
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaItemWireOracle.java'
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaItemWireOracle.java'
     classes = build / 'classes'
     classes.mkdir(exist_ok=True)
 
@@ -150,28 +218,47 @@ def main():
             base.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT)
     dependency_path = os.pathsep.join(map(str, libraries))
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath',
-         lab.ROOT / 'mods/horizon/src/test/java', '-cp', str(jars['server']) + os.pathsep + dependency_path,
+         lab.ROOT / 'mods/sunrise/src/test/java', '-cp', str(jars['server']) + os.pathsep + dependency_path,
          '-d', classes, oracle], 'compile-java')
     fixtures = build / 'fixtures.tsv'
     fixtures.write_text(''.join(f'{label}\t{{id:"minecraft:{ITEMS.get(label, "stick")}",count:1,components:{snbt}}}\n'
                                 for label, snbt in FIXTURES), encoding='utf-8')
     vanilla_path, rust_path = build / 'vanilla.jsonl', build / 'rust.jsonl'
     run(['java', '-Xmx1G', '-cp', os.pathsep.join([str(classes), str(jars['server']), dependency_path]),
-         'dev.horizonlab.parity.VanillaItemWireOracle', fixtures, vanilla_path], 'oracle')
-    run(['cargo', 'build', '--release', '-p', 'horizon-protocol', '--example', 'item_wire_probe'], 'compile-rust')
+         'dev.sunriselab.parity.VanillaItemWireOracle', fixtures, vanilla_path], 'oracle')
+    read = lambda path: [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+    vanilla_rows = read(vanilla_path)
+    if record_only:
+        dest = None if args.record_tooltip_style in (None, 'default') else Path(args.record_tooltip_style)
+        witness, count = write_tooltip_style_witness(lock, jars, oracle, fixtures, vanilla_rows, dest)
+        print(f'Recorded {count} tooltip_style wire cases for {lock["minecraft"]["version"]}: {witness}')
+        return
+    witness, _ = write_tooltip_style_witness(lock, jars, oracle, fixtures, vanilla_rows)
+    run(['cargo', 'build', '--release', '-p', 'sunrise-protocol', '--example', 'item_wire_probe'], 'compile-rust')
     binary = lab.cargo_target() / 'release/examples' / ('item_wire_probe.exe' if os.name == 'nt' else 'item_wire_probe')
     run([binary, vanilla_path, rust_path], 'rust')
-    read = lambda path: [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
-    failures, stacks, covered = compare(read(vanilla_path), read(rust_path))
+    failures, stacks, covered = compare(vanilla_rows, read(rust_path))
     for failure in failures[:40]:
         print(failure)
     if failures:
         raise SystemExit(f'{len(failures)} item wire mismatches (of {stacks} stacks)')
+    wire_log = build / 'tooltip-style-wire-test.log'
+    with wire_log.open('w', encoding='utf-8') as log:
+        result = subprocess.run(
+            ['cargo', 'test', '--locked', '-p', 'sunrise-sim', '--lib', '--', '--ignored', '--exact',
+             TOOLTIP_STYLE_WIRE_TEST],
+            cwd=lab.ROOT, timeout=3600, stdout=log, stderr=subprocess.STDOUT,
+            env={**os.environ, 'SUNRISE_TOOLTIP_STYLE_WIRE_WITNESS': str(witness.resolve())},
+        )
+    if result.returncode != 0 or '1 passed; 0 failed' not in wire_log.read_text(encoding='utf-8'):
+        tail = wire_log.read_text(encoding='utf-8', errors='replace').splitlines()[-40:]
+        print('\n'.join(tail), file=sys.stderr, flush=True)
+        raise SystemExit(f'{TOOLTIP_STYLE_WIRE_TEST} failed against {witness}; see {wire_log}')
     lab.write_json(report_path, {
         'schema': 1, 'minecraft': lock['minecraft']['version'], 'platform': platform.platform(),
         'stacks': stacks, 'component_types_covered': len(covered),
         'oracle_sha256': lab.digest(vanilla_path, 'sha256'), 'rust_sha256': lab.digest(rust_path, 'sha256')})
-    print(f'Item wire parity passed: {stacks} stacks, all {len(covered)} component types: {report_path}')
+    print(f'Item wire parity passed: {stacks} stacks, all {len(covered)} component types, tooltip_style witness ({witness}): {report_path}')
 
 
 if __name__ == '__main__':

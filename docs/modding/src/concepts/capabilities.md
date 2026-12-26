@@ -1,141 +1,172 @@
 # Capabilities
 
-Use capability providers to expose a block's storage to pipes, machines and hoppers. Register a
-provider for a block entity type, including a vanilla type, or for a block with or without a block entity.
-For example, during registration, obtain `pipe` from your declaration builder or
-`r.block_entity_type_key("mymod:pipe")`, then supply your handler:
-
-```rust,ignore
-r.block_entity_capability(&ITEMS, &pipe, |_, at| {
-    Some(Box::new(PipeItems(at)))
-});
-```
-
-Here, `PipeItems` is your implementation of `ResourceHandler<ItemResource>`. Its `BlockSide` context
-contains the level, position and requested side. Return `None` to let another provider answer.
-This registration corresponds to NeoForge's `RegisterCapabilitiesEvent`.
+A capability lets a caller ask an object what it can do without knowing its implementation.
+A pipe can ask a chest and a modded machine for `ITEMS` and use either through the same
+`ResourceHandler<ItemResource>`. The **provider** decides whether to offer a handler; the
+**handler** reads or moves the resource. Selection is read-only, not the transfer itself.
 
 ## Register and look up providers
 
-| Operation | Behaviour |
-|---|---|
-| `r.block_entity_capability(&ITEMS, &kind, provider)` | The provider receives `&mut dyn ServerHost` and `BlockSide`. |
-| `r.block_capability(&ITEMS, &block, provider)` | The provider also receives the `BlockState` and `Option<BlockEntityRef>` at the position. Obtain `block` with `r.block_key("mymod:void_bin")`. |
-| `r.block_entity_capability_before_game(...)` / `r.block_capability_before_game(...)` | Register a provider ahead of the game's provider. |
-| `level.capability(host, &ITEMS, pos, side)` | Look up a handler on a `LevelRef`; `side` is `Option<Direction>`, with `None` meaning no particular side. The result is `Option<Capability<dyn ResourceHandler<ItemResource>>>`. |
-| `r.is_block_capability_registered(&KEY, &block)` | Whether any game or mod provider registered so far covers this block type. |
-| `r.is_entity_capability_registered(&KEY, &entity_type)` | The same type-coverage query for an `EntityTypeKey`, obtained with `r.entity_type_key("minecraft:pig")`. |
-| `r.is_item_capability_registered(&KEY, &item)` | The same query for an `ItemKey`, obtained with `r.item_key("minecraft:stick")`. |
+For a block entity, request its type key during registration and offer a handler for its address:
 
-A block provider can expose a trash can that voids items or forward a multiblock port to its controller.
-A block with a block entity can have both kinds of provider.
+```rust,ignore
+r.block_entity_capability(&ITEMS, &pipe, |_, at, _, _, offer| {
+    offer.offer(|| Box::new(PipeItems(at)));
+});
+```
 
-Lookup uses this order:
+The provider can inspect the supplied level, state, address and block entity. Leave `offer`
+untouched to decline. The factory passed to `offer.offer` runs only when the caller needs a
+handler. A `Capability` wraps that handler and names its provider through `owner()`.
 
-1. Providers registered with `_before_game`.
-2. The game's provider: for `ITEMS`, container slots exposed by side using the rules hoppers follow,
-   including slots declared with `r.block_container(&block, container)` (`ModContainer`)
-   and a composter's state-backed ports.
-3. Other registered providers.
+| Goal | API |
+| --- | --- |
+| Offer storage by block entity type, including vanilla types | Register with `block_entity_capability`. |
+| Offer storage by block type, with or without a block entity | Register with `block_capability`. |
+| Get a handler at a position and face | Use `level.capability(host, &ITEMS, pos, side)`; a `None` side is unsided, not all faces. |
+| Check for an offer without constructing a handler | Use the read-only `LevelHost::has_item_capability`, or `LevelHost::has_energy_capability` for `ENERGY`. |
+| Check whether a type is already covered | Use the registrar's coverage queries for a block, entity or item type. |
 
-Within each mod-provider group, block and block entity type providers form one list in registration
-order. The first `Some` wins; handlers are not merged. Use `_before_game` when you need priority over
-the game's handler, but do not assume precedence over another mod at the same priority.
-Disabled mods' providers are skipped. A stale level handle or a level that is not in place returns
-`None` without asking providers.
+For block lookups the first offer wins: `_before_game` providers, then the game's provider, then
+other providers. Within each mod group, block and block entity type providers run together in
+registration order. Disabled mods are skipped. A stale or inactive level cannot lend a handler.
 
-Registration queries see the game's coverage, earlier mods in registration order, and providers already
-added by the current mod; they do not see later registrations. For example, `ITEMS` covers
-`minecraft:chest` without a mod provider. Use these queries to add a fallback only when no provider
-covers the type. This is type coverage, not a promise that a lookup at a particular position, side,
-entity or item place will return a handler.
-Declarations made in a later phase, such as `register_cauldron_fluid_content` after registry resolution,
-are not visible yet; these queries never run future registration callbacks.
-The same registrar owns default storage declarations: `block_container(&block, ModContainer)`,
-`block_fluids(&block, ModFluidTanks)`, `block_energy(&block, ModEnergyBuffer)` and
-`item_container(&item, provider)`. Their declarations supply both the game's runtime handlers and
-registration-time coverage; the item provider's dynamic slot callback is never invoked by a coverage query.
-The three block-storage declarations accept mod blocks only, not `minecraft` blocks; use
-`block_capability` to expose storage on a vanilla block. The first enabled declaration for a block
-type supplies its default storage. Item-container declarations may target vanilla items too, and
-their callbacks run in registration order until one returns `Some`.
+Coverage queries see built-ins and registrations so far, including earlier declarations by the
+same mod. They do not run future callbacks or promise that a provider will answer at a specific
+position or face. A read-only item or energy probe distinguishes an offer, no offer and an unavailable
+position. It does not load chunks or open loot; a client probes its local view, not the server's.
+The declared-buffer table is built only by the server's block entity pass, so a client view
+cannot resolve the game's buffer: its energy probe answers unavailable where that buffer would
+decide, as a server's does before its first block entity pass.
+Look up a neighbour again on the next tick, or use a
+[kept capability](capabilities/keeping-a-block-capability.md) to handle invalidation explicitly.
 
-One capability supports at most 65,535 providers per block or block entity type. The next registration
-is refused at load with a message naming the mod, capability and target and stating that the target
-already has the most providers it may have.
-
-Declare your own capability with `CapabilityKey::new("mymod:chemicals")`. Only registered providers
-answer it; it has no game-provided handler. A `Capability` wraps the handler and identifies its
-provider through `owner()`.
+Default block storage declarations provide engine-managed item slots, fluid tanks or energy
+buffers for mod blocks. Use a provider to extend a vanilla block instead. Item containers can
+also target vanilla items. See [Block entity containers](../how-to/content-mods.md#block-entity-containers)
+and [Item places and components](capabilities/item-places-and-components.md).
 
 ## Proxy metadata
 
-Block capabilities are non-proxyable by default. The defining mod can call
-`r.set_capability_proxyable(&KEY, true)` to declare that requests can safely be forwarded to other
-blocks, or explicitly mark `false` when forwarding is unsafe. Repeating the same explicit value,
-including from another mod, is allowed; an opposite explicit value refuses registration rather than
-letting the last writer win. Merely reading the default `false` does not explicitly mark it.
-
-During registration, `r.block_capability_names()` and `r.block_capability_proxyable(name)` expose
-the capabilities discovered so far. After publication, use `block_capability_names(host)`,
-`block_capability_proxyable(host, name)` and `block_capability_proxyable_names(host)`; the last
-returns precisely the known names whose proxyability reads `true`. These owned snapshots use the
-same published metadata on native and wasm. Proxyability is metadata for forwarding mods, not a
-change to provider lookup order or a guarantee that a provider will answer.
-
-These rules follow NeoForge 26.3's
-[`BlockCapability`](https://aldak0.ru/javadoc/26.3.x/net/neoforged/neoforge/capabilities/BlockCapability.html)
-and [`RegisterCapabilitiesEvent`](https://aldak0.ru/javadoc/26.3.x/net/neoforged/neoforge/capabilities/RegisterCapabilitiesEvent.html).
+A block capability is non-proxyable by default. An explicit proxyability declaration tells a
+forwarding mod whether it can safely pass requests on to another block. Repeating the same value
+is allowed; conflicting explicit values refuse registration. Reading the default is not a declaration.
+The registrar sees metadata discovered so far; runtime readers see published snapshots.
+Proxyability neither changes lookup order nor promises a provider will answer. See
+[A mod's own capability](#a-mods-own-capability) for keys with no built-in provider.
 
 ## Read and move items
 
-`ITEMS` handlers implement `ResourceHandler<ItemResource>`, corresponding to NeoForge 26.3's
-`ResourceHandler<ItemResource>`. An `ItemResource` identifies an item and its components without a count.
-Each method receives the host; the handler holds no borrow of the game.
+`ItemResource` identifies an item and its components **without a count**. The handler uses the
+host it is passed rather than keeping a borrow of the game. Keep state in journal-managed
+storage so a failed transfer can restore it.
 
-| Method | Meaning |
-|---|---|
-| `size` | Number of indices, numbered from 0. |
-| `resource` | Resource at an index, or `None`. |
-| `amount` | Amount held at an index. |
-| `capacity` | `u32` limit for a specified resource, independent of the index's current contents. This is neither free space nor permission to insert. |
-| `is_valid` | Whether the resource is allowed at an index. The default checks for nonzero capacity; override it for separate acceptance rules and enforce those rules in `insert`. |
-| `insert` / `extract` | Insert or extract up to the requested amount at an index, using a `&Transaction`; return the amount moved. Insertion can refuse even with nonzero capacity. |
+| Handler operation | What to expect |
+| --- | --- |
+| `size`, `resource`, `amount` | Read zero-based slots, their optional resource and its amount. |
+| `capacity`, `is_valid` | Capacity is a limit, not free space or admission. Enforce acceptance rules on insert. |
+| `insert_at`, `extract_at` | Move up to the requested amount at one index using the current transaction. |
+| `insert`, `extract` | Let the handler choose the index; the default walks indices in order. |
 
-Keep handler state in transaction-managed storage such as block entity slots, saved compounds or
-attachments. Your handler can look up and call a neighbour's capability through the host.
+For the game's `ITEMS` handler, `amount` reads the resident stack's count without copying the stack or
+encoding its components; `resource` still returns an owned, count-free `ItemResource` with the item's
+components. A restricted level hook reads the same resident slot through
+[`LevelHost::with_container_stack`](hooks-and-the-host.md#level-hosts) without asking registered
+capability providers.
 
-Use `move_resources(host, &from, &to, filter, max, tx)` to transfer matching resources, up to `max`,
-from source indices in order into any destination index that accepts them. Each transfer uses a nested
-transaction: rejected items stay in the source, and partial acceptance is retried with the accepted
-amount. The result is `Result<u32, Overanswered>`. If a handler reports more than requested, its transfer
-is undone and `Overanswered` identifies the provider in `owner`. Propagate the error from your
-`host.transaction` closure to abort the whole operation.
+Use `resource_util::move_resources` rather than moving the two sides independently. It probes
+extraction and rolls it back before insertion, then commits a step only if the source can give
+exactly what the destination accepted. An overanswer rolls back the whole helper call, even if
+the caller later commits the enclosing transaction. Pass capability references to keep provider
+names in an overanswer diagnostic. Stacking variants try occupied destination slots first.
+See [Capability answer limits](#capability-answer-limits) and the `resource_util` module in
+the [generated API reference](../reference/api.md) for scans, wrappers and composition.
 
-There is no `simulate` parameter. To try an operation without keeping its changes, run it in a
-transaction and return `Err` to abort. See [Transactions](transactions.md).
-Hoppers use registered block and block entity type handlers, with each move in its own transaction.
+To try a transfer without keeping it, use a [transaction](transactions.md) and abort. Pass
+`Some(tx)` for the innermost frame, or `None` to open a root when no frame is open. A wrong
+context or an unavailable transaction is an error, not a successful zero transfer.
 
-Composters need no block entity. Their top and unsided `ITEMS` ports each expose one empty input
-slot: below level seven, each insertion consumes **one** compostable item, even when offered a
-stack, and evaluates the same vanilla layers provider and random draw algorithm as hopper insertion.
-Their bottom port exposes one bone meal only at level eight; extraction empties the composter.
-Horizontal faces have no game-provided handler. Retained handlers recheck the current level.
-State changes are visible inside the transaction, but fill feedback, game events, maturation
-scheduling and outward block updates wait for the outermost commit. Aborting restores the
-level without those effects. The capability also journals its composter-local random stream,
-so an aborted transfer attempt and its retry have the same chance outcome, without rewinding
-unrelated world randomness. This ownership follows NeoForge's public
-[`TransactionalRandom` contract](https://aldak0.ru/javadoc/26.3.x/net/neoforged/neoforge/transfer/item/TransactionalRandom.html).
-Horizon initializes each position's stream once by copying the current level random state;
-capability composting then neither advances nor rewinds the ordinary level stream. This
-initialization is Horizon's mapping, not a claim about NeoForge's unspecified initial seed.
-Cached streams retire with their chunk or world epoch. Direct hand, villager and vanilla
-container paths keep their existing level-random behavior.
+### Capability answer limits
 
-Maturation still takes twenty server ticks after committing level seven. These ports have a
-fixed one-item limit and refuse `set_max_stack_size`.
+If a handler answers more than requested, `resource_util::move_resources` rolls back the
+whole move and returns `Err(TransactionError::Aborted(Overanswered))`. If a needed scope
+cannot open, the move returns `Err(TransactionError::Unavailable)`. Use `?` to abort the
+enclosing transaction too when its other writes depend on the move succeeding; an error
+returned from its closure is wrapped in the outer transaction's `Aborted` variant.
 
-Look up a neighbour once per tick and reuse the `Capability` for that tick's moves. Look it up again
-on the next tick because the block entity may have been removed. Reusing a lookup also avoids repeated
-sandbox crossings for wasm mods.
+- `Overanswered.owner` is `Some` with the mod ID or `"the game"` when a capability can
+  attribute a slot-less error. A direct handler or a raw indexed answer may leave it `None`.
+  Capabilities still warn once, naming their provider, when an indexed answer exceeds the request.
+- Handlers must not move more than the amount passed to `insert_at`, `extract_at`, `insert`,
+  or `extract`. Journal their writes with the supplied `&TransactionContext` so an abort can undo
+  them. If you open a nested transaction, forward the new context inside it, not its parent's.
+- Partial acceptance is not an overanswer. The helper attempts to extract exactly the accepted
+  amount. If the source cannot supply it exactly, the step rolls back.
+- The separate `move_energy` helper keeps its source-first order: partial acceptance rolls
+  back its attempt and retries at the smaller amount.
+
+### Hopper and dropper attempts
+
+Vanilla containers, including composter containers and container entities, keep their direct
+automation paths. Other blocks can be reached through storage providers. Automation can probe
+and roll back an attempt, so never keep transfer state outside the journal. Engine-managed slots
+defer their implicit change notice to root commit; explicit notifications are immediate and
+survive abort. A provider that ignores the journal can lose an item on a refused transfer.
+A composter shows why the journal covers more than inventory slots: its capability ports
+journal the block state and a composter-local random stream, and publish fill feedback only
+on commit. An aborted probe does not shift the result of the next attempt. For caller-specific
+hopper pull/push and dropper rules (including ordinary refusal vs. invalid overanswer, source-slot
+reservation before callbacks, and hopper-minecart item-entity fallback), see `ITEMS` in the
+[generated API reference](../reference/api.md).
+
+## Keep addresses and values local
+
+Handlers, `BlockSide` and local resource records are not network formats. To send a block
+address, send its position, face and canonical dimension name, then resolve the named level on
+receipt. Do not send a process-local `DimensionKey`. Use owned `ItemStack`, `FluidStack` or
+mod-defined [Wire types](wire-types.md) for payload values, and the registered codec for
+[attachments](attachments.md).
+
+For other resource families, see [Block fluids](capabilities/block-fluids.md),
+[Block energy](capabilities/block-energy.md) and [Entity capabilities](capabilities/entity-items.md).
+
+## A mod's own capability
+
+You define your own capability, as Mekanism defines chemicals: a resource type and a key, published from
+its root crate ([Dependencies between mods](dependencies.md)) for other mods to use.
+
+```rust,ignore
+// The chemistry mod's root crate
+#[derive(Clone, PartialEq)]
+pub struct Chemical(pub String);
+pub const CHEMICALS: CapabilityKey<dyn ResourceHandler<Chemical>> = CapabilityKey::new("chem_api:chemical");
+```
+
+Declare the defining mod under `[dependencies]` to build against the same `Chemical` and `CHEMICALS`. Your providers,
+`r.block_entity_capability(&chem_api::CHEMICALS, &vat, …)` (where `vat` is a declared type key or
+`r.block_entity_type_key("chem_pipe:vat")`), answer the same capability, and
+`level.capability(host, &chem_api::CHEMICALS, pos, side)` finds either mod's handler. `resource_util::move_resources` moves a
+chemical as it moves items. Pass `Some(tx)` from the caller's innermost transaction, or `None` when
+no transaction is open. Provider write methods take the borrowed `&TransactionContext`. Only mod
+providers answer a mod's key; a lookup with none registered costs one table check. A handler that
+keeps its amount in its block entity's saved data (`BlockEntityRef::merge_data`) is covered by the
+game's journal, so an aborted transaction puts it back. `ItemCapabilityKey::new` and `EntityCapabilityKey::new` define item and entity
+capabilities the same way.
+
+A key is known by its name, which must be namespaced (`chem_api:chemical`), and a name has one handler type. Two
+mods that each declare their own `Chemical` under one name, rather than sharing the defining mod's, would never see
+each other's handlers. So the game refuses that at startup, naming both mods and both types, and it refuses a key whose name has no
+namespace. Both checks run once, when the mods register.
+
+Storage for a holder without a block entity (an entity, a player, a chunk, the level) comes stock, kept in an
+attachment the mod registers, as NeoForge mods keep a `ItemStacksResourceHandler` or `SimpleEnergyHandler` in one:
+`AttachedItems::new(&slots_key, holder, size, capacity, valid)` (returns `None` for more than 4096
+indices) and `AttachedFluids` (`AttachedStacks<R>`, a
+`ResourceHandler<R>` over an `AttachmentKey<StackList<R>>`, `single` for one index) and
+`AttachedEnergy::new(&energy_key, holder, capacity, max_insert, max_extract)` over an `AttachmentKey<u32>`. Give the
+item or fluid attachment descriptor `.serialize(ITEM_STACKS)` or `.serialize(FLUID_STACKS)` to save it. Every write is an attachment write, so
+the transaction journal, which keeps each holder's attachment map, undoes it on an abort; sync follows the attachment
+descriptor's `.sync(...)` codec, and keys from an earlier installation refuse reads and writes. A mod's own resource type implements `StackedResource` to be held. `capacity` stays the physical
+limit of an in-range index while `valid` refuses only inserts (extraction never asks it), indices past the handler's
+`size` that the attachment keeps are never deleted by a smaller view, and the codecs refuse a saved `Slot` past 4096
+indices or an amount past what a signed `Int` saves, rather than honoring or wrapping it.

@@ -1,0 +1,3 @@
+# #1776: the living_jump hook's velocity, heard from a real mob and player jump (prepared resources).
+sunrise-sim mobs::living::tests::a_mob_jump_fires_living_jump_once_with_its_velocity lib daily resources
+sunrise-sim motion::tests::a_player_jump_fires_living_jump_once_with_its_velocity lib daily resources

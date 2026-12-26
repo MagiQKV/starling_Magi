@@ -8,10 +8,12 @@ motion and every random draw."""
 import json
 import random
 
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab, oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 
 def cases(rng):
@@ -59,7 +61,7 @@ def main():
              'seeded particle random and follow movement, dimension changes, removal and lifetime.')
     harness.differential(
         'rust-emitter-particles-parity', 'VanillaEmitterParticlesOracle', 'emitter_particles_probe', make_cases, scope,
-        sources=[lab.ROOT / 'crates/horizon-client-render/src/particles.rs'])
+        sources=[lab.ROOT / 'crates/sunrise-client-render/src/particles.rs'])
 
 
 if __name__ == '__main__':

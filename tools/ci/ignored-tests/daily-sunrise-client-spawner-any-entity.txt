@@ -1,0 +1,9 @@
+# Spawners create any entity type, not only the mob table's (#6599).
+sunrise-client cut_layout::game::server_side::spawner::tests::a_canceled_join_counts_as_a_spawn_but_not_as_a_nearby_entity lib daily resources
+sunrise-client cut_layout::game::server_side::spawner::tests::a_spawner_adds_armor_stands_up_to_its_nearby_limit lib daily resources
+sunrise-client cut_layout::game::server_side::spawner::tests::a_spawner_adds_boats_and_minecarts_and_counts_wooden_boats_as_one_class lib daily resources
+sunrise-client cut_layout::game::server_side::spawner::tests::a_spawner_adds_primed_tnt lib daily resources
+sunrise-client cut_layout::game::server_side::spawner::tests::a_spawner_counts_the_item_frames_beside_it lib daily resources
+sunrise-client cut_layout::game::server_side::spawner::tests::a_spawner_sees_the_passengers_it_added lib daily resources
+sunrise-client cut_layout::game::server_side::spawner::tests::a_spawner_spawn_is_no_loaded_record_or_command_strike lib daily resources
+sunrise-client cut_layout::game::server_side::spawner::tests::each_spawned_entity_places_itself_before_the_next_attempt lib daily resources

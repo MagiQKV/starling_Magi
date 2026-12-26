@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Horizon's client signing its chat for vanilla's dedicated server, with no real account.
+"""Sunrise's client signing its chat for vanilla's dedicated server, with no real account.
 
 A mock of the Minecraft services stands in for Mojang's: its key set holds a key pair made here, its
 session service lets the player join, and its certificates endpoint (`player` / `getCertificates`) hands
 out a fresh chat key pair whose public key the mock signs (publicKeySignatureV2: SHA1withRSA over the
 profile id, the expiry and the key), as Mojang's does. Vanilla's server finds the mock through
-`-Dminecraft.api.discovery.host`, Horizon's client through `HORIZON_API_DISCOVERY`; the client signs in
+`-Dminecraft.api.discovery.host`, Sunrise's client through `SUNRISE_API_DISCOVERY`; the client signs in
 with a session file naming a made-up access token, as the launcher would hand it over.
 
-Horizon's headless client (`HORIZON_NET_REPORT`, the net harness) joins, sends two chat messages, a
+Sunrise's headless client (`SUNRISE_NET_REPORT`, the net harness) joins, sends two chat messages, a
 `/msg` to itself (a signed command argument) and `/list`, then leaves. Two servers:
 
 - online mode with enforce-secure-profile: the client sends its chat session, the server logs the chat
@@ -16,8 +16,8 @@ Horizon's headless client (`HORIZON_NET_REPORT`, the net harness) joins, sends t
 - offline mode: the server plays the account under its offline id, so the client keeps no session and
   chats unsigned as before ("[Not Secure]" in the log).
 
-    python3 tools/secure_chat_client_e2e.py --binary target/fast/horizon-client \\
-        --resources .local/horizon-client/26.3 --server-jar .local/minecraft/26.3/jars/server.jar \\
+    python3 tools/secure_chat_client_e2e.py --binary target/fast/sunrise-client \\
+        --resources .local/sunrise-client/26.3 --server-jar .local/minecraft/26.3/jars/server.jar \\
         --java /path/to/java25
 
 Needs `openssl` on PATH (the mock's RSA). Logs and reports go to --out.
@@ -41,10 +41,11 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import lab  # noqa: E402
-from integration_env import run_game  # noqa: E402
-from test_dedicated_server_parity import Server  # noqa: E402
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab
+from tools.integration_env import run_game
+from tools.test_dedicated_server_parity import Server  # noqa: E402
 
 PLAYER = 'Tester'
 PLAYER_ID = uuid.UUID(hashlib.md5(b'account:Tester').hexdigest())
@@ -211,8 +212,8 @@ def join(args, port, out, label, discovery):
     session = home / 'session.json'
     session.write_text(json.dumps({'name': PLAYER, 'uuid': str(PLAYER_ID), 'access_token': 'mock-token',
                                    'user_type': 'msa'}))
-    env = dict(os.environ, HORIZON_NET_REPORT=str(report), HORIZON_NET_CHAT=';'.join(LINES),
-               HORIZON_API_DISCOVERY=discovery, RUST_LOG='info')
+    env = dict(os.environ, SUNRISE_NET_REPORT=str(report), SUNRISE_NET_CHAT=';'.join(LINES),
+               SUNRISE_API_DISCOVERY=discovery, RUST_LOG='info')
     with (out / f'{label}-client.log').open('w') as log:
         run_game([str(args.binary), '--resources', str(args.resources), '--render-distance', '2',
                   '--server', f'127.0.0.1:{port}', '--name', PLAYER, '--session-file', str(session)],

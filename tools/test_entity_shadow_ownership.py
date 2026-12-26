@@ -25,11 +25,16 @@ def method(source, name):
 
 
 def program(root):
-    gfx = (root / "crates/horizon-client-render/src/gfx.rs").read_text()
-    post = (root / "crates/horizon-client-render/src/gfx/pack_post.rs").read_text()
-    game = (root / "crates/horizon-client/src/game.rs").read_text()
+    gfx = (root / "crates/sunrise-client-render/src/gfx/culling_control.rs").read_text()
+    # The shader pack pipeline lives in its own crate: `shadow_casters` runs the frame.
+    post = (root / "crates/sunrise-render-shaderpack/src/pack_post/execution.rs").read_text()
+    game_client = root / "crates/sunrise-client-gameplay/src/game/game_client.rs"
+    game = (game_client if game_client.is_file() else root / "crates/sunrise-gameplay-common/src/game.rs").read_text()
     geometry = game.index("fn entity_geometry(")
     start = game.index("let pack_shadows =", geometry)
+    # Starling: the native pack's shadows ask the dimension first, a line above.
+    native = game.rfind("let overworld_skybox =", geometry, start)
+    start = native if native != -1 else start
     end = game.index("if let Some(sprite) = shadow_sprite", start)
     guard = game[start:end]
     getter = method(gfx, "pack_entity_shadows") if "pub fn pack_entity_shadows(" in gfx else ""
@@ -57,12 +62,13 @@ struct Gui { atlas: Atlas }
 struct Colors { shadows: bool }
 impl Colors { fn entity_shadows(&self) -> bool { self.shadows } }
 struct Pack { polytone_colors: Colors }
-struct Game { dim: Dim, renderer: Option<Renderer>, settings: Settings, gui: Gui, pack: Pack }
-impl Game {
+struct ClientState { renderer: (Option<Renderer>,), settings: Settings, gui: Gui, client_pack: Pack }
+struct ClientGame { dim: Dim, client: ClientState }
+impl ClientGame {
     fn overworld_skybox(&self) -> bool { self.dim == Dim::Overworld }
     fn selected_blob(&self) -> Option<usize> { __GUARD__ shadow_sprite }
 }
-fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> Game {
+fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> ClientGame {
     let casters = |entities: bool, only_player: bool, blocks: bool, targets: bool| {
         Some((0, Some(post::PackPost {
             entities: Some(post::Entities {
@@ -81,17 +87,19 @@ fn scene(kind: &str, dim: Dim, enabled: bool, sprite: bool) -> Game {
         "pending" => Some((0, None)),
         _ => None,
     };
-    Game {
+    ClientGame {
         dim,
-        renderer: (kind != "no_renderer").then_some(Renderer {
-            pack_post,
-            native: (kind == "native").then_some(Native { shadow: Some(()) }),
-        }),
-        settings: Settings { entity_shadows: enabled },
-        pack: Pack { polytone_colors: Colors { shadows: kind != "pack_hides" } },
-        gui: Gui { atlas: Atlas { sprites: if sprite {
-            [("misc/shadow", 73)].into_iter().collect()
-        } else { Default::default() } } },
+        client: ClientState {
+            renderer: ((kind != "no_renderer").then_some(Renderer {
+                pack_post,
+                native: (kind == "native").then_some(Native { shadow: Some(()) }),
+            }),),
+            settings: Settings { entity_shadows: enabled },
+            client_pack: Pack { polytone_colors: Colors { shadows: kind != "pack_hides" } },
+            gui: Gui { atlas: Atlas { sprites: if sprite {
+                [("misc/shadow", 73)].into_iter().collect()
+            } else { Default::default() } } },
+        },
     }
 }
 '''
@@ -130,7 +138,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="horizon-shadow-ownership-") as folder:
+    with tempfile.TemporaryDirectory(prefix="sunrise-shadow-ownership-") as folder:
         source = Path(folder) / "ownership.rs"
         source.write_text(program(args.source_root))
         binary = Path(folder) / "ownership"

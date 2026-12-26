@@ -1,0 +1,2 @@
+sunrise-gameplay game::server_side::native_entity_moves::tests::native_move_by_files_listed_body_crossings lib daily resources
+sunrise-gameplay game::server_side::native_entity_moves::tests::native_move_set_pos_files_a_crossing_independent_of_spatial_reads lib daily resources

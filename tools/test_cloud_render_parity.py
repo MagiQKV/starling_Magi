@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Compare fancy cloud exterior/interior faces, nearest-first mesh traversal and the
 cell radius of the Cloud Distance option (independent of the render distance) with 26.3."""
-try:
-    from . import lab, oracle_harness as harness
-except ImportError:
-    import lab, oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, oracle_harness as harness
 
 
 def make_input(build):
@@ -28,7 +30,7 @@ def make_input(build):
 def main():
     harness.differential("cloud-render-parity", "VanillaCloudRenderOracle", "cloud_fixture", make_input,
                          "Fancy cloud face culling, interior winding flags and mesh traversal; not full framebuffer parity.",
-                         sources=[lab.ROOT / "crates/horizon-client-render/src/clouds.rs"])
+                         sources=[lab.ROOT / "crates/sunrise-client-render/src/clouds.rs"])
 
 
 if __name__ == "__main__":

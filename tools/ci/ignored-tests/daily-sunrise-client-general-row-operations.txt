@@ -1,0 +1,13 @@
+sunrise-client cut_layout::game::general::save_load_tests::a_general_entity_turns_in_place_without_dismounting lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_general_row_has_its_declared_kind_and_is_selectable_by_type lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_same_level_teleport_places_the_general_tree_and_unseats_a_separately_moved_rider lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_volume_selector_finds_a_general_rows_box_without_its_origin lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::killing_or_removing_a_general_row_keeps_its_passengers_in_the_level lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_general_riders_motion_follows_the_commands_delta_flags lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_nested_general_tree_takes_each_riders_transition_from_its_vehicle lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_deep_general_chain_teleports_without_a_stack_frame_per_rider lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_guest_riding_a_teleported_general_vehicle_is_carried_with_its_turn lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_seated_guest_hears_the_general_vehicles_real_pose_and_its_own_teleport_once lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_seated_guest_that_runs_the_teleport_is_published_once lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_cross_level_general_tree_applies_each_riders_transition_on_arrival lib daily resources
+sunrise-client cut_layout::game::general::save_load_tests::a_general_rider_targeted_across_levels_leaves_its_vehicle_first lib daily resources

@@ -7,12 +7,11 @@ import platform
 import random
 import struct
 import subprocess
-try:
-    from . import lab, test_rust_parity as base, test_native_client as client
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import test_native_client as client
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_native_client as client
 
 
 def bits(value):
@@ -61,17 +60,17 @@ def main():
     lock, jars, libraries = base.verify_artifacts()
     root = lab.LOCAL/'rust-native-scene-collision'; root.mkdir(exist_ok=True)
     report = root/'report.json'; report.unlink(missing_ok=True)
-    resources = lab.LOCAL/'horizon-client'/lock['minecraft']['version']
+    resources = lab.LOCAL/'sunrise-client'/lock['minecraft']['version']
     resources_before = client.resource_fingerprint(resources)
-    oracle = lab.ROOT/'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaSceneCollisionOracle.java'
+    oracle = lab.ROOT/'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaSceneCollisionOracle.java'
     helpers = [oracle.with_name(name+'.java') for name in [
         'VanillaRegistryCollisionScanOracle', 'VanillaHeightmapOracle', 'VanillaCollisionOracle',
         'VanillaBlockStateCodecOracle', 'VanillaSuffocationOracle', 'VanillaFaceSupportOracle']]
     sources = [Path(__file__), lab.ROOT/'tools/test_native_client.py', lab.ROOT/'tools/test_rust_parity.py',
                lab.ROOT/'tools/lab.py', lab.ROOT/'tools/prepare_native_client.py', oracle, *helpers,
                lab.ROOT/'Cargo.toml', lab.ROOT/'Cargo.lock',
-               lab.ROOT/'crates/horizon-client/examples/probe/scene_collision_probe.rs']
-    for crate in ['horizon-core', 'horizon-world', 'horizon-assets', 'horizon-client', 'horizon-client-render']:
+               lab.ROOT/'crates/sunrise-client/examples/probe/scene_collision_probe.rs']
+    for crate in ['sunrise-core', 'sunrise-world', 'sunrise-assets', 'sunrise-client', 'sunrise-client-render']:
         sources += [lab.ROOT/'crates'/crate/'Cargo.toml', *sorted((lab.ROOT/'crates'/crate/'src').rglob('*.rs'))]
     tested = base.source_hashes(sources)
     def run(command, name):
@@ -82,7 +81,7 @@ def main():
     dependencies = os.pathsep.join(map(str, libraries))
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-cp',
          str(jars['server'])+os.pathsep+dependencies, '-d', classes, oracle, *helpers], 'compile-java')
-    run(['cargo', 'build', '--locked', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
+    run(['cargo', 'build', '--locked', '-p', 'sunrise-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'], cwd=lab.ROOT))
     executable = Path(metadata['target_directory'])/'debug/examples'/('client_probe.exe' if os.name=='nt' else 'client_probe')
     cases = []
@@ -96,7 +95,7 @@ def main():
         references = []
         for side, jar in jars.items():
             run(['java', '-Xmx768M', '-cp', os.pathsep.join([str(classes), str(jar), dependencies]),
-                 'dev.horizonlab.parity.VanillaSceneCollisionOracle', side, build, resources], f'{side}-{radius}')
+                 'dev.sunriselab.parity.VanillaSceneCollisionOracle', side, build, resources], f'{side}-{radius}')
             matched = base.compare(build/(side+'.txt'), build/'rust.txt')
             if matched != len(fixtures): raise AssertionError('Incomplete collision output')
             references.append({'side': side, 'jar_sha256': lab.digest(jar, 'sha256'),

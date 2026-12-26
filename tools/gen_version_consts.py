@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate crates/horizon-core/src/version.rs: what the pinned Minecraft version states about itself in its
+"""Generate crates/sunrise-core/src/version.rs: what the pinned Minecraft version states about itself in its
 client jar's version.json (name, protocol, data version, pack formats, Java, build time). Every Rust site that
 needs one of these facts reads it from there, so a version bump rewrites this one file
 (docs/version-ports.md, "Regenerate").
@@ -16,12 +16,11 @@ import json
 from pathlib import Path
 import sys
 
-try:
-    from . import lab
-except ImportError:
-    import lab
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab
 
-OUT = lab.ROOT / "crates/horizon-core/src/version.rs"
+OUT = lab.ROOT / "crates/sunrise-core/src/version.rs"
 
 
 def java_date(iso):

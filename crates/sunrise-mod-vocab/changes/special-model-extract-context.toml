@@ -1,0 +1,11 @@
+ids = [
+    "hook:register_special_model_renderer",
+    "method:SpecialModelRenderer::extract_argument",
+    "type:SpecialModelContext.holder",
+]
+why = "SpecialModelRenderer::extract_argument now receives &SpecialModelContext alongside the borrowed stack, and SpecialModelContext gains holder: Option<EntityRef> for entity-held/displayed items (None for GUI, block entities, and other ownerless draws; never substituting the local player). Bumps register_special_model_renderer from version 3 to 4."
+migrate = """
+Add the `context: &SpecialModelContext` parameter to `SpecialModelRenderer::extract_argument`:
+`fn extract_argument(&self, host: &dyn ClientHost, stack: &SpecialModelStack<'_>, context: &SpecialModelContext) -> Self::Argument`.
+Read `context.holder` when an item's rendering depends on its holding or displaying entity, handling `None` for GUI and other ownerless previews.
+"""

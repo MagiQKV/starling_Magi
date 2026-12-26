@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Kontrollet e Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Butonat e renditjes",
+  "sunrise_inventory.setting.mouse_tweaks": "Kontrollet e Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Zvarrit djathtas vendos një për çdo vend, zvarritja majtas mbledh artikullin e mbajtur, Shift + zvarritja majtas lëviz çdo vend të caktuar.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Rrota e lëvizjes lëviz artikujt",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Poshtë dërgon një artikull të folesë në anën tjetër, lart e kthen njërën.",
+  "sunrise_inventory.setting.sort": "Butonat e renditjes",
+  "sunrise_inventory.setting.sort.tooltip": "Rendit inventarin, sënhat, fuçitë, kutitë fundore dhe kutitë shulker sipas renditjes krijuese të skedave, duke bashkuar pirgje.",
+  "sunrise_inventory.setting.sort_key": "Tasti i renditjes",
+  "sunrise_inventory.setting.sort_key.tooltip": "Rendit pjesën nën kursorin. Klikoni, më pas shtypni një çelës; Ikja e zgjidh atë."
+}

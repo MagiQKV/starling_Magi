@@ -1,0 +1,2 @@
+# A ticker a panic switched off gets no block_entities.tick after-slot (#7314); needs prepared resources.
+sunrise-client cut_layout::game::server_side::native_hooks_server::block_entity_tick::tick_tests::a_poisoned_ticker_has_no_after_slot lib daily resources

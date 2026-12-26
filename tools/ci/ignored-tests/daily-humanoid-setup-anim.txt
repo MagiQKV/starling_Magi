@@ -1,0 +1,3 @@
+# PACKAGE TEST TARGET daily REASON
+sunrise-client cut_layout::game::native_humanoid_setup_anim_tests::client_humanoid_setup_reaches_body_skinned_and_layer_routes lib daily resources
+sunrise-client-gameplay game::client_side::armor_stands_client::setup_anim_tests::armor_stand_prepares_humanoid_then_overrides_only_rotations lib daily resources

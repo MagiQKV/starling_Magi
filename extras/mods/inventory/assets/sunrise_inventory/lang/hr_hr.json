@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Kontrole prilagodbe miša",
+  "sunrise_inventory.category.sorting": "Gumbi za razvrstavanje",
+  "sunrise_inventory.setting.mouse_tweaks": "Kontrole prilagodbe miša",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Desni klik i povlačenje stavlja jedan po utoru, lijevi klik i povlačenje skuplja zadržani predmet, Shift + lijevi klik pomiče svaki utor.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Kotačić miša pomiče predmete",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Dolje šalje jedan predmet iz utora na drugu stranu, gore vraća jedan natrag.",
+  "sunrise_inventory.setting.sort": "Gumbi za razvrstavanje",
+  "sunrise_inventory.setting.sort.tooltip": "Razvrstava inventar, škrinje, bačve, ender škrinje i shulker kutije redoslijedom kreativne kartice, spajajući gomile.",
+  "sunrise_inventory.setting.sort_key": "Tipka za razvrstavanje",
+  "sunrise_inventory.setting.sort_key.tooltip": "Razvrstava dio ispod pokazivača. Kliknite, zatim pritisnite tipku; Escape poništava vezu."
+}

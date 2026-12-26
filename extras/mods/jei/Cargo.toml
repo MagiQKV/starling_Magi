@@ -1,0 +1,16 @@
+[package]
+name = "jei"
+version = "26.3.0"
+edition.workspace = true
+license = "MIT"
+rust-version.workspace = true
+description = "Built-in Just Enough Items (JEI) 26.3 recipe viewer and plugin library mod for Sunrise."
+
+[dependencies]
+mod-api = { package = "sunrise-mod-api", path = "../../../crates/sunrise-mod-api" }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

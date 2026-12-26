@@ -10,7 +10,11 @@ from pathlib import Path
 import shutil
 import sys
 
-import test_command_exec_parity as runner
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_command_exec_parity as runner
+
+PARITY_MANUAL = "a proof run by hand: --work-dir DIR --reference-only for the Java side, then --work-dir DIR2 --reference-dir DIR --binary BIN"  # not a harness: tools/parity.py leaves it out
 
 GROUP = "fork function feedback"
 
@@ -62,7 +66,7 @@ def main():
     chat = "--chat-diagnostic" in sys.argv
     if chat:
         sys.argv.remove("--chat-diagnostic")
-        from fork_function_feedback_corpus import cases
+        from tools.fork_function_feedback_corpus import cases
         program = cases(runner.corpus_module.cmd, chat=True)
         runner.corpus_module.groups = lambda: [(GROUP, program)]
     else:
@@ -106,10 +110,10 @@ def main():
             assert native_file.read_bytes() == java_file.read_bytes(), name
             fingerprints[str(name)] = hashlib.sha256(native_file.read_bytes()).hexdigest()
         (folder / "actual-pack-input-hashes.json").write_text(json.dumps(fingerprints, indent=2) + "\n")
-        env = runner.lab.game_env(HORIZON_PLAYER_NAME="Player",
-                                 HORIZON_COMMAND_SCRIPT=folder / "script.jsonl",
-                                 HORIZON_COMMAND_OUTPUT=folder / "rust.jsonl",
-                                 HORIZON_API_DISCOVERY="http://127.0.0.1:9/")
+        env = runner.lab.game_env(SUNRISE_PLAYER_NAME="Player",
+                                 SUNRISE_COMMAND_SCRIPT=folder / "script.jsonl",
+                                 SUNRISE_COMMAND_OUTPUT=folder / "rust.jsonl",
+                                 SUNRISE_API_DISCOVERY="http://127.0.0.1:9/")
         with (folder / "rust.log").open("w") as log:
             result = runner.run_game([str(binary), "--resources", str(runner.lab.RESOURCES),
                                       "--world", "harness", "--seed", str(runner.SEED), "--radius", "4"],

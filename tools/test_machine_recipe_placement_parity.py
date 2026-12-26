@@ -16,12 +16,11 @@ import uuid
 import re
 PARITY_MANUAL = "a proof run by hand, once per side: --side java, then --side native, each with --binary BIN"  # not a harness: tools/parity.py leaves it out
 
-try:
-    from . import anvil_dump as nbt, net_capture, test_locator_bar_parity as net
-except ImportError:
-    import anvil_dump as nbt
-    import net_capture
-    import test_locator_bar_parity as net
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import anvil_dump as nbt, net_capture, test_locator_bar_parity as net
 
 def offline(name):
     raw = bytearray(hashlib.md5(f'OfflinePlayer:{name}'.encode()).digest())
@@ -319,8 +318,8 @@ def admit(f):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    # tools/parity.py runs every harness with no arguments: build the Horizon binary and run both sides.
-    p.add_argument('--binary',type=Path,help='A Horizon client binary; built when omitted')
+    # tools/parity.py runs every harness with no arguments: build the Sunrise binary and run both sides.
+    p.add_argument('--binary',type=Path,help='A Sunrise client binary; built when omitted')
     p.add_argument('--build',default='h234-machine-recipe-placement')
     p.add_argument('--side',choices=['java','native','both'],default='both')
     args=p.parse_args();lock,build,java,native,client=net.sides(args.build,args.binary.resolve() if args.binary else None)

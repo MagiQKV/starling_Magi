@@ -9,7 +9,7 @@ contents and the craftable filter on or off. The Java oracle
 (VanillaRecipeBookViewOracle, on the client jar) runs ClientRecipeBook,
 RecipeCollection.selectRecipes and the tab and page logic of
 RecipeBookComponent; examples/probe/recipe_book_view_fixture runs
-horizon_client::recipe_book::ClientBook. Per tab: visibility, pages and
+sunrise_client::recipe_book::ClientBook. Per tab: visibility, pages and
 every button's displays with their selected and craftable flags, in order
 (the client's HashMap of display ids decides it). Most cases also carry a
 search text (names, parts of them, ids with a colon, odd ones); the oracle
@@ -22,16 +22,18 @@ import os
 import random
 import subprocess
 import sys
-try:
-    from . import interaction_lab as lib, lab, test_place_recipe_parity as place, test_model_baking_parity as baking
-    from . import test_crafter_parity as crafter, test_rust_parity as base
-except ImportError:
-    import interaction_lab as lib
-    import lab
-    import test_place_recipe_parity as place
-    import test_model_baking_parity as baking
-    import test_crafter_parity as crafter
-    import test_rust_parity as base
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import (
+    interaction_lab as lib,
+    lab,
+    test_place_recipe_parity as place,
+    test_model_baking_parity as baking,
+    test_crafter_parity as crafter,
+    test_rust_parity as base,
+)
 
 
 def queries(rng, items):
@@ -123,12 +125,12 @@ def main():
         cases.append({'type': kind, 'grid': 2 if menu == 'inventory' else 3, 'history': history, 'inventory': inventory,
                       'slots': slots, 'filtering': rng.random() < 0.5, 'search': query() if rng.random() < 0.7 else ''})
     (work / 'cases.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in cases))
-    run = subprocess.run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + deps, 'dev.horizonlab.parity.VanillaRecipeBookViewOracle',
+    run = subprocess.run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + deps, 'dev.sunriselab.parity.VanillaRecipeBookViewOracle',
                           str(work / 'cases.jsonl'), str(work / 'native.txt')], capture_output=True, text=True)
     if run.returncode:
         print(run.stderr[-4000:])
         sys.exit('oracle failed')
-    lib.cargo_example('horizon-client', 'recipe_book_view_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'rust.txt')
+    lib.cargo_example('sunrise-client', 'recipe_book_view_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'rust.txt')
 
     def describe(case):
         return json.dumps({k: (v if k != 'history' else [(h['op'], len(h['ids'])) for h in v]) for k, v in case.items()

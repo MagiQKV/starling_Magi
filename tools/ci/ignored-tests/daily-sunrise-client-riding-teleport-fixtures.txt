@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::server_side::commands::teleport_level_tests::a_mod_sends_an_armor_stand_to_another_level lib daily resources
+sunrise-client cut_layout::game::minecarts::lifetime_tests::a_bound_tnt_cart_passes_interaction_without_priming lib daily resources

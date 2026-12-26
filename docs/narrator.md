@@ -26,7 +26,7 @@ language.
 - The volume is the **Voice/Speech** slider times **Master Volume**.
 - Where text-to-speech can't start, the option reads "Not Available" and the
   toast says so; the game goes on without it (vanilla asks in a message box
-  first; Horizon logs vanilla's message instead).
+  first; Sunrise logs vanilla's message instead).
 
 ## Voices per platform
 
@@ -47,19 +47,19 @@ the game runs and the narrator is "Not Available".
 
 | Part | Code |
 |---|---|
-| `GameNarrator`: status, queued and interrupting messages, volume, the toast's text, the last 32 messages | `crates/horizon-narrator/src/lib.rs` |
-| The speech thread and the backends | `crates/horizon-narrator/src/speech.rs`, `speech/{windows,mac,linux}.rs` |
-| `ScreenNarrationCollector` (what changed since the last run), `Screen`'s timing (`afterMouseMove`, `afterKeyboardAction`, the suppression after `init`), `findNarratableWidget` | `crates/horizon-narrator/src/screen.rs` |
-| What a frame's screen and widgets narrate (`ScreenInfo`, `Narratable`, `What`), recorded while drawing | `crates/horizon-client-render/src/widgets.rs` |
-| The driver: reads the last drawn frame, runs `updateNarrationState` and says what is due | `crates/horizon-client/src/screen_narrator.rs` |
-| Game glue: start and stop, the options, Ctrl+B, the toast, the input events the driver hears | `crates/horizon-client/src/game/interface/narrator.rs` |
-| Screens whose narration is their own (chat, level loading, books, confirm screens) | `crates/horizon-client/src/game/interface/screen_info.rs` |
-| Chat and system messages | `game.rs`, `game/network/remote/mod.rs` and the other callers of `horizon_narrator::say_*`, where vanilla narrates |
+| `GameNarrator`: status, queued and interrupting messages, volume, the toast's text, the last 32 messages | `crates/sunrise-narrator/src/lib.rs` |
+| The speech thread and the backends | `crates/sunrise-narrator/src/speech.rs`, `speech/{windows,mac,linux}.rs` |
+| `ScreenNarrationCollector` (what changed since the last run), `Screen`'s timing (`afterMouseMove`, `afterKeyboardAction`, the suppression after `init`), `findNarratableWidget` | `crates/sunrise-narrator/src/screen.rs` |
+| What a frame's screen and widgets narrate (`ScreenInfo`, `Narratable`, `What`), recorded while drawing | `crates/sunrise-client-render/src/widgets.rs` |
+| The driver: reads the last drawn frame, runs `updateNarrationState` and says what is due | `crates/sunrise-client/src/screen_narrator.rs` |
+| Game glue: start and stop, the options, Ctrl+B, the toast, the input events the driver hears | `crates/sunrise-client-gameplay/src/game/interface/narrator.rs` |
+| Screens whose narration is their own (chat, level loading, books, confirm screens) | `crates/sunrise-client-gameplay/src/screen_info.rs` |
+| Chat and system messages | `crates/sunrise-client-gameplay/src/game.rs`, `crates/sunrise-client-gameplay/src/game/network/remote/mod_client.rs` and the other callers of `sunrise_narrator::say_*`, where vanilla narrates |
 
 ## How screens record their narration
 
 Vanilla screens are trees of widget objects that narrate themselves.
-Horizon's screens are drawn each frame, so they record what they would
+Sunrise's screens are drawn each frame, so they record what they would
 narrate as they draw, and `ScreenNarrator::frame` reads the finished frame:
 
 - `widgets::begin_screen(|| ScreenInfo::new(id, title))` starts the screen.
@@ -93,7 +93,7 @@ speak: with text-to-speech unavailable nothing is built or allocated.
 Adding a screen, for example a confirm screen with two buttons:
 
 ```rust
-horizon_client::widgets::begin_screen(|| {
+sunrise_client::widgets::begin_screen(|| {
     // ConfirmScreen.getNarrationMessage: its title and its message.
     ScreenInfo::new("my_confirm", join_for_narration(&[&title, &message]))
 });
@@ -104,16 +104,16 @@ ui::button(batch, atlas, x + 160.0, y, 150.0, 20.0, &no, true, hover_no);
 
 Hovering "No" then reads "Title. Message" when the screen opens and, after
 the mouse moves, "No button. Screen element 2 out of 2. Left click to
-activate". Driver tests (`cargo test -p horizon-client --lib screen_narrator`)
+activate". Driver tests (`cargo test -p sunrise-client-lib --lib screen_narrator`)
 show the expected sentences as translation keys.
 
 ## Scripted runs
 
-- `HORIZON_NO_AUDIO=1` keeps the narrator active but silent: everything it
+- `SUNRISE_NO_AUDIO=1` keeps the narrator active but silent: everything it
   would say still goes through its status and into its recent messages.
-- `horizon-ctl narration` prints the status, whether text-to-speech is
+- `sunrise-ctl narration` prints the status, whether text-to-speech is
   there, and the last 32 messages its status let through, oldest first
-  ([horizon-ctl commands](horizon-ctl-commands.md)).
+  ([sunrise-ctl commands](sunrise-ctl-commands.md)).
 
 ## Known differences from vanilla
 
@@ -131,7 +131,7 @@ vanilla's widget trees but not always all the way:
 - A click focuses the widget under the mouse even where a scrolled list
   hides it behind the header or footer.
 - The macOS backend has no `crashed` state: a failing synthesizer message
-  would end vanilla's narration for good, and raises nothing in Horizon.
+  would end vanilla's narration for good, and raises nothing in Sunrise.
 - The first narration of a screen runs after its first frame (vanilla's runs
   in `init`, before it); what `init` couldn't see then (the hovered widget)
   is left out, as in vanilla.

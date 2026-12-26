@@ -1,0 +1,6 @@
+ids = [
+  "handle:MenuRef::quick_craft_slot_count",
+  "handle:MenuRef::cancel_quick_craft",
+]
+why = "Exposes read-only quick-craft slot count inspection and clean gesture cancellation for the local player's open container screen (AbstractContainerScreen.isQuickCrafting, quickCraftSlots, skipNextRelease) so inventory drag mods can take over before a split drag spreads without stranding release state."
+migrate = "Additive: nothing to change."

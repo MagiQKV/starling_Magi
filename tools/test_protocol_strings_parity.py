@@ -9,12 +9,12 @@ reader position on both success and failure, rather than exception text.
 import itertools
 import os
 import random
-try:
-    from . import lab, test_rust_parity as base, oracle_harness as harness
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import oracle_harness as harness
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, oracle_harness as harness
 
 
 def varint(value):
@@ -66,9 +66,9 @@ def main():
     build = lab.LOCAL / 'protocol-strings-parity'
     build.mkdir(parents=True, exist_ok=True)
     (build / 'report.json').unlink(missing_ok=True)
-    source = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaProtocolStringsOracle.java'
-    sources = [source, lab.ROOT / 'crates/horizon-protocol/src/buf.rs',
-               lab.ROOT / 'crates/horizon-protocol/examples/protocol_strings_probe.rs',
+    source = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaProtocolStringsOracle.java'
+    sources = [source, lab.ROOT / 'crates/sunrise-protocol/src/buf.rs',
+               lab.ROOT / 'crates/sunrise-protocol/examples/protocol_strings_probe.rs',
                lab.ROOT / 'tools/test_protocol_strings_parity.py']
     tested = base.source_hashes(sources)
     count = 0
@@ -83,8 +83,8 @@ def main():
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-cp', cp,
          '-d', classes, source], 'compile-java')
     run(['java', '-cp', str(classes) + os.pathsep + cp,
-         'dev.horizonlab.parity.VanillaProtocolStringsOracle', build / 'inputs.txt', build / 'java.txt'], 'java')
-    run(['cargo', 'build', '--locked', '-p', 'horizon-protocol', '--example', 'protocol_strings_probe'], 'compile-rust')
+         'dev.sunriselab.parity.VanillaProtocolStringsOracle', build / 'inputs.txt', build / 'java.txt'], 'java')
+    run(['cargo', 'build', '--locked', '-p', 'sunrise-protocol', '--example', 'protocol_strings_probe'], 'compile-rust')
     binary = lab.cargo_target() / 'debug/examples' / ('protocol_strings_probe.exe' if os.name == 'nt' else 'protocol_strings_probe')
     run([binary, build / 'inputs.txt', build / 'rust.txt'], 'rust')
     matched = base.compare(build / 'java.txt', build / 'rust.txt')

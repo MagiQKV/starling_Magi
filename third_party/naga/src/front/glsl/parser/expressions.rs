@@ -30,6 +30,18 @@ impl ParsingContext<'_> {
                         meta: token.meta,
                     });
                 }
+                // GLSL 4.60 §4.1.3: a literal whose bit pattern does not fit in
+                // 32 bits is a compile-time error. A pattern that fits is kept
+                // as it is (`4294967295` is `-1` as an `int`); keeping only the
+                // low 32 bits of a wider one would give it another value.
+                if int.value > u64::from(u32::MAX) {
+                    frontend.errors.push(Error {
+                        kind: ErrorKind::SemanticError(
+                            "Integer literal does not fit in 32 bits".into(),
+                        ),
+                        meta: token.meta,
+                    });
+                }
                 if int.signed {
                     Literal::I32(int.value as i32)
                 } else {
@@ -53,7 +65,9 @@ impl ParsingContext<'_> {
             }
             TokenValue::BoolConstant(value) => Literal::Bool(value),
             TokenValue::LeftParen => {
-                let expr = self.parse_expression(frontend, ctx, stmt)?;
+                let expr = self.track_recursion(token.meta, |this| {
+                    this.parse_expression(frontend, ctx, stmt)
+                })?;
                 let meta = self.expect(frontend, TokenValue::RightParen)?.meta;
 
                 token.meta.subsume(meta);
@@ -76,13 +90,10 @@ impl ParsingContext<'_> {
             }
         };
 
-        Ok(stmt.hir_exprs.append(
-            HirExpr {
-                kind: HirExprKind::Literal(literal),
-                meta: token.meta,
-            },
-            Default::default(),
-        ))
+        stmt.push_expr(HirExpr {
+            kind: HirExprKind::Literal(literal),
+            meta: token.meta,
+        })
     }
 
     pub fn parse_function_call_args(
@@ -92,34 +103,36 @@ impl ParsingContext<'_> {
         stmt: &mut StmtContext,
         meta: &mut Span,
     ) -> Result<Vec<Handle<HirExpr>>> {
-        let mut args = Vec::new();
-        if let Some(token) = self.bump_if(frontend, TokenValue::RightParen) {
-            meta.subsume(token.meta);
-        } else {
-            loop {
-                args.push(self.parse_assignment(frontend, ctx, stmt)?);
+        self.track_recursion(*meta, |this| {
+            let mut args = Vec::new();
+            if let Some(token) = this.bump_if(frontend, TokenValue::RightParen) {
+                meta.subsume(token.meta);
+            } else {
+                loop {
+                    args.push(this.parse_assignment(frontend, ctx, stmt)?);
 
-                let token = self.bump(frontend)?;
-                match token.value {
-                    TokenValue::Comma => {}
-                    TokenValue::RightParen => {
-                        meta.subsume(token.meta);
-                        break;
-                    }
-                    _ => {
-                        return Err(Error {
-                            kind: ErrorKind::InvalidToken(
-                                token.value,
-                                vec![TokenValue::Comma.into(), TokenValue::RightParen.into()],
-                            ),
-                            meta: token.meta,
-                        });
+                    let token = this.bump(frontend)?;
+                    match token.value {
+                        TokenValue::Comma => {}
+                        TokenValue::RightParen => {
+                            meta.subsume(token.meta);
+                            break;
+                        }
+                        _ => {
+                            return Err(Error {
+                                kind: ErrorKind::InvalidToken(
+                                    token.value,
+                                    vec![TokenValue::Comma.into(), TokenValue::RightParen.into()],
+                                ),
+                                meta: token.meta,
+                            });
+                        }
                     }
                 }
             }
-        }
 
-        Ok(args)
+            Ok(args)
+        })
     }
 
     pub fn parse_postfix(
@@ -165,16 +178,13 @@ impl ParsingContext<'_> {
                 )
             }
 
-            stmt.hir_exprs.append(
-                HirExpr {
-                    kind: HirExprKind::Call(FunctionCall {
-                        kind: FunctionCallKind::TypeConstructor(handle),
-                        args,
-                    }),
-                    meta,
-                },
-                Default::default(),
-            )
+            stmt.push_expr(HirExpr {
+                kind: HirExprKind::Call(FunctionCall {
+                    kind: FunctionCallKind::TypeConstructor(handle),
+                    args,
+                }),
+                meta,
+            })?
         } else if let TokenValue::Identifier(_) = self.expect_peek(frontend)?.value {
             let (name, mut meta) = self.expect_ident(frontend)?;
 
@@ -207,7 +217,7 @@ impl ParsingContext<'_> {
                 }
             };
 
-            stmt.hir_exprs.append(expr, Default::default())
+            stmt.push_expr(expr)?
         } else {
             self.parse_primary(frontend, ctx, stmt)?
         };
@@ -221,17 +231,15 @@ impl ParsingContext<'_> {
 
             match value {
                 TokenValue::LeftBracket => {
-                    let index = self.parse_expression(frontend, ctx, stmt)?;
+                    let index = self
+                        .track_recursion(meta, |this| this.parse_expression(frontend, ctx, stmt))?;
                     let end_meta = self.expect(frontend, TokenValue::RightBracket)?.meta;
 
                     meta.subsume(end_meta);
-                    base = stmt.hir_exprs.append(
-                        HirExpr {
-                            kind: HirExprKind::Access { base, index },
-                            meta,
-                        },
-                        Default::default(),
-                    )
+                    base = stmt.push_expr(HirExpr {
+                        kind: HirExprKind::Access { base, index },
+                        meta,
+                    })?
                 }
                 TokenValue::Dot => {
                     let (field, end_meta) = self.expect_ident(frontend)?;
@@ -239,44 +247,35 @@ impl ParsingContext<'_> {
                     if self.bump_if(frontend, TokenValue::LeftParen).is_some() {
                         let args = self.parse_function_call_args(frontend, ctx, stmt, &mut meta)?;
 
-                        base = stmt.hir_exprs.append(
-                            HirExpr {
-                                kind: HirExprKind::Method {
-                                    expr: base,
-                                    name: field,
-                                    args,
-                                },
-                                meta,
+                        base = stmt.push_expr(HirExpr {
+                            kind: HirExprKind::Method {
+                                expr: base,
+                                name: field,
+                                args,
                             },
-                            Default::default(),
-                        );
+                            meta,
+                        })?;
                         continue;
                     }
 
                     meta.subsume(end_meta);
-                    base = stmt.hir_exprs.append(
-                        HirExpr {
-                            kind: HirExprKind::Select { base, field },
-                            meta,
-                        },
-                        Default::default(),
-                    )
+                    base = stmt.push_expr(HirExpr {
+                        kind: HirExprKind::Select { base, field },
+                        meta,
+                    })?
                 }
                 TokenValue::Increment | TokenValue::Decrement => {
-                    base = stmt.hir_exprs.append(
-                        HirExpr {
-                            kind: HirExprKind::PrePostfix {
-                                op: match value {
-                                    TokenValue::Increment => BinaryOperator::Add,
-                                    _ => BinaryOperator::Subtract,
-                                },
-                                postfix: true,
-                                expr: base,
+                    base = stmt.push_expr(HirExpr {
+                        kind: HirExprKind::PrePostfix {
+                            op: match value {
+                                TokenValue::Increment => BinaryOperator::Add,
+                                _ => BinaryOperator::Subtract,
                             },
-                            meta,
+                            postfix: true,
+                            expr: base,
                         },
-                        Default::default(),
-                    )
+                        meta,
+                    })?
                 }
                 _ => unreachable!(),
             }
@@ -295,7 +294,8 @@ impl ParsingContext<'_> {
             TokenValue::Plus | TokenValue::Dash | TokenValue::Bang | TokenValue::Tilde => {
                 let Token { value, mut meta } = self.bump(frontend)?;
 
-                let expr = self.parse_unary(frontend, ctx, stmt)?;
+                let expr =
+                    self.track_recursion(meta, |this| this.parse_unary(frontend, ctx, stmt))?;
                 let end_meta = stmt.hir_exprs[expr].meta;
 
                 let kind = match value {
@@ -315,28 +315,25 @@ impl ParsingContext<'_> {
                 };
 
                 meta.subsume(end_meta);
-                stmt.hir_exprs
-                    .append(HirExpr { kind, meta }, Default::default())
+                stmt.push_expr(HirExpr { kind, meta })?
             }
             TokenValue::Increment | TokenValue::Decrement => {
                 let Token { value, meta } = self.bump(frontend)?;
 
-                let expr = self.parse_unary(frontend, ctx, stmt)?;
+                let expr =
+                    self.track_recursion(meta, |this| this.parse_unary(frontend, ctx, stmt))?;
 
-                stmt.hir_exprs.append(
-                    HirExpr {
-                        kind: HirExprKind::PrePostfix {
-                            op: match value {
-                                TokenValue::Increment => BinaryOperator::Add,
-                                _ => BinaryOperator::Subtract,
-                            },
-                            postfix: false,
-                            expr,
+                stmt.push_expr(HirExpr {
+                    kind: HirExprKind::PrePostfix {
+                        op: match value {
+                            TokenValue::Increment => BinaryOperator::Add,
+                            _ => BinaryOperator::Subtract,
                         },
-                        meta,
+                        postfix: false,
+                        expr,
                     },
-                    Default::default(),
-                )
+                    meta,
+                })?
             }
             _ => self.parse_postfix(frontend, ctx, stmt)?,
         })
@@ -366,38 +363,35 @@ impl ParsingContext<'_> {
             let end_meta = stmt.hir_exprs[right].meta;
 
             meta.subsume(end_meta);
-            left = stmt.hir_exprs.append(
-                HirExpr {
-                    kind: HirExprKind::Binary {
-                        left,
-                        op: match value {
-                            TokenValue::LogicalOr => BinaryOperator::LogicalOr,
-                            TokenValue::LogicalXor => BinaryOperator::NotEqual,
-                            TokenValue::LogicalAnd => BinaryOperator::LogicalAnd,
-                            TokenValue::VerticalBar => BinaryOperator::InclusiveOr,
-                            TokenValue::Caret => BinaryOperator::ExclusiveOr,
-                            TokenValue::Ampersand => BinaryOperator::And,
-                            TokenValue::Equal => BinaryOperator::Equal,
-                            TokenValue::NotEqual => BinaryOperator::NotEqual,
-                            TokenValue::GreaterEqual => BinaryOperator::GreaterEqual,
-                            TokenValue::LessEqual => BinaryOperator::LessEqual,
-                            TokenValue::LeftAngle => BinaryOperator::Less,
-                            TokenValue::RightAngle => BinaryOperator::Greater,
-                            TokenValue::LeftShift => BinaryOperator::ShiftLeft,
-                            TokenValue::RightShift => BinaryOperator::ShiftRight,
-                            TokenValue::Plus => BinaryOperator::Add,
-                            TokenValue::Dash => BinaryOperator::Subtract,
-                            TokenValue::Star => BinaryOperator::Multiply,
-                            TokenValue::Slash => BinaryOperator::Divide,
-                            TokenValue::Percent => BinaryOperator::Modulo,
-                            _ => unreachable!(),
-                        },
-                        right,
+            left = stmt.push_expr(HirExpr {
+                kind: HirExprKind::Binary {
+                    left,
+                    op: match value {
+                        TokenValue::LogicalOr => BinaryOperator::LogicalOr,
+                        TokenValue::LogicalXor => BinaryOperator::NotEqual,
+                        TokenValue::LogicalAnd => BinaryOperator::LogicalAnd,
+                        TokenValue::VerticalBar => BinaryOperator::InclusiveOr,
+                        TokenValue::Caret => BinaryOperator::ExclusiveOr,
+                        TokenValue::Ampersand => BinaryOperator::And,
+                        TokenValue::Equal => BinaryOperator::Equal,
+                        TokenValue::NotEqual => BinaryOperator::NotEqual,
+                        TokenValue::GreaterEqual => BinaryOperator::GreaterEqual,
+                        TokenValue::LessEqual => BinaryOperator::LessEqual,
+                        TokenValue::LeftAngle => BinaryOperator::Less,
+                        TokenValue::RightAngle => BinaryOperator::Greater,
+                        TokenValue::LeftShift => BinaryOperator::ShiftLeft,
+                        TokenValue::RightShift => BinaryOperator::ShiftRight,
+                        TokenValue::Plus => BinaryOperator::Add,
+                        TokenValue::Dash => BinaryOperator::Subtract,
+                        TokenValue::Star => BinaryOperator::Multiply,
+                        TokenValue::Slash => BinaryOperator::Divide,
+                        TokenValue::Percent => BinaryOperator::Modulo,
+                        _ => unreachable!(),
                     },
-                    meta,
+                    right,
                 },
-                Default::default(),
-            )
+                meta,
+            })?
         }
 
         Ok(left)
@@ -413,24 +407,28 @@ impl ParsingContext<'_> {
         let mut condition = self.parse_binary(frontend, ctx, stmt, passthrough, 0)?;
         let mut meta = stmt.hir_exprs[condition].meta;
 
-        if self.bump_if(frontend, TokenValue::Question).is_some() {
-            let accept = self.parse_expression(frontend, ctx, stmt)?;
-            self.expect(frontend, TokenValue::Colon)?;
-            let reject = self.parse_assignment(frontend, ctx, stmt)?;
+        if let Some(Token {
+            meta: question_meta,
+            ..
+        }) = self.bump_if(frontend, TokenValue::Question)
+        {
+            let (accept, reject) = self.track_recursion(question_meta, |this| {
+                let accept = this.parse_expression(frontend, ctx, stmt)?;
+                this.expect(frontend, TokenValue::Colon)?;
+                let reject = this.parse_assignment(frontend, ctx, stmt)?;
+                Ok((accept, reject))
+            })?;
             let end_meta = stmt.hir_exprs[reject].meta;
 
             meta.subsume(end_meta);
-            condition = stmt.hir_exprs.append(
-                HirExpr {
-                    kind: HirExprKind::Conditional {
-                        condition,
-                        accept,
-                        reject,
-                    },
-                    meta,
+            condition = stmt.push_expr(HirExpr {
+                kind: HirExprKind::Conditional {
+                    condition,
+                    accept,
+                    reject,
                 },
-                Default::default(),
-            )
+                meta,
+            })?
         }
 
         Ok(condition)
@@ -447,18 +445,17 @@ impl ParsingContext<'_> {
 
         Ok(match self.expect_peek(frontend)?.value {
             TokenValue::Assign => {
-                self.bump(frontend)?;
-                let value = self.parse_assignment(frontend, ctx, stmt)?;
+                let assign_meta = self.bump(frontend)?.meta;
+                let value = self.track_recursion(assign_meta, |this| {
+                    this.parse_assignment(frontend, ctx, stmt)
+                })?;
                 let end_meta = stmt.hir_exprs[value].meta;
 
                 meta.subsume(end_meta);
-                stmt.hir_exprs.append(
-                    HirExpr {
-                        kind: HirExprKind::Assign { tgt, value },
-                        meta,
-                    },
-                    Default::default(),
-                )
+                stmt.push_expr(HirExpr {
+                    kind: HirExprKind::Assign { tgt, value },
+                    meta,
+                })?
             }
             TokenValue::OrAssign
             | TokenValue::AndAssign
@@ -471,41 +468,37 @@ impl ParsingContext<'_> {
             | TokenValue::RightShiftAssign
             | TokenValue::XorAssign => {
                 let token = self.bump(frontend)?;
-                let right = self.parse_assignment(frontend, ctx, stmt)?;
+                let right = self.track_recursion(token.meta, |this| {
+                    this.parse_assignment(frontend, ctx, stmt)
+                })?;
                 let end_meta = stmt.hir_exprs[right].meta;
 
                 meta.subsume(end_meta);
-                let value = stmt.hir_exprs.append(
-                    HirExpr {
-                        meta,
-                        kind: HirExprKind::Binary {
-                            left: tgt,
-                            op: match token.value {
-                                TokenValue::OrAssign => BinaryOperator::InclusiveOr,
-                                TokenValue::AndAssign => BinaryOperator::And,
-                                TokenValue::AddAssign => BinaryOperator::Add,
-                                TokenValue::DivAssign => BinaryOperator::Divide,
-                                TokenValue::ModAssign => BinaryOperator::Modulo,
-                                TokenValue::SubAssign => BinaryOperator::Subtract,
-                                TokenValue::MulAssign => BinaryOperator::Multiply,
-                                TokenValue::LeftShiftAssign => BinaryOperator::ShiftLeft,
-                                TokenValue::RightShiftAssign => BinaryOperator::ShiftRight,
-                                TokenValue::XorAssign => BinaryOperator::ExclusiveOr,
-                                _ => unreachable!(),
-                            },
-                            right,
+                let value = stmt.push_expr(HirExpr {
+                    meta,
+                    kind: HirExprKind::Binary {
+                        left: tgt,
+                        op: match token.value {
+                            TokenValue::OrAssign => BinaryOperator::InclusiveOr,
+                            TokenValue::AndAssign => BinaryOperator::And,
+                            TokenValue::AddAssign => BinaryOperator::Add,
+                            TokenValue::DivAssign => BinaryOperator::Divide,
+                            TokenValue::ModAssign => BinaryOperator::Modulo,
+                            TokenValue::SubAssign => BinaryOperator::Subtract,
+                            TokenValue::MulAssign => BinaryOperator::Multiply,
+                            TokenValue::LeftShiftAssign => BinaryOperator::ShiftLeft,
+                            TokenValue::RightShiftAssign => BinaryOperator::ShiftRight,
+                            TokenValue::XorAssign => BinaryOperator::ExclusiveOr,
+                            _ => unreachable!(),
                         },
+                        right,
                     },
-                    Default::default(),
-                );
+                })?;
 
-                stmt.hir_exprs.append(
-                    HirExpr {
-                        kind: HirExprKind::Assign { tgt, value },
-                        meta,
-                    },
-                    Default::default(),
-                )
+                stmt.push_expr(HirExpr {
+                    kind: HirExprKind::Assign { tgt, value },
+                    meta,
+                })?
             }
             _ => self.parse_conditional(frontend, ctx, stmt, Some(tgt))?,
         })
@@ -534,13 +527,10 @@ impl ParsingContext<'_> {
             for &e in &exprs[1..] {
                 meta.subsume(stmt.hir_exprs[e].meta);
             }
-            expr = stmt.hir_exprs.append(
-                HirExpr {
-                    kind: HirExprKind::Sequence { exprs },
-                    meta,
-                },
-                Default::default(),
-            );
+            expr = stmt.push_expr(HirExpr {
+                kind: HirExprKind::Sequence { exprs },
+                meta,
+            })?;
 
             Ok(expr)
         }

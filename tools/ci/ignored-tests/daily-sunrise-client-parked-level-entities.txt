@@ -1,0 +1,2 @@
+# LevelRef::visit_entities_in_parked (server.getLevel(key).getEntities on a parked level, #6121): an Overworld caller lists a parked Nether box's items with their positions, teleport_to_level brings one into the Overworld with its stack and UUID, and discard removes the other in the Nether.
+sunrise-client cut_layout::game::server_side::native_entity_refs::parked_entities_tests::a_hook_lists_a_parked_levels_entities_and_moves_them_into_the_level_in_place lib daily resources

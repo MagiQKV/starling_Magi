@@ -1,13 +1,13 @@
 name: checks
 # Every pull request and every push to the branches below, on GitHub's runners, in two jobs side by side: lint (the
 # public-tree check, the Python tests, rustfmt and clippy) and verify (the Rust tests and the API signature audit), as
-# in Horizon (a pull request that changes no Rust finishes in seconds). Horizon's vanilla parity jobs need a runner
+# in Sunrise (a pull request that changes no Rust finishes in seconds). Sunrise's vanilla parity jobs need a runner
 # holding a copy of the game and stay upstream; the Android APK is built by android.yml.
 on:
   push:
-    # starling and integration in starling-client/starling (android: Horizon Android's, and JuanLuci/starling's);
+    # starling and integration in starling-client/starling (android: Sunrise Android's, and JuanLuci/starling's);
     # sync-horizon-7, where Starling's pull requests go now, so its runs save the Rust cache they read.
-    branches: [android, starling, integration, sync-horizon-7]
+    branches: [android, starling, integration, sync-horizon-7, sync-sunrise-1]
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
@@ -19,22 +19,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # Test runs never reach the telemetry server: no live-count ping, no uploads (docs/telemetry.md).
-  HORIZON_TELEMETRY_URL: "off"
+  SUNRISE_TELEMETRY_URL: "off"
 jobs:
   # Two jobs, which build different things (clippy's checks, and the tests' builds) and so share no build output: side
-  # by side a run takes the longer of them, about half of the one job's 43-47 minutes it was. Horizon kept one job for
+  # by side a run takes the longer of them, about half of the one job's 43-47 minutes it was. Sunrise kept one job for
   # its organisation's shared runner pool; starling-client's holds 20 at once with Compile's builds.
   #
   # Where: GitHub's runners. With the repository variable SELF_HOSTED_CI=all (for when that pool is full: their 4 CPUs
   # are about one GitHub runner, docs/ci-runners.md), main's pushes and this repository's own pull requests run on
-  # playhorizon's checks runners (label playhorizon-ci); a fork's pull request never does (and the runners refuse it
+  # playsunrise's checks runners (label playsunrise-ci); a fork's pull request never does (and the runners refuse it
   # themselves). There the build folder persists (CARGO_TARGET_DIR, outside the checkout), so the apt packages,
   # Python and the Rust cache steps are GitHub's only.
   #
   # The Rust cache of each job is saved by the pushes to android, starling and sync-horizon-7 (pull requests read the
   # one of the branch they go to): before sync-horizon-7 saved one, its pull requests built their dependencies anew.
   lint:
-    runs-on: ${{ vars.SELF_HOSTED_CI == 'all' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "playhorizon-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ vars.SELF_HOSTED_CI == 'all' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "playsunrise-ci"]') || 'ubuntu-latest' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -52,7 +52,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 tools/ci/rust_changes.py "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
       # A pull request adds only its own commits to main, so it reads those; a push reads the pushed branch's whole
-      # history, not every ref's: in starling-client/starling the other refs hold Horizon Android's own history.
+      # history, not every ref's: in starling-client/starling the other refs hold Sunrise Android's own history.
       - name: Keep game artifacts out of Git
         env:
           EVENT: ${{ github.event_name }}
@@ -66,7 +66,8 @@ jobs:
             python tools/check_public_tree.py --range HEAD
           fi
       - name: Test offline research tooling
-        run: python -m unittest discover -s tests -v
+        # Sunrise's suite less the tests of Sunrise's own release pipeline, which Starling doesn't run.
+        run: python tools/starling/py_tests.py -v
       - name: Install Rust toolchain and the ALSA and udev headers the client links against
         if: steps.rust.outputs.required != 'false'
         env:
@@ -85,15 +86,15 @@ jobs:
         if: steps.rust.outputs.required != 'false'
         run: |
           cargo +stable fmt --all -- --check
-          find crates/horizon-mod-api/src crates/horizon-mod-vocab/src -name '*.rs' -print0 | xargs -0 rustup run stable rustfmt --edition 2024 --check --config skip_children=true
-          find crates/horizon-client/src/game -name '*.rs' -print0 | xargs -0 rustup run stable rustfmt --edition 2024 --config skip_children=true --check
-          rustup run stable rustfmt --edition 2024 --check crates/horizon-mod-api-gen/dispatch-tests/src/fixtures/*.rs crates/horizon-mod-api-gen/dispatch-tests/src/fixtures/*/*.rs
-          rustup run stable rustfmt --edition 2024 --check crates/horizon-mod-wasm/wire-loopback/tests/wire_loopback/*.rs
+          find crates/sunrise-mod-api/src crates/sunrise-mod-vocab/src -name '*.rs' -print0 | xargs -0 rustup run stable rustfmt --edition 2024 --check --config skip_children=true
+          find crates/sunrise-gameplay-common/src crates/sunrise-gameplay/src crates/sunrise-client-gameplay/src crates/sunrise-client/src/cut_layout -name '*.rs' -print0 | xargs -0 rustup run stable rustfmt --edition 2024 --config skip_children=true --check
+          rustup run stable rustfmt --edition 2024 --check crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*.rs crates/sunrise-mod-api-gen/dispatch-tests/src/fixtures/*/*.rs
+          # (Sunrise also formats crates/sunrise-mod-wasm/wire-loopback here; Starling has no wire-loopback.)
           cargo +stable clippy --workspace --all-targets -- -D warnings
-          # The server build (released as horizon-engine): the game without sound or controllers.
-          cargo +stable clippy -p horizon-client -p horizon-game -p horizon-mod-host --all-targets --no-default-features -- -D warnings
+          # The server build (released as sunrise-engine): the game without sound or controllers.
+          cargo +stable clippy -p sunrise-client -p sunrise-game -p sunrise-mod-host --all-targets --no-default-features -- -D warnings
   verify:
-    runs-on: ${{ vars.SELF_HOSTED_CI == 'all' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "playhorizon-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ vars.SELF_HOSTED_CI == 'all' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "linux", "playsunrise-ci"]') || 'ubuntu-latest' }}
     # Since sync 7 a full run took 43-47 minutes on GitHub's runners, so 45 cancelled half of them.
     timeout-minutes: 75
     steps:
@@ -120,6 +121,19 @@ jobs:
             sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
           fi
           rustup toolchain install stable --profile minimal
+      # Starling: sunrise-client's lib test is one rustc of ~14 GiB (Cargo.toml's note); built beside
+      # sunrise-client-lib's (~6 GiB) it filled the 16 GiB runner, which went silent ("lost communication", twice at
+      # 74f9de7cd37, 29/11). Swap on the runner's temporary disk lets that peak through; without it the step goes on.
+      - name: More swap for the biggest test builds
+        if: steps.rust.outputs.required != 'false' && runner.environment == 'github-hosted'
+        run: |
+          if sudo fallocate -l 12G /mnt/swap-ci && sudo chmod 600 /mnt/swap-ci && sudo mkswap /mnt/swap-ci \
+            && sudo swapon /mnt/swap-ci; then
+            echo "12 GiB more swap"
+          else
+            echo "::warning::no extra swap"
+          fi
+          free -g
       # Dependencies and the workspace's own build (see the jobs' note above).
       - uses: Swatinem/rust-cache@v2
         if: steps.rust.outputs.required != 'false' && runner.environment == 'github-hosted'
@@ -127,18 +141,20 @@ jobs:
           shared-key: verify
           save-if: ${{ github.ref == 'refs/heads/android' || github.ref == 'refs/heads/starling' || github.ref == 'refs/heads/sync-horizon-7' }}
       # Libraries, binaries and integration tests, then doc tests: not the ~275 examples, which clippy in lint already
-      # type-checks and Horizon's parity jobs build and run (they were most of this step's build and link time).
+      # type-checks and Sunrise's parity jobs build and run (they were most of this step's build and link time).
       # cargo test, not nextest: nextest's process per test reloads each binary's shared tables for every test, and on
       # these 4-core runners it was no faster (#4978).
       - name: Build the runtime holder test actor
         if: steps.rust.outputs.required != 'false'
-        run: cargo +stable build -p horizon-mod-package --features runtime-process --example holder_actor
+        run: cargo +stable build -p sunrise-mod-package --features runtime-process --example holder_actor
       - name: Test Rust core and voxel kernel correctness
         if: steps.rust.outputs.required != 'false'
         run: |
-          cargo +stable test --workspace --lib --bins --tests
+          # Starling: every failing test in one run, not just the first crate's, two at a time (all of them
+          # at once lost the hosted runner, 27/11).
+          RUST_TEST_THREADS=2 cargo +stable test --workspace --lib --bins --tests --no-fail-fast
           cargo +stable test --workspace --doc
-      # After the workspace is built: the audit reads horizon-mod-vocab's generated signatures
+      # After the workspace is built: the audit reads sunrise-mod-vocab's generated signatures
       # from the build output, and refuses to pass without them.
       - name: Check generated mod API signatures
         if: steps.rust.outputs.required != 'false'

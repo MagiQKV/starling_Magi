@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks kontroller",
+  "sunrise_inventory.category.sorting": "Sorter knapper",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks kontroller",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Højre-træk placerer én pr. plads, venstre-træk samler det tilbageholdte element, Shift + venstre-træk flytter hver plads.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Rullehjul flytter elementer",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Ned sender en genstand i åbningen til den anden side, op bringer en tilbage.",
+  "sunrise_inventory.setting.sort": "Sorter knapper",
+  "sunrise_inventory.setting.sort.tooltip": "Sorterer beholdningen, kister, tønder, ender-kister og shulker-kasser i kreativ fanerækkefølge, fletning af stakke.",
+  "sunrise_inventory.setting.sort_key": "Sorteringstast",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sorterer delen under markøren. Klik, og tryk derefter på en tast; Escape frigør det."
+}

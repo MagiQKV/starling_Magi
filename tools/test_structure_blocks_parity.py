@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Compare the blocks Horizon's structure mods place with the blocks a real server saved.
+"""Compare the blocks Sunrise's structure mods place with the blocks a real server saved.
 
 Expected side: the clean-room structure oracle (see test_structure_layout_parity.py), which kept, for every
 start of a mod world, its blocks (`blocks`, the start's box) and every position of the box grown by
 `diff_margin` where the mod world differs from the no-mod world of the same seed (`changed_vs_vanilla`).
 
-Horizon side: the chunk_dump probe generates the chunks around each start in full (terrain, structures,
+Sunrise side: the chunk_dump probe generates the chunks around each start in full (terrain, structures,
 features) twice: from the 26.3 resources (the no-mod world) and from those resources with the mods carried
-by `horizon-port-pack carry` (the mod world), as test_structure_layout_parity.py builds them. In the mod
-world each start whose pieces are all jigsaw pieces is the oracle's own (HORIZON_SAVED_STARTS): the blocks
+by `sunrise-port-pack carry` (the mod world), as test_structure_layout_parity.py builds them. In the mod
+world each start whose pieces are all jigsaw pieces is the oracle's own (SUNRISE_SAVED_STARTS): the blocks
 are checked whatever the layout (Lithostitched lays out jigsaws its own way, spec-lithostitched OPEN-L5), and
 test_structure_layout_parity.py checks layouts apart.
 
-The oracle's game is 1.21.1 and Horizon's 26.3, so the worlds also differ where the versions do. A position
+The oracle's game is 1.21.1 and Sunrise's 26.3, so the worlds also differ where the versions do. A position
 is compared only where the two no-mod worlds agree (the oracle's no-mod block is known inside the start's
-box and at the changed positions); elsewhere in the grown box, where the oracle saw no change, Horizon's mod
+box and at the changed positions); elsewhere in the grown box, where the oracle saw no change, Sunrise's mod
 world must equal its no-mod world. Overlapping structures need no special case: both worlds have them.
 
-A mismatch is counted by the oracle's no-mod block, the expected block and Horizon's, so a processor's
+A mismatch is counted by the oracle's no-mod block, the expected block and Sunrise's, so a processor's
 missing rule reads as one line. KNOWN names the mismatch classes the implementation does not cover yet, with
 the reason; they are reported, not failed.
 
-usage: test_structure_blocks_parity.py [--profile betterdungeons|ctov|lithostitched-probe] [--filter REGEX]
+usage: test_structure_blocks_parity.py [--profile ctov|lithostitched-probe] [--filter REGEX]
                                       [--limit N]
 """
 import argparse
@@ -33,11 +33,11 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
-try:
-    from . import lab, test_structure_layout_parity as layout
-except ImportError:
-    import lab
-    import test_structure_layout_parity as layout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_structure_layout_parity as layout
 
 # The mod profiles: the layout harness's, and CTOV (its jar and Lithostitched's come from a pack's jar
 # folder, `.local/structure-oracle/pack-jars/`).
@@ -48,14 +48,6 @@ PROFILES = {
 }
 # profile -> {structure id regex: what the implementation does not cover yet}
 KNOWN = {
-    'betterdungeons': {
-        r'^betterdungeons:(small|skeleton|zombie)_dungeon$':
-            "Better Dungeons' placeholder processors and its biome modifier that removes vanilla's "
-            'monster rooms (spec-betterdungeons §1.2, §3.2) are not implemented yet',
-        r'^betterdungeons:(spider|small_nether)_dungeon$':
-            "Better Dungeons' own structure types (spec-betterdungeons §5, §6; OPEN-B14, B15) are not "
-            'implemented yet',
-    },
     'ctov': {
         r'^ctov:': "Lithostitched's random is not known (spec-lithostitched OPEN-L6): per-block road and palette "
                    'choices match by share, not by block; and decoration (grass, trees) differs where the village '
@@ -101,7 +93,7 @@ def saved_element(element):
 
 
 def saved_starts(starts):
-    """The starts chunk_dump can place as saved (every piece a jigsaw piece), in HORIZON_SAVED_STARTS's form."""
+    """The starts chunk_dump can place as saved (every piece a jigsaw piece), in SUNRISE_SAVED_STARTS's form."""
     return [{'id': s['id'], 'chunk': s['start_chunk'],
              'pieces': [{**p, 'pool_element': saved_element(p['pool_element'])} for p in s['pieces']]}
             for s in starts if s['pieces'] and all(p['id'] == 'minecraft:jigsaw' for p in s['pieces'])]
@@ -114,7 +106,7 @@ def generate(binary, resources, seed, dimension, boxes, names, saved=()):
     if saved:
         path = lab.LOCAL / 'structure-layout' / 'saved-starts.json'
         path.write_text(json.dumps(list(saved)))
-        env['HORIZON_SAVED_STARTS'] = str(path)
+        env['SUNRISE_SAVED_STARTS'] = str(path)
     result = subprocess.run([str(binary), 'chunk_dump', str(resources), str(seed), dimension,
                              *(chunk_rect(b) for b in boxes)], capture_output=True, text=True, cwd=lab.ROOT, env=env)
     if result.returncode:
@@ -158,7 +150,7 @@ REGIONS = ('pieces', 'around')
 
 def compare(start, vanilla, modded):
     """Per region (inside a piece's box, or around them: terrain adaptation and decoration), the compared
-    positions and the mismatches, as (no-mod, expected, Horizon) -> count."""
+    positions and the mismatches, as (no-mod, expected, Sunrise) -> count."""
     mod, base = oracle_blocks(start)
     x0, y0, z0, x1, y1, z1 = start['diff_box']
     width, depth = x1 - x0 + 1, z1 - z0 + 1
@@ -192,7 +184,7 @@ def compare(start, vanilla, modded):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--profile', default='betterdungeons', choices=sorted(PROFILES))
+    parser.add_argument('--profile', default='ctov', choices=sorted(PROFILES))
     parser.add_argument('--filter', default='', help='only structure ids matching this regex')
     parser.add_argument('--limit', type=int, default=8, help='mismatch classes shown per structure')
     args = parser.parse_args()
@@ -238,7 +230,7 @@ def main():
               + (f' ({reason})' if any(wrong.values()) and reason else ''))
         for region in REGIONS:
             for (base, expected, got), n in mismatches[region].most_common(args.limit):
-                print(f'        {region:6} {n:6}  no-mod {base}  expected {expected}  Horizon {got}')
+                print(f'        {region:6} {n:6}  no-mod {base}  expected {expected}  Sunrise {got}')
         report[structure] = {'starts': starts, 'compared': compared,
                              'mismatches': {r: [[*k, n] for k, n in mismatches[r].most_common()] for r in REGIONS}}
     # Every mismatch class, for a closer look than the summary.

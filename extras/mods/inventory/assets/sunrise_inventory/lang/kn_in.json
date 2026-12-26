@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "ಮೌಸ್ ಟ್ವೀಕ್ಸ್ ನಿಯಂತ್ರಣಗಳು",
+  "sunrise_inventory.category.sorting": "ಗುಂಡಿಗಳನ್ನು ವಿಂಗಡಿಸಿ",
+  "sunrise_inventory.setting.mouse_tweaks": "ಮೌಸ್ ಟ್ವೀಕ್ಸ್ ನಿಯಂತ್ರಣಗಳು",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "ಪ್ರತಿ ಸ್ಲಾಟ್‌ಗೆ ಒಂದನ್ನು ಬಲ-ಡ್ರ್ಯಾಗ್ ಸ್ಥಳಗಳು, ಎಡ-ಡ್ರ್ಯಾಗ್ ಹಿಡಿದಿರುವ ಐಟಂ ಅನ್ನು ಒಟ್ಟುಗೂಡಿಸುತ್ತದೆ, Shift + ಎಡ-ಡ್ರ್ಯಾಗ್ ಪ್ರತಿ ಸ್ಲಾಟ್ ಅನ್ನು ಚಲಿಸುತ್ತದೆ.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "ಸ್ಕ್ರಾಲ್ ಚಕ್ರವು ವಸ್ತುಗಳನ್ನು ಚಲಿಸುತ್ತದೆ",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "ಡೌನ್ ಸ್ಲಾಟ್‌ನ ಒಂದು ಐಟಂ ಅನ್ನು ಇನ್ನೊಂದು ಬದಿಗೆ ಕಳುಹಿಸುತ್ತದೆ, ಮೇಲಕ್ಕೆ ಒಂದನ್ನು ಹಿಂದಕ್ಕೆ ತರುತ್ತದೆ.",
+  "sunrise_inventory.setting.sort": "ಗುಂಡಿಗಳನ್ನು ವಿಂಗಡಿಸಿ",
+  "sunrise_inventory.setting.sort.tooltip": "ದಾಸ್ತಾನು, ಹೆಣಿಗೆ, ಬ್ಯಾರೆಲ್‌ಗಳು, ಎಂಡರ್ ಚೆಸ್ಟ್‌ಗಳು ಮತ್ತು ಶುಲ್ಕರ್ ಬಾಕ್ಸ್‌ಗಳನ್ನು ಸೃಜನಶೀಲ ಟ್ಯಾಬ್ ಕ್ರಮದಲ್ಲಿ ವಿಂಗಡಿಸುತ್ತದೆ, ಸ್ಟ್ಯಾಕ್‌ಗಳನ್ನು ವಿಲೀನಗೊಳಿಸುತ್ತದೆ.",
+  "sunrise_inventory.setting.sort_key": "ವಿಂಗಡಿಸು ಕೀ",
+  "sunrise_inventory.setting.sort_key.tooltip": "ಕರ್ಸರ್ ಅಡಿಯಲ್ಲಿ ಭಾಗವನ್ನು ವಿಂಗಡಿಸುತ್ತದೆ. ಕ್ಲಿಕ್ ಮಾಡಿ, ನಂತರ ಕೀಲಿಯನ್ನು ಒತ್ತಿರಿ; ಎಸ್ಕೇಪ್ ಅದನ್ನು ಬಿಚ್ಚಿಡುತ್ತದೆ."
+}

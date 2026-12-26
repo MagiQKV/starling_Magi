@@ -1,0 +1,6 @@
+# #6731: the camera read after leaving a world (prepared client resources).
+sunrise-client-gameplay game::client_side::camera_read_tests::leaving_a_server_leaves_no_camera_behind lib daily child-process
+sunrise-client-gameplay game::client_side::camera_read_tests::no_level_reads_no_camera lib daily child-process
+# #7335: a frame drawn without a level, and the local close on its own; each in a fresh child process.
+sunrise-client-gameplay game::client_side::camera_read_tests::a_frame_drawn_without_a_level_after_teardown_shows_no_camera lib daily gpu # Prepared resources, a window and Vulkan; one isolated child process.
+sunrise-client-gameplay game::client_side::camera_read_tests::closing_a_local_world_clears_the_camera_snapshot lib daily child-process

@@ -1,0 +1,4 @@
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+# Aimed agent attack click tracking (#4428).
+sunrise-client cut_layout::game::client_side::agent::face_pick_tests::attack_by_id_expiry_retires_only_its_queued_click lib daily child-process
+sunrise-client cut_layout::game::client_side::agent::face_pick_tests::attack_by_id_stop_retires_only_its_queued_click lib daily child-process

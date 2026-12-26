@@ -1,0 +1,12 @@
+# Daily rows for resident-walk oracle tests (prepared resources via with_resident_game).
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+sunrise-gameplay game::server_side::resident_walk_tests::all_bound_families_and_actors_match_raw_storage_oracle lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::callback_vetoed_admission_and_provisional_probe_inside_callback lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::exceptional_owners_and_passenger_tree_match_oracle lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::lent_mob_and_nested_lift_report_taken_not_resident_and_preserve_spawn_availability lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::open_transaction_removal_and_rollback_keep_membership_truthful lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::parked_level_oracle_matches_without_swapping_and_isolates_dimensions lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::pending_zero_id_row_stays_ordered_and_promotes_without_duplication lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::policy_routes_match_production_predicates_across_subtypes_and_states lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::recorded_ticks_of_small_scene_match_oracle_every_tick lib daily resources
+sunrise-gameplay game::server_side::resident_walk_tests::twelve_family_restriction_matches_legacy_join_order_walk_and_survives_spawns_first_restore lib daily resources

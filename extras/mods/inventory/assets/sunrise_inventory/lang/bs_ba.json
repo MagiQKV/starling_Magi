@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Kontrole podešavanja miša",
+  "sunrise_inventory.category.sorting": "Dugmad za sortiranje",
+  "sunrise_inventory.setting.mouse_tweaks": "Kontrole podešavanja miša",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Prevlačenjem udesno postavlja jedan po utoru, povlačenjem ulijevo skuplja zadržanu stavku, Shift + prevlačenjem ulijevo pomiče svaki slot.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Točkić za pomicanje pomiče stavke",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Dolje šalje jednu stavku utora na drugu stranu, gore vraća jednu nazad.",
+  "sunrise_inventory.setting.sort": "Dugmad za sortiranje",
+  "sunrise_inventory.setting.sort.tooltip": "Sortira inventar, škrinje, bačve, ender škrinje i kutije za šulkere u kreativnom redoslijedu kartica, spajajući hrpe.",
+  "sunrise_inventory.setting.sort_key": "Ključ za sortiranje",
+  "sunrise_inventory.setting.sort_key.tooltip": "Sortira dio ispod kursora. Kliknite, a zatim pritisnite tipku; Escape ga odvezuje."
+}

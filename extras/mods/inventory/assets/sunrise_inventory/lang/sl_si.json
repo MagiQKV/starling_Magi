@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks kontrole",
+  "sunrise_inventory.category.sorting": "Razvrsti gumbe",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks kontrole",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Z desnim povlekom postavi enega na režo, z levim povlekom zbere zadržani element, Shift + levi vlečenje premakne vsako režo.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Drsno kolesce premika predmete",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Navzdol pošlje en predmet reže na drugo stran, navzgor enega prinese nazaj.",
+  "sunrise_inventory.setting.sort": "Razvrsti gumbe",
+  "sunrise_inventory.setting.sort.tooltip": "Razvrsti inventar, skrinje, sode, ender skrinje in škatle s shulkerji v vrstnem redu ustvarjalnih zavihkov, združuje sklade.",
+  "sunrise_inventory.setting.sort_key": "Razvrsti ključ",
+  "sunrise_inventory.setting.sort_key.tooltip": "Razvrsti del pod kazalcem. Kliknite in nato pritisnite tipko; Escape ga razveže."
+}

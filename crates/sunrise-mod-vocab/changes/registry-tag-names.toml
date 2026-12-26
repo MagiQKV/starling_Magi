@@ -1,0 +1,3 @@
+ids = ["method:Tags::registry_tag_names"]
+why = "Adds Tags::registry_tag_names (HolderLookup.RegistryLookup.listTagIds): every tag name bound in a registry, empty tags included, for the registries Tags::registry_tag reads, the client-synced ones and the custom registries of the mod-to-mod set. None for a registry with no tags on this side, never a partial list."
+migrate = "Nothing to change. The trait method has a default that answers None, so a type implementing Tags keeps compiling; implement it to list names. To list a registry's tags, call tags.registry_tag_names(&registry), then read members with registry_tag or the typed reads, and read again on tags_updated."

@@ -1,7 +1,7 @@
 # Section meshing parity
 
-`tools/test_section_mesh_parity.py` compares the vertices Horizon's section
-mesher (`crates/horizon-client-render/src/mesher.rs`, with `mesher/lighting.rs` and
+`tools/test_section_mesh_parity.py` compares the vertices Sunrise's section
+mesher (`crates/sunrise-client-render/src/mesher.rs`, with `mesher/lighting.rs` and
 `mesher/fluid.rs`) emits with the vertices the pinned client's own renderers
 emit for the same scenes.
 
@@ -20,7 +20,7 @@ emit for the same scenes.
   `FluidRenderer.tesselate`, then `RenderShape.MODEL` blocks through
   `ModelBlockRenderer.tesselateBlock` with smooth lighting on, culling on,
   cutout leaves, `BlockColors.createDefault()` and `state.getSeed(pos)`.
-- **Horizon side**: `crates/horizon-client/examples/probe/section_mesh_fixture.rs`
+- **Sunrise side**: `crates/sunrise-client/examples/probe/section_mesh_fixture.rs`
   loads the prepared resources (`Assets`, `BlockFacts`, `Biomes`,
   `load_visibility`, `MeshTables`), builds the same blocks and light in real
   client `Chunk`s (a 3x3 chunk region), sets every biome's colours to the
@@ -69,7 +69,7 @@ joins) and both together.
 With `biomeBlendRadius` 0 the client takes the resolver's colour as is. Biome
 colours given as plain RGB (all water colours, most grass/foliage overrides)
 have alpha 0 there, so the client's tinted vertices come out fully
-transparent, which the terrain shader would discard. Horizon keeps them
+transparent, which the terrain shader would discard. Sunrise keeps them
 opaque and the gate compares RGB for radius-0 scenes.
 
 ## Running
@@ -82,23 +82,14 @@ python3 tools/test_section_mesh_parity.py --only fluids
 ```
 
 It needs the pinned jars (`tools/lab.py prepare`) and prepared client resources
-(`cargo run --release -p horizon-prepare -- --prepare`). Outputs, logs and
+(`cargo run --release -p sunrise-prepare -- --prepare`). Outputs, logs and
 `report.json` go to `target/section-mesh-parity/`; nothing is written under
 `.local/`. The fixture is built with `--profile fast` and reports its
 meshing time.
 
-## Results
+## Architecture notes
 
-Before the port (commit `2940b5a`, first 18 scenes): 25,391 of 55,017 vanilla
-quads identical (46%); 7,685 fluid quads missing, 9,231 extra quads, and
-light/colour differences on most of the rest.
-
-After: all 841,775 quads of the 94 scenes match and are identical, and all
-per-state facts match. Meshing cost is unchanged within noise: the fixture
-meshes the 94 (dense) corpus sections in about 3 ms each with both the old and
-the ported mesher (`--profile fast`, loaded 24-thread desktop).
-
-What was ported to get there:
+What the mesher implements to match vanilla:
 
 - `BlockModelLighter`: quad shape (`faceCubic`/`facePartial`), the corner,
   diagonal and centre samples (diagonals only through light-permeable blocks,
@@ -122,7 +113,7 @@ What was ported to get there:
   water overlay beside half-transparent and leaf blocks, back faces,
   `max(self, above)` light, bottom light from below, and cardinal shading.
 - `UnbakedCuboidGeometry.bake`: elements flat along an axis draw no faces
-  across it (`bake_block_model` in horizon-assets; the raw
+  across it (`bake_block_model` in sunrise-assets; the raw
   `bake_model_transformed` used by the model-baking gate is unchanged).
 
 Exported facts used: `block-behaviours.json` (class chains, `isSolid`, full
@@ -137,7 +128,7 @@ gate.
 - Changing `biomeBlendRadius`, `ao` or `cutoutLeaves` in the options does not
   remesh resident sections; new and edited sections use the new values.
 - Model variant seeds: `DoublePlantBlock`, `DoorBlock` and `AbstractBedBlock`
-  override `getSeed`; Horizon seeds every block from its own position. No
+  override `getSeed`; Sunrise seeds every block from its own position. No
   vanilla block among those has weighted variants, so output is unaffected.
 - Opaque leaves: the vertex layer carries a flag (`OPAQUE_LAYER`) that makes
   the terrain shader ignore the texture's alpha; the shader side is not
@@ -145,10 +136,10 @@ gate.
 - Leaf culling: the fixture builds its `Mesher` with `LeafCullingMode::Off`,
   so the gate compares vanilla's leaves. The Solid, Solid Aggressive and
   Hollow modes deliberately change the opaque layer or drop quads; they are
-  covered by `crates/horizon-client-render/src/mesher/leaf_culling_tests.rs`
+  covered by `crates/sunrise-client-render/src/mesher/leaf_culling_tests.rs`
   and never by the parity corpus.
 - Layers: vanilla's solid and cutout layers are compared as one class because
-  Horizon draws both in its opaque pass.
+  Sunrise draws both in its opaque pass.
 - Not compared: block entities and their renderers, animated sprite frames,
   translucent sorting, chunk-border light outside loaded chunks and GPU
   pixels.

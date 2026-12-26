@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Check that built-in outside addresses stay where docs/layers.md says (the "Built-in addresses" section).
 
-Reads the string literals of shipped Rust (every crate tools/layers.json doesn't call a tool, and the launcher),
+Reads the string literals of shipped Rust (every crate tools/layers.json doesn't call a tool),
 without tests, examples or #[cfg(test)] modules, and finds the hosts in them: a URL's host anywhere in a string,
-or a whole string that is a host name (`play.playhorizon.dev`, `stun.l.google.com:19302`). Placeholders
+or a whole string that is a host name (`play.playsunrise.net`, `stun.l.google.com:19302`). Placeholders
 (`example.com`, `*.test`, `*.invalid`, `localhost`) and loopback, private and documentation IPs are skipped.
 tools/addresses.json says where each host may be:
-- `homes`: the files that hold the Horizon layer's addresses; anything goes there;
+- `homes`: the files that hold the Sunrise layer's addresses; anything goes there;
 - `vanilla`: the endpoints vanilla itself contacts; allowed anywhere;
 - `not_addresses`: strings that look like hosts but are not contacted (a suffix matcher, a translation key);
-- `allowed`: today's addresses outside a home, "path host". They only go away: with --base, a branch may move
-  an entry to another file but may not add a host nor grow the list. A changed sync-baseline declaration,
-  verified by check_file_size.sync_provenance, may restore exact rows from that upstream commit's inventory;
-  only those newly restored rows are excluded from the growth comparison.
+- `renamed_hosts`: a host's old name to its new one, so renaming a domain doesn't count as adding a host;
+- `allowed`: today's addresses outside a home, "path host". Unused entries fail the check. With --base, a branch
+  may move an entry to another file but may not add a host nor grow the list.
 
     python3 tools/check_addresses.py                     # the check
     python3 tools/check_addresses.py --base origin/main  # and nothing added since the base
@@ -30,6 +29,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
 CONFIG_PATH = "tools/addresses.json"
 DOC = "docs/layers.md#built-in-addresses"
 # A whole string is taken for a host name only with one of these endings: translation keys end in words
@@ -156,7 +157,7 @@ def module_dir(path):
 def shipped_files():
     """The shipped Rust files, relative to the root, minus test modules."""
     layers = json.loads((ROOT / "tools" / "layers.json").read_text())["crates"]
-    roots = [ROOT / "launcher" / "src"]
+    roots = []
     for crate in sorted((ROOT / "crates").iterdir()):
         if (crate / "src").is_dir() and layers.get(crate.name) != "tool":
             roots.append(crate / "src")
@@ -225,8 +226,8 @@ def scan(files=None):
     return found
 
 
-def check(config, found, base=None, upstream_rows=frozenset()):
-    """(problems, notes)."""
+def check(config, found, base=None):
+    """Violations of the address list and its shrinking-only policy."""
     homes = set(config.get("homes", []))
     vanilla = set(config.get("vanilla", []))
     not_addresses = config.get("not_addresses", {})
@@ -235,26 +236,26 @@ def check(config, found, base=None, upstream_rows=frozenset()):
     for rel, host in sorted(found):
         if rel in homes or host in vanilla or any(host == h or host.endswith("." + h) for h in vanilla):
             continue
-        if host in not_addresses:
+        if host in not_addresses or f"{rel} {host}" in not_addresses:
             continue
         if (rel, host) in allowed:
             used.add((rel, host))
             continue
         problems.append(f"{rel}: {host} is a built-in address outside the address list. A vanilla endpoint goes in "
-                        f"'vanilla', anything else in the Horizon layer's address home ({DOC})")
+                        f"'vanilla', anything else in the Sunrise layer's address home ({DOC})")
     if base is not None:
-        before = {tuple(entry.split(" ", 1)) for entry in base.get("allowed", [])}
-        restored = (allowed - before) & upstream_rows
-        effective = allowed - restored
-        new_hosts = {host for _, host in effective} - {host for _, host in before}
+        renamed = config.get("renamed_hosts", {})
+        before = {(rel, renamed.get(host, host)) for rel, host in
+                  (tuple(entry.split(" ", 1)) for entry in base.get("allowed", []))}
+        new_hosts = {host for _, host in allowed} - {host for _, host in before}
         for host in sorted(new_hosts):
             problems.append(f"{host}: added to 'allowed' in {CONFIG_PATH}; new addresses go in a home ({DOC})")
-        if len(effective) > len(before):
+        if len(allowed) > len(before):
             problems.append(f"'allowed' in {CONFIG_PATH} grew from {len(before)} to {len(allowed)} entries; it only "
                             f"shrinks ({DOC})")
-    notes = [f"{rel} {host}: no longer there; you can remove it from 'allowed' in {CONFIG_PATH}"
-             for rel, host in sorted(allowed - used)]
-    return problems, notes
+    for rel, host in sorted(allowed - used):
+        problems.append(f"{rel} {host}: unused allowance; remove it from 'allowed' in {CONFIG_PATH}")
+    return problems
 
 
 def base_config(base):
@@ -262,34 +263,24 @@ def base_config(base):
     merge_base = subprocess.run(["git", "merge-base", base, "HEAD"], capture_output=True, text=True, cwd=ROOT)
     if merge_base.returncode != 0:
         return None
-    shown = subprocess.run(["git", "show", f"{merge_base.stdout.strip()}:{CONFIG_PATH}"], capture_output=True,
-                           text=True, cwd=ROOT)
-    return json.loads(shown.stdout) if shown.returncode == 0 else None
+    # A baseline that is there but can't be read stops the check (merge_base.text_at).
+    text = _merge_base().text_at(merge_base.stdout.strip(), CONFIG_PATH, ROOT)
+    return json.loads(text) if text is not None else None
 
 
-def _check_file_size():
-    if __package__:
-        from . import check_file_size
-    else:
-        import check_file_size
-    return check_file_size
-
-
-def restored_upstream_rows(base):
-    """Allow exact upstream rows only for a changed, verified sync declaration."""
-    config, errors = _check_file_size().verified_sync_config(base, CONFIG_PATH)
-    rows = {tuple(row.split(" ", 1)) for row in config.get("allowed", [])} if config is not None else set()
-    return rows, errors
+def _merge_base():
+    from tools import merge_base
+    return merge_base
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", help="refuse addresses added to 'allowed' since the branch left this git ref")
     parser.add_argument("--list", action="store_true", help="print every host found and its files")
-    parser.add_argument("--pull-request-merge", action="store_true", help=_check_file_size().PULL_REQUEST_MERGE_HELP)
+    parser.add_argument("--pull-request-merge", action="store_true", help=_merge_base().PULL_REQUEST_MERGE_HELP)
     args = parser.parse_args(argv)
     if args.base:
-        args.base, error = _check_file_size().pull_request_base(args.base, args.pull_request_merge)
+        args.base, error = _merge_base().pull_request_base(args.base, args.pull_request_merge)
         if error:
             print(f"Address check failed: {error}")
             return 1
@@ -302,11 +293,8 @@ def main(argv=None):
         for host in sorted(by_host):
             print(f"{host}: {', '.join(sorted(by_host[host]))}")
         return 0
-    upstream_rows, provenance = restored_upstream_rows(args.base) if args.base else (set(), [])
-    problems, notes = check(config, found, base_config(args.base) if args.base else None, upstream_rows)
-    problems = provenance + problems
-    for note in notes:
-        print(f"note: {note}")
+    base = base_config(args.base) if args.base else None
+    problems = check(config, found, base)
     if problems:
         print(f"Address check failed ({DOC}):")
         for problem in problems:

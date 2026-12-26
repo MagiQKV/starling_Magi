@@ -1,0 +1,4 @@
+# PACKAGE TEST TARGET daily REASON
+sunrise-gameplay game::client_side::potions::tests::a_cloud_asks_the_guest_own_applicability lib daily resources
+sunrise-gameplay game::client_side::potions::tests::a_cloud_skips_a_player_every_effect_is_denied_for lib daily resources
+sunrise-gameplay game::client_side::potions::tests::a_cloud_takes_a_player_one_effect_can_reach lib daily resources

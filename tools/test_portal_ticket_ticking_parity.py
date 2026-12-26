@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What runs in the rings of chunks around a portal ticket that no player is near.
 
-Real dedicated servers, vanilla and Horizon, on the same scene: an item goes through a Nether portal in a
+Real dedicated servers, vanilla and Sunrise, on the same scene: an item goes through a Nether portal in a
 forceloaded Nether chunk and arrives in a flat Overworld nobody is in. The exit portal's chunk gets a `PORTAL`
 ticket of radius 3 (`Entity.placePortalTicket`, level 30), so its rings 0 and 1 are entity ticking, ring 2 block
 ticking (level 32) and ring 3 only `FULL` (33): loaded, with nothing running.
@@ -14,7 +14,7 @@ repeater is powered (scheduled block tick: `ServerLevel.isPositionTickingWithEnt
 extended (block event: `ServerLevel.runBlockEvents`, `shouldTickBlocksAt`) and the water flowed (scheduled
 fluid tick).
 
-  test_portal_ticket_ticking_parity.py [--binary HORIZON] [--out DIR]
+  test_portal_ticket_ticking_parity.py [--binary SUNRISE] [--out DIR]
 """
 import argparse
 import json
@@ -25,15 +25,13 @@ import subprocess
 import time
 from pathlib import Path
 
-try:
-    from . import lab, test_rust_parity as base
-    from .test_dedicated_server_parity import Server, free_port, game_time
-    from .test_server_world_gen_parity import escape
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    from test_dedicated_server_parity import Server, free_port, game_time
-    from test_server_world_gen_parity import escape
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base
+from tools.test_dedicated_server_parity import Server, free_port, game_time
+from tools.test_server_world_gen_parity import escape
 
 NETHER = 'execute in minecraft:the_nether run '
 OVERWORLD = 'execute in minecraft:overworld run '
@@ -168,34 +166,34 @@ def expected(results):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--binary', type=Path, help='prebuilt Horizon server (otherwise build fast)')
+    parser.add_argument('--binary', type=Path, help='prebuilt Sunrise server (otherwise build fast)')
     parser.add_argument('--out', type=Path, default=lab.LOCAL / 'portal-ticket-ticking-parity')
     args = parser.parse_args()
     lock, jars, libraries = base.verify_artifacts()
     if args.binary:
         binary = args.binary.resolve(strict=True)
     else:
-        subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-game',
-                        '--bin', 'horizon-client'], cwd=lab.ROOT, check=True)
+        subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-game',
+                        '--bin', 'sunrise-client', *lab.VANILLA_GAME], cwd=lab.ROOT, check=True)
         metadata = json.loads(subprocess.check_output(
             ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
         binary = Path(metadata['target_directory']) / 'fast' / (
-            'horizon-client.exe' if os.name == 'nt' else 'horizon-client')
+            'sunrise-client.exe' if os.name == 'nt' else 'sunrise-client')
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     cp = os.pathsep.join(map(str, [jars['server'], *libraries]))
     commands = {'vanilla': ['java', '-Xmx2g', '-cp', cp, 'net.minecraft.server.Main', 'nogui'],
-                'horizon': [binary, '--resources', lab.RESOURCES.resolve(), '--dedicated', '--nogui']}
+                'sunrise': [binary, '--resources', lab.RESOURCES.resolve(), '--dedicated', '--nogui']}
     results = {label: run(command, out, label) for label, command in commands.items()}
     lab.write_json(out / 'records.json', results)
     expected(results['vanilla'])
-    failures = [{'ring': ring, 'what': key, 'vanilla': value, 'horizon': results['horizon'][ring][key]}
+    failures = [{'ring': ring, 'what': key, 'vanilla': value, 'sunrise': results['sunrise'][ring][key]}
                 for ring, seen in results['vanilla'].items() for key, value in seen.items()
-                if results['horizon'][ring][key] != value]
+                if results['sunrise'][ring][key] != value]
     lab.write_json(out / 'report.json', {'schema': 1, 'minecraft': lock['minecraft']['version'],
                                          'results': results, 'failures': failures})
-    for ring, seen in results['horizon'].items():
-        print(f'{ring}: horizon {seen}', flush=True)
+    for ring, seen in results['sunrise'].items():
+        print(f'{ring}: sunrise {seen}', flush=True)
     for failure in failures:
         print(json.dumps(failure), flush=True)
     assert not failures, f'{len(failures)} observations differ; see {out}'

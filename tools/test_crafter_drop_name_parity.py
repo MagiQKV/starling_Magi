@@ -4,11 +4,11 @@ import uuid
 import argparse
 import json
 from pathlib import Path
+import shutil
 import sys
-try:
-    from . import test_command_exec_parity as driver
-except ImportError:
-    import test_command_exec_parity as driver
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_command_exec_parity as driver
 
 
 
@@ -105,8 +105,10 @@ def main():
     parser.add_argument('--reference-dir', type=Path)
     opts, rest = parser.parse_known_args()
     sys.argv = [sys.argv[0], *rest]
-    if '--work-dir' not in sys.argv:
-        parser.error('--work-dir must be a fresh capture directory')
+    if '--work-dir' not in sys.argv:  # tools/parity.py passes none: a fresh folder of its own each run
+        default = driver.lab.LOCAL / 'crafter-drop-name-parity'
+        shutil.rmtree(default, ignore_errors=True)
+        sys.argv += ['--work-dir', str(default)]
     folder = Path(sys.argv[sys.argv.index('--work-dir')+1]).resolve()
     assert not folder.exists(), 'preserve all previous capture attempts'
     driver.corpus_module.groups = lambda: [('Crafter ordinary drop name policy', program())]

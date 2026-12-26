@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Управление Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Кнопки сортировки",
+  "sunrise_inventory.setting.mouse_tweaks": "Управление Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Перетаскивание правой кнопкой кладёт по одному в слот, левой — собирает взятый предмет, Shift + левая — переносит все слоты.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Колесо мыши переносит предметы",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Вниз отправляет один предмет из слота на другую сторону, вверх возвращает один обратно.",
+  "sunrise_inventory.setting.sort": "Кнопки сортировки",
+  "sunrise_inventory.setting.sort.tooltip": "Сортирует инвентарь, сундуки, бочки, эндер-сундуки и шалкеры в порядке вкладок творческого режима, объединяя стопки.",
+  "sunrise_inventory.setting.sort_key": "Клавиша сортировки",
+  "sunrise_inventory.setting.sort_key.tooltip": "Сортирует часть под курсором. Нажмите, затем нажмите клавишу; Escape отменяет привязку."
+}

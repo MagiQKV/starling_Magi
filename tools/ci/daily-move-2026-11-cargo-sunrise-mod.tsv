@@ -1,0 +1,12 @@
+# PACKAGE	TARGET	TEST	SOURCE	REASON  (each test runs the cargo-sunrise-mod binary as a child process: the unit tier's
+# guard failed main's verify on internals_add_requires_kind_for_ambiguous_paths_and_update_keeps_it, 5.47 s under load)
+cargo-sunrise-mod	test:bounded_reads	bounded_manifest_commands	crates/cargo-sunrise-mod/tests/bounded_reads.rs:67	child-process
+cargo-sunrise-mod	test:bounded_reads	bounded_special_manifests	crates/cargo-sunrise-mod/tests/bounded_reads.rs:84	child-process
+cargo-sunrise-mod	bin:cargo-sunrise-mod	internals::tests::bounded_discovery_reread	crates/cargo-sunrise-mod/src/internals.rs:646	child-process
+cargo-sunrise-mod	test:content_project	git_project_build_checks_only_the_files_it_packages	crates/cargo-sunrise-mod/tests/content_project.rs:60	child-process
+cargo-sunrise-mod	test:internals	internals_add_writes_pinned_hashes_and_preserves_the_rest_of_the_manifest	crates/cargo-sunrise-mod/tests/internals.rs:106	child-process
+cargo-sunrise-mod	test:internals	native_sync_refuses_repo	crates/cargo-sunrise-mod/tests/internals.rs:138	child-process
+cargo-sunrise-mod	test:internals	internals_add_refuses_missing_gated_and_shape_only_paths_without_partial_edits	crates/cargo-sunrise-mod/tests/internals.rs:147	child-process
+cargo-sunrise-mod	test:internals	table_declarations_keep_their_format_when_adding_and_refreshing	crates/cargo-sunrise-mod/tests/internals.rs:255	child-process
+cargo-sunrise-mod	test:internals	unreadable_new_catalog_does_not_move_either_pin_or_hashes	crates/cargo-sunrise-mod/tests/internals.rs:341	child-process
+cargo-sunrise-mod	test:use_jar	use_jar_records_exact_metadata_hash_and_order_without_copying_the_jar	crates/cargo-sunrise-mod/tests/use_jar.rs:6	child-process

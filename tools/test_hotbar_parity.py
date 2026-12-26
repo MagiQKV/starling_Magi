@@ -9,7 +9,7 @@ id), rows of the wrong size or type and garbage. The Java oracle
 (VanillaHotbarOracle) writes the file and loads it with the client's real
 HotbarManager and DataFixers (DataFixTypes.HOTBAR, so EmptyItemInHotbarFix
 and every item stack fixer), then Hotbar.load on each row;
-examples/probe/hotbar_fixture runs horizon_client::hotbar on the same tag. The nine
+examples/probe/hotbar_fixture runs sunrise_client::hotbar on the same tag. The nine
 rows' stacks are compared.
 """
 import argparse
@@ -18,12 +18,11 @@ import os
 import random
 import subprocess
 import sys
-try:
-    from . import interaction_lab as lib, test_model_baking_parity as baking, test_rust_parity as base
-except ImportError:
-    import interaction_lab as lib
-    import test_model_baking_parity as baking
-    import test_rust_parity as base
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import interaction_lab as lib, test_model_baking_parity as baking, test_rust_parity as base
 
 VERSIONS = [None, 1343, 1344, 1451, 1519, 1631, 1976, 2200, 2504, 2586, 2730, 2975, 3105, 3218, 3337, 3465, 3578, 3698,
             3700, 3817, 3818, 3820, 3824, 3825, 3900, 4059, 4082, 4189, 4325, 4540, 4650, 4780, 4900, 5023]
@@ -148,12 +147,12 @@ def main():
         sys.exit('javac failed')
     cases = [{'snbt': None}] + odd_cases() + [case(rng) for _ in range(args.cases)]
     (work / 'cases.jsonl').write_text(''.join(json.dumps(c) + '\n' for c in cases))
-    run = subprocess.run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + deps, 'dev.horizonlab.parity.VanillaHotbarOracle',
+    run = subprocess.run(['java', '-Xmx2G', '-cp', str(classes) + os.pathsep + deps, 'dev.sunriselab.parity.VanillaHotbarOracle',
                           str(work / 'cases.jsonl'), str(work / 'native.txt')], capture_output=True, text=True)
     if run.returncode:
         print(run.stderr[-4000:])
         sys.exit('oracle failed')
-    lib.cargo_example('horizon-client', 'hotbar_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'rust.txt')
+    lib.cargo_example('sunrise-client', 'hotbar_fixture', lib.RESOURCES, work / 'cases.jsonl', work / 'rust.txt')
     bad = lib.compare(cases, work / 'native.txt', work / 'rust.txt', lambda c, line: 'hotbar' if not line.startswith('error') else 'oracle error',
                       describe=lambda c: c['snbt'][:300] if c['snbt'] else 'missing file', limit=args.limit)
     raise SystemExit(1 if bad else 0)

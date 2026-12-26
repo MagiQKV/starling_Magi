@@ -1,0 +1,1 @@
+cargo-sunrise-mod two_separately_built_mods_share_holder_set_kinds_and_reload test:m2m_holder_sets daily own-sdk

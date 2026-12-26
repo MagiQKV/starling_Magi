@@ -1,0 +1,2 @@
+# EntityRef::shows_vehicle_health, Entity.showVehicleHealth (#5022).
+sunrise-client cut_layout::game::remote::tests::client_vanilla_reads_tests::a_client_reads_whether_a_vehicle_shows_its_health_from_its_type lib daily resources

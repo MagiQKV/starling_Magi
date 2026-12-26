@@ -21,10 +21,16 @@ included), custom light rules, fixed `Pos`, configured entities (no
 finalizeSpawn), ids without a namespace, unknown, invalid and missing ids, and
 delays, counts, caps and ranges from the edge values up.
 
+Entity types that are not mobs (#6599: armor stands, wooden boats of the one
+`Boat` class, rafts, minecarts, primed TNT with a configured fuse, an ownerless
+fishing hook) spawn without any `Mob` step; their cases have entities of the same class already
+around the spawner (a birch boat counts for an oak boat spawner), nearby caps
+from 0 up and player spawn data, which `loadEntityRecursive` makes nothing of,
+so the attempt delays before the nearby count and the yaw draw.
+
 finalizeSpawn runs with a fixed random in the oracle (nextInt(100) answers 99
 so spiders do not grow skeleton jockeys); its own outcomes are not compared.
-Entity types that are not mobs (Horizon creates only mobs from a spawner) are
-not in the corpus.
+The ender dragon (no spawner makes one in Sunrise) is not in the corpus.
 """
 import argparse
 import base64
@@ -34,12 +40,11 @@ from pathlib import Path
 import platform
 import random
 import subprocess
-try:
-    from . import lab, test_rust_parity as base, test_natural_spawn_parity as natural
-except ImportError:
-    import lab
-    import test_rust_parity as base
-    import test_natural_spawn_parity as natural
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import lab, test_rust_parity as base, test_natural_spawn_parity as natural
 
 box = natural.box
 MONSTERS = ['zombie', 'skeleton', 'spider', 'cave_spider', 'blaze', 'silverfish', 'magma_cube', 'creeper', 'witch',
@@ -219,6 +224,59 @@ def corpus():
     return cases
 
 
+# Spawn data of types that are not mobs, and the types whose class each counts nearby.
+NON_MOBS = [
+    ('{id:"minecraft:armor_stand"}', ['armor_stand']),
+    ('{id:"minecraft:oak_boat"}', ['oak_boat', 'birch_boat', 'oak_chest_boat']),
+    ('{id:"minecraft:birch_boat"}', ['oak_boat', 'spruce_boat']),
+    ('{id:"minecraft:bamboo_raft"}', ['bamboo_raft', 'oak_boat']),
+    ('{id:"minecraft:minecart"}', ['minecart', 'chest_minecart']),
+    ('{id:"minecraft:tnt",fuse:40s}', ['tnt']),
+    # FishingHook::new makes a hook without an owner (it discards itself on its first tick).
+    ('{id:"minecraft:fishing_bobber"}', ['fishing_bobber']),
+    # EntityType.Builder.createNothing makes no player: a null entity.
+    ('{id:"minecraft:player"}', ['armor_stand']),
+]
+
+
+def entity_cases():
+    """Spawners of types that are not mobs (#6599), in rooms as the mob cases have."""
+    rng = random.Random(0x4E4F4E4D)
+    cases = []
+    for k in range(600):
+        w, spos, _, _ = room(rng)
+        players(w, rng, spos)
+        if rng.random() < 0.85:
+            # A survival player well in range, so most cases reach the attempts.
+            w.players.append(f'{spos[0] + rng.uniform(-6, 7):.3f},{spos[1] + 0.5:.3f},{spos[2] + rng.uniform(-6, 7):.3f}/survival')
+        entity, around = rng.choice(NON_MOBS)
+        if rng.random() < 0.5:
+            for _ in range(rng.choice([1, 1, 2, 3, 5])):
+                x, z = spos[0] + rng.uniform(-6, 7), spos[2] + rng.uniform(-6, 7)
+                w.entities.append(f'minecraft:{rng.choice(around)}/{x:.3f},{spos[1] + rng.choice([0, 0, -1, 2])},{z:.3f}')
+        natural.common(w, rng, rng.randrange(-2**47, 2**47))
+        w.kv.pop('unloaded', None)
+        fields = [f'SpawnData:{{entity:{entity}}}']
+        if rng.random() < 0.5:
+            fields.append('SpawnPotentials:[]')
+        fields.append(f'Delay:{rng.choice([0, 0, 0, 1, -1, 3])}s')
+        if rng.random() < 0.6:
+            lo = rng.choice([0, 1, 5, 20, 200])
+            hi = rng.choice([lo, lo + 1, lo + 10, lo + 40])
+            fields.append(f'MinSpawnDelay:{lo}s')
+            fields.append(f'MaxSpawnDelay:{hi}s')
+        fields.append(f'SpawnCount:{rng.choice([1, 2, 4, 4, 6])}s')
+        fields.append(f'MaxNearbyEntities:{rng.choice([0, 1, 2, 3, 6])}s')
+        if rng.random() < 0.5:
+            fields.append(f'SpawnRange:{rng.choice([1, 2, 4, 4, 6])}s')
+        snbt = '{' + ','.join(fields) + '}'
+        w.kv['spos'] = f'{spos[0]},{spos[1]},{spos[2]}'
+        w.kv['snbt'] = base64.b64encode(snbt.encode()).decode()
+        w.kv['ticks'] = rng.choice([1, 2, 5, 21, 40])
+        cases.append(f'spawner/entity/{k} mode=spawner {w.tokens()}')
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare', action='store_true')
@@ -229,17 +287,17 @@ def main():
         lab.prepare()
     lock, jars, libraries = base.verify_artifacts()
     resources = lab.RESOURCES
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaNaturalSpawnOracle.java'
-    sources = [oracle, Path(__file__), lab.ROOT / 'crates/horizon-client/examples/probe/natural_spawn_fixture.rs',
-               lab.ROOT / 'crates/horizon-client/src/mobs/spawner.rs',
-               lab.ROOT / 'crates/horizon-client-render/src/chunk/block_entity.rs',
-               lab.ROOT / 'crates/horizon-client-core/src/identifier.rs',
-               lab.ROOT / 'crates/horizon-client/src/mobs/spawn_selection.rs',
-               lab.ROOT / 'crates/horizon-client-render/src/biome.rs',
-               lab.ROOT / 'crates/horizon-client/src/mobs/spawn_rules.rs']
+    oracle = lab.ROOT / 'mods/sunrise/src/test/java/dev/sunriselab/parity/VanillaNaturalSpawnOracle.java'
+    sources = [oracle, Path(__file__), lab.ROOT / 'crates/sunrise-client/examples/probe/natural_spawn_fixture.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/mobs/spawner.rs',
+               lab.ROOT / 'crates/sunrise-level/src/chunk/block_entity.rs',
+               lab.ROOT / 'crates/sunrise-game-data/src/identifier.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/mobs/spawn_selection.rs',
+               lab.ROOT / 'crates/sunrise-level/src/biome.rs',
+               lab.ROOT / 'crates/sunrise-sim/src/mobs/spawn_rules.rs']
     tested = base.source_hashes(sources)
     inputs = build / 'inputs.txt'
-    cases = corpus()
+    cases = corpus() + entity_cases()
     inputs.write_text(''.join(line + '\n' for line in cases), encoding='utf-8')
     classes = build / 'classes'
     classes.mkdir(exist_ok=True)
@@ -248,11 +306,11 @@ def main():
     def run(command, name):
         with (build / (name + '.log')).open('w', encoding='utf-8') as log:
             base.run(list(map(str, command)), stdout=log, stderr=subprocess.STDOUT)
-    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/horizon/src/test/java'),
+    run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-sourcepath', str(lab.ROOT / 'mods/sunrise/src/test/java'),
          '-cp', str(jars['server']) + os.pathsep + deps, '-d', classes, oracle], 'compile-java')
     run(['java', '-Xmx3G', '-cp', os.pathsep.join([str(classes), str(jars['server']), deps]),
-         'dev.horizonlab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt'], 'server')
-    run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client-lib', '--example', 'client_probe'], 'compile-rust')
+         'dev.sunriselab.parity.VanillaNaturalSpawnOracle', inputs, build / 'server.txt'], 'server')
+    run(['cargo', 'build', '--profile', 'fast', '-p', 'sunrise-client-lib', '--example', 'client_probe'], 'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast/examples/client_probe'
     run([binary, 'natural_spawn_fixture', resources, inputs, build / 'rust.txt'], 'rust')
@@ -275,7 +333,8 @@ def main():
         'scope': 'BaseSpawner: load (SpawnData and potentials codecs, shared next data), serverTick (player range, '
                  'spawner_blocks_work, delay, getOrCreateNextSpawnData, Pos, getSpawnAABB collision, custom spawn '
                  'rules and peaceful, SpawnPlacements, the nearby cap, yaw, checkSpawnRules and checkSpawnObstruction, '
-                 'events) and delay (weighted potentials), with every level random draw. finalizeSpawn runs with a '
+                 'events) and delay (weighted potentials), with every level random draw; types that are not mobs '
+                 '(loadEntityRecursive before the nearby count, the exact-class count, no Mob steps). finalizeSpawn runs with a '
                  'fixed random in the oracle; its own outcomes are not compared.'})
     print(f'{len(cases):,} spawner cases match vanilla ({spawns:,} spawns, {delays:,} delays, {updates:,} block updates)')
 

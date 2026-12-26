@@ -1,0 +1,19 @@
+ids = [
+    "type:AttachmentCodec",
+    "type:AttachmentCodec.encode",
+    "type:AttachmentCodec.decode",
+    "type:AttachmentSyncCodec",
+    "type:CodecContext",
+    "handle:AttachmentDescriptor::sync",
+]
+why = "Move attachment persistence and sync codecs onto NeoForge 26.3's IAttachmentSerializer / AttachmentSyncHandler shape (#5085). AttachmentCodec::encode now takes (&T, &CodecContext) -> Result<Option<Compound>, AttachmentError> and AttachmentCodec::decode takes (&Compound, &CodecContext) -> Result<T, AttachmentError>, where CodecContext supplies read-only registry lookups (built-in keys, block states, dynamic registries, and datapack registries) and nothing else. Returning Ok(None) omits (and removes any previously saved entry for) the key, matching NeoForge's write returning false. Persistence encoding now runs on the owning server thread at save snapshot time (and during player clone/respawn), never on set, inside a mod transaction, or on a region-writer I/O worker thread; set still marks the holder dirty. Because encoding no longer runs on set, a failing persistence encode now loses only that attachment key at save time instead of erroring at set: it is logged at error level naming the mod, attachment, and holder, and skipped with no last-good fallback while sibling keys and the holder still save (matching NeoForge's AttachmentHolder.serializeAttachments). Client synchronization uses AttachmentSyncCodec<T>, whose encode receives (&T, &CodecContext, bool) -> Result<Option<Compound>, AttachmentError> with the initial-sync flag (true for initial tracking snapshots, false for incremental updates) and whose decode receives (&Compound, &CodecContext). The on-disk attachment envelope is unchanged, so pre-change saves load directly."
+migrate = """
+- Update every `AttachmentCodec<T>` literal:
+  - `encode` now has signature `fn(&T, &CodecContext) -> Result<Option<Compound>, AttachmentError>`. Wrap persisted compounds in `Ok(Some(compound))` or return `Ok(None)` to omit the key.
+  - `decode` now has signature `fn(&Compound, &CodecContext) -> Result<T, AttachmentError>`.
+  - Use `CodecContext` methods (`block_state_string`/`block_state_id`, `block_key_id`/`block_key`, `item_key_id`/`item_key`, `fluid_key_id`/`fluid_key`, `entity_type_key_id`/`entity_type_key`, `registry_entry`, `datapack_read`, etc.) to serialize process-local keys as canonical names; do not cache name-to-index mappings across restarts.
+- Update every `.sync(codec)` call on `AttachmentDescriptor<T>` to pass `AttachmentSyncCodec<T>`:
+  - `encode` has signature `fn(&T, &CodecContext, bool) -> Result<Option<Compound>, AttachmentError>`, where the `bool` is `initial` (`true` on initial tracking snapshots, `false` on incremental `set` / `sync_data` updates). Return `Ok(None)` to skip sending.
+  - `decode` has signature `fn(&Compound, &CodecContext) -> Result<T, AttachmentError>` and runs with the client's registries.
+- Do not rely on `AttachmentKey::set` or `edit_state` returning `Err(AttachmentError::Encode)` to validate values: `set` stores the value and marks the holder dirty without invoking `encode`. A failing persistence `encode` now logs at `error` level naming the mod, attachment, and holder and skips that key at save time (losing that key with no last-good fallback) instead of failing `set`. Validate invariants before calling `set` if invalid values must be rejected immediately.
+"""

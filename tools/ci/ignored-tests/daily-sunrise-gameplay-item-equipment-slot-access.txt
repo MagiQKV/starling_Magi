@@ -1,0 +1,3 @@
+# /item replace asks the entity's canUseSlot for a mob's and a player's body and saddle (#349): each boots a game in its own process.
+sunrise-gameplay game::server_side::commands::items::equipment_slot_access_tests::a_players_body_and_saddle_take_only_their_own_items lib daily child-process
+sunrise-gameplay game::server_side::commands::items::equipment_slot_access_tests::a_saddle_or_body_item_needs_a_mob_that_can_use_the_slot lib daily child-process

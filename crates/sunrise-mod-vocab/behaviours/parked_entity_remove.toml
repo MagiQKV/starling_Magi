@@ -1,0 +1,6 @@
+version = 1
+handle = "handle:EntityRef::remove"
+doc = "Removes a parked entity in its own level and refuses its stale handle afterward."
+tests = [
+    "crates/sunrise-client/src/cut_layout/game/modding/native_entity_refs/parked_entities_tests.rs::a_hook_lists_a_parked_levels_entities_and_moves_them_into_the_level_in_place",
+]

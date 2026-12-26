@@ -1,0 +1,9 @@
+ids = [
+    "type:MenuScreenLayout.armor_x",
+    "type:MenuScreenLayout.armor_y",
+    "type:MenuScreenLayout.offhand_x",
+    "type:MenuScreenLayout.offhand_y",
+    "type:OpenMenuError.PlayerEquipmentWithoutBlock",
+]
+why = "A block's mod menu type can show the opening player's armour and off hand, as Ender IO's wired charger does (#5823). A menu type file sets player_equipment: after the 36 inventory slots come InventoryMenu's four ArmorSlots, head to feet over Inventory 39 to 36, then its off-hand slot over 40, on the server and in the client's prediction. An armour slot takes only what equips there (ArmorSlot.mayPlace, the stack's equippable component and the item's can_equip Parts), one at a time; armour with Curse of Binding stays on outside creative (ArmorSlot.mayPickup); a change runs onEquipItem. A shift-click from the inventory tries the container first, then puts an equippable stack on as InventoryMenu.quickMoveStack does: its empty armour slot, else an empty off hand (beyond vanilla, which has no such menu); one from the armour or off hand goes to the inventory. MenuScreenLayout places the armour column at armor_x/armor_y and the off hand at offhand_x/offhand_y, with vanilla's empty-slot sprites. Only a block's menu shows them: open_mod_menu refuses such a type with PlayerEquipmentWithoutBlock. Menu types without player_equipment keep their slots and indices."
+migrate = "A MenuScreenLayout literal without ..Default::default() names armor_x, armor_y, offhand_x and offhand_y (0.0 when the menu type has no player_equipment). A match on OpenMenuError already has a wildcard arm. Nothing else changes."

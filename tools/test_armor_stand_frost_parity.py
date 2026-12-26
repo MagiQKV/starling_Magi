@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Armor-stand Frost Walker through real vanilla and Horizon servers.
+"""Armor-stand Frost Walker through real vanilla and Sunrise servers.
 
 Count frozen water after equipment changes, movement, landing and piston
 pushes. Negative controls keep equipment in the wrong slot, change an
@@ -7,10 +7,12 @@ unrelated slot, and leave an equipped stand idle after thawing its disk.
 """
 import json
 
-try:
-    from . import test_locator_bar_parity as net
-except ImportError:
-    import test_locator_bar_parity as net
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as net
 
 STAND = '@e[type=minecraft:armor_stand,limit=1]'
 # Suppress neighbor updates while counting, so removing one edge does not

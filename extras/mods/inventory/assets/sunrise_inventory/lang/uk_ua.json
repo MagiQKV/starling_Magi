@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks",
+  "sunrise_inventory.category.sorting": "Кнопки сортування",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Перетягування ПКМ кладе по одному в комірку, ЛКМ збирає утримуваний предмет, Shift + ЛКМ переміщує кожну комірку.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Перенос коліщатком",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Прокрутка вниз надсилає один предмет із комірки на інший бік, вгору — повертає один назад.",
+  "sunrise_inventory.setting.sort": "Кнопки сортування",
+  "sunrise_inventory.setting.sort.tooltip": "Сортує інвентар, скрині, діжки, скрині Енду та шалкерові коробки в порядку вкладок творчого режиму, об’єднуючи стеки.",
+  "sunrise_inventory.setting.sort_key": "Сортувати",
+  "sunrise_inventory.setting.sort_key.tooltip": "Сортує частину під курсором. Натисніть, а потім клавішу; Escape скасовує призначення."
+}

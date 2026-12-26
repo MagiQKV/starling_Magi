@@ -1,78 +1,95 @@
 # Architecture: feature → files → checks
 
-The 40 areas changed most often in the 30 days to 2026-10-23 (commits on main touching the area; `game.rs` is
-counted only for the game loop because nearly every gameplay change touches it). The crate map, how `Game` is
-organised and how to build and test are in [AGENTS.md](../AGENTS.md).
+Use the table to find the code and verification for a feature. The
+[agent guide](../AGENTS.md#which-side-code-goes-on) covers where to put gameplay
+changes and how to lint both configurations.
 
-Gameplay lives in the `horizon-client` library; `main.rs` is a thin executable calling
-`entry::main`. The reusable modules, control tool and probes belong to `horizon-client-lib`,
-whose library root is `crates/horizon-client/src/client_lib.rs`. Source paths stay in place.
-The gameplay library re-exports the reusable API, keeping existing mod targets unchanged.
-Gameplay tests run in its library test target, separately from the reusable library's tests.
-There is no copy of gameplay in the executable's test target. Tools and probes depend only
-on the reusable library, so gameplay edits do not invalidate their builds.
+The shell (`sunrise-client`) wires startup, the integrated server and the window.
+`sunrise-gameplay` owns the authoritative simulation (`ServerGame`), and
+`sunrise-client-gameplay` owns the client view (`ClientGame`). Each uses
+`CommonGame` and the `SideGame` traits from `sunrise-gameplay-common`. The side
+crates depend on common and lower crates. `sunrise-sim` provides networking,
+entity and save code, and `sunrise-level` provides levels, chunks, lighting and
+chunk streaming. The headless binary builds with `cargo build -p sunrise-game --no-default-features`.
 
-Paths: `L/` = `crates/horizon-client/src/`, `G/` = `crates/horizon-client/src/game/`, `W/` =
-`crates/horizon-world/src/`, `K/` = `crates/horizon-client-core/src/`, `C/` = `crates/horizon-command/src/`,
-`I/` = `crates/horizon-items/src/`, `R/` = `crates/horizon-client-render/src/`, `N/` = `crates/horizon-client-input/src/`.
-Checks: a bare name is a harness (`python3 tools/parity.py <name>`, script `tools/test_<name>_parity.py`);
-`lan_e2e <check>` is `python3 tools/lan_e2e.py --check <check>`.
+Paths are relative to the `src/` of the named crate. **Server** = `sunrise-gameplay`,
+**Client** = `sunrise-client-gameplay`, **Common** = `sunrise-gameplay-common`,
+**Shell** = `sunrise-client` (also the source tree for `sunrise-client-lib`),
+**Sim** = `sunrise-sim`, **Level** = `sunrise-level`, **Render** = `sunrise-client-render`.
 
-For the full set of harnesses a file can affect, ask the runner:
-`printf '%s\n' <paths> > /tmp/p.txt && python3 tools/parity.py --changed-files /tmp/p.txt --list`.
-Client probes are built with `-p horizon-client-lib`; the game with `-p horizon-game`.
-Because the probe library does not compile gameplay, its dep-info does not include `game.rs`
-or `game/`. Exact harness counts still depend on refreshed records and reachability; use the
-command above to inspect the selection rather than relying on historical counts.
+A bare check name runs with `python3 tools/parity.py <name>`. For a row that names
+`lan_e2e`, run `python3 tools/lan_e2e.py` and pass `--check <name>` for each selected check. To list the harnesses a change can
+affect, write the changed paths one per line to a file and run
+`python3 tools/parity.py --changed-files <file> --list`. Client probes are built
+with `-p sunrise-client-lib` and the game binary with `-p sunrise-game`.
 
-| # | Area (commits) | Files | Checks |
-|---|---|---|---|
-| 1 | Game loop, tick order, frame pacing (554) | `L/game.rs` (`fn tick`, `fn tick_world`, `fn render`), `G/runtime/window_handler.rs` (`about_to_wait`), `L/clock.rs`, `N/window.rs`, `R/spans.rs` | game_loop, frame_limiter, interaction_input, tick |
-| 2 | Mobs in the game loop, spawning (166) | `G/creatures.rs`, `G/natural_spawning.rs`, `L/mobs/spawning.rs`, `L/mobs/spawn_rules.rs`, `L/mobs/spawn_selection.rs`, `L/mobs/finalize.rs`, `G/spawner.rs`, `G/trial_spawner.rs` | natural_spawn, spawn_rules, finalize_spawn, spawner, trial_spawner, mob_ai |
-| 3 | World save and load (163) | `L/save.rs`, `G/saving.rs`, `G/persist.rs` (entities), `L/entity_nbt.rs`, `K/block_entity_nbt.rs`, `W/region.rs`, `crates/horizon-core/src/nbt.rs` | save_roundtrip, world_reopen, world, datafix |
-| 4 | World generation (153) | `W/worldgen.rs`, `W/worldgen/` (`generator*.rs`, `feature_graph.rs`, `structure/`, `placement/`), `L/vanillagen.rs` | chunk_generation, worldgen, server_world_gen, world_spawn, feature_graph, feature_placement, decoration and the other worldgen harnesses |
-| 5 | Multiplayer client, packets in (145) | `G/remote.rs` (`fn handle_packet`, `fn tick_remote`), `G/remote_*.rs`, `L/net.rs` | dedicated_server, server_entities, lan_e2e (all) |
-| 6 | Agent control, horizon-ctl (145) | `L/control.rs`, `L/bin/horizon-ctl/`, `G/control.rs`, `G/agent.rs`, `G/events.rs`, `G/ui_control.rs` | `python3 tools/agent_control_e2e.py`; `cargo test -p horizon-client-lib --bin horizon-ctl` |
-| 7 | CI and release (134) | `.github/workflows/` (`ci.yml`, `parity.yml`, `release.yml`, `launcher.yml`), `tools/ci/`, `tools/parity.py`, `tools/pr_ready.py` | `python3 -m unittest discover -s tests`; actionlint (`.github/actionlint.yaml`) |
-| 8 | LAN host: connections, play state, tracking (133) | `L/lan/` (`conn.rs`, `hub.rs` + `hub/`, `chunks.rs`, `entity.rs`, `tracking.rs`, `guest.rs`, `playerdata.rs`), `G/lan.rs` | lan, lan_e2e (all), `cargo test -p horizon-client --test lan_bot` |
-| 9 | Renderer core (132) | `R/gfx.rs` (`Renderer::new`, `Renderer::render`), `R/gfx/` (cull, occlusion, translucency, upload, timing, lod) | client_graphics, culling_rays, translucency; `horizon-client --benchmark standard` |
-| 10 | Launcher (124) | `launcher/src/` (`main.rs`, `backend.rs`, `cli.rs`, `mcp.rs`, `servers_page.rs`) | `cd launcher && cargo test`; `python3 tools/launcher_mcp_e2e.py` |
-| 11 | Mob types and species (117) | `L/mobs.rs`, `L/mobs/species.rs`, `L/mobs/data.rs`, `L/mobs/living.rs`, `L/mobs/drops.rs`, `L/mobs/gear.rs` | mob_attributes, entity_attribute, entity_death_loot, mob_ai |
-| 12 | Guests' actions on a server (98) | `G/network/lan_actions/` (`turns.rs`: `fn as_guest`, `tick.rs`: `fn tick_guests`), `G/lan_{attributes,pvp,chat,crafting,stations,trading,mount_menu,waypoints}.rs` | server_player_combat, server_player_damage, server_player_targets, lan_e2e (all) |
-| 13 | Modpack porting, mod content (97) | `crates/horizon-port-pack/`, `L/mod_content.rs`, `tools/port_*.py` | `cargo test -p horizon-port-pack`; `python3 tools/mod_port_harness.py` |
-| 14 | Mob AI (96) | `L/mobs/ai.rs`, `goals.rs`, `brain.rs`, `*_brain.rs`, `nav.rs`, `path.rs`, `control.rs` | mob_ai (probe `examples/mob_ai_probe.rs`; known failure on main: drowned_*, #290) |
-| 15 | Items and item use (96) | `I/items.rs`, `I/item_data.rs`, `G/hand.rs`, `G/consume.rs`, `G/using_item.rs`, `G/potions.rs`, `R/effects.rs`, `G/items/item_actions.rs` (`fn use_item`), `G/items/use_hand.rs` (`fn use_hand`) | use_item_on, item_use, item_use_lifecycle, consumable, consume_effect, status_effect |
-| 16 | Options and settings screens (93) | `R/options_ui.rs`, `G/options.rs`, `R/settings.rs`, `R/options_file.rs`, `R/graphics_ui.rs`, `R/graphics.rs` | options, toggle_keys |
-| 17 | HUD, chat, tab list (93) | `R/hud.rs`, `R/hud_layout.rs`, `R/hud_overlays.rs`, `R/chat.rs`, `G/chat.rs`, `R/tab_list.rs`, `L/locator_bar.rs`, `G/locator_bar.rs`; Horizon's overlays around them: `R/hud_kit/` + `G/hud_room.rs` ([ui-kit.md](ui-kit.md)) | hud, tab_list, locator_bar, chat_screen, secure_chat |
-| 18 | Command execution (88) | `G/commands.rs`, `G/commands/*.rs`, `L/scoreboard_cmd.rs`, `L/data_cmd.rs`, `K/scoreboard.rs`, `G/functions.rs` | command_exec (corpus `tools/command_exec_corpus.py`), scoreboard, server_ops_feedback, lan_e2e commands |
-| 19 | Chunk streaming, light, tickets (85) | `R/streaming.rs`, `R/world.rs`, `R/chunk.rs`, `R/chunk_map.rs`, `R/light.rs`, `L/ticket_levels.rs`, `L/tick_chunk_membership.rs`, `G/world_loading.rs`, `G/world_entry.rs` | light, chunk_status, random_tick_sections; `cargo test -p horizon-client --test streaming_meshes` |
-| 20 | Mob models and animation (78) | `L/mobs/render.rs`, `L/mobs/anim.rs`, `L/mobs/body_anim.rs`, `L/mobs/keyframes.rs`, `R/entity.wgsl` | entity_model |
-| 21 | Block behaviour, server side (78) | `W/level/` (`mod.rs`, `tick.rs`, `hooks.rs`, `data.rs`, `redstone.rs`, `place.rs`), `G/block_entity_ticks.rs`, `G/moving_pistons.rs` | block_update, redstone, random_tick, simple_block, piston_movement, block_entity_tickers |
-| 22 | Player movement and collision (75) | `L/motion.rs` + `L/motion/`, `R/collisions.rs`, `W/entity_move.rs`, `W/player_travel.rs`, `W/collision.rs` | collision, entity_move, player_travel, living_motion, climbing, swimming; `python3 tools/test_native_scene_motion.py` |
-| 23 | Resource packs and models (65) | `R/packs.rs` + `R/packs/`, `R/pack_screen.rs`, `R/atlas_sources.rs`, `R/sprites.rs`, `R/model_library.rs`, `G/packs.rs`, `L/mobs/cem.rs`, `L/mobs/cem_anim.rs`, `R/block_entity_cem.rs`, `crates/horizon-assets/`, `crates/horizon-optifine/` | resource_pack, pack_selection, pack_screen, model_resolution, item_model, mipmap |
-| 24 | Container menus and inventory (61) | `L/menu.rs`, `L/container_screen.rs`, `R/containers.rs`, `L/creative.rs`; `G/menu_clicks.rs` (`fn menu_ops`, `fn click_inventory`), `G/inventory_input.rs`, `G/inventory_slots.rs` | menu_click, container_screen, creative, lan_e2e containers clicks |
-| 25 | Workstations (60) | `L/stations.rs`, `G/stations.rs`, `I/enchant.rs`, `R/brewing.rs` | enchanting, screen_layout, lan_e2e brewing loom stonecutter grindstone anvil smithing |
-| 26 | Crafting and the recipe book (59) | `L/crafting.rs`, `L/recipe_book.rs`, `L/recipe_book_screen.rs`, `G/recipe_book.rs`, `G/machines.rs`, `G/machines/crafter.rs` | recipe, recipe_book, recipe_book_view, place_recipe, ghost_recipe, crafter |
-| 27 | Vehicles and mounts (54) | `G/boats.rs`, `G/boat_passengers.rs`, `G/minecarts.rs`, `G/mounts.rs`, `G/mount_menu.rs`, `G/llamas.rs`, `G/passengers.rs` | server_entities, lan_e2e boats minecarts riding mounts |
-| 28 | Villagers, trading, raids (50) | `L/mobs/villager*.rs`, `L/merchant.rs`, `G/trading.rs`, `G/villagers.rs`, `L/raid.rs`, `G/raids.rs`, `L/gossip.rs` | trading, raid, mob_ai |
-| 29 | Title, worlds, startup (49) | `L/title.rs` + `L/title/`, `G/startup_menu.rs`, `R/title_edition.rs`, `G/loading_window.rs` (the first renderer, `start_game`), `G/resource_load.rs` (the startup resource load) | world_options; `cargo test -p horizon-client --lib title` |
-| 30 | Dedicated server, horizon-server (48) | `G/dedicated.rs`, `G/dedicated/status.rs`, `crates/horizon-server/`, `crates/horizon-server-files/` | dedicated_server, server_files, user_cache, online_mode, server_ops_feedback |
-| 31 | Particles and client effects (46) | `R/particles.rs`, `G/render_tick.rs`, `G/level_particles.rs`, `L/animate_tick.rs` | particle_providers, block_particles, entity_particles, emitter_particles, marker_particles |
-| 32 | Bosses and the End (45) | `G/dragon.rs`, `G/wither.rs`, `G/end.rs` | server_dragon, forced_end, end_podium, end_gateway |
-| 33 | Protocol and packets (44) | `crates/horizon-protocol/src/` (`packets/play.rs`, `entity_data.rs`, `connection.rs`) | dedicated_server, online_mode, secure_chat; `cargo test -p horizon-protocol` |
-| 34 | Multiplayer and LAN screens, friends (44) | `L/multiplayer.rs`, `G/lan_screen.rs`, `G/friends.rs` + `G/friends/` (screen, tunnel), `crates/horizon-friends/`, `crates/horizon-relay/` | lan, world_options; `python3 tools/test_friends.py` |
-| 35 | Dispensers (43) | `G/dispenser.rs`, `G/dispense_fixture.rs` (the harness side) | dispenser |
-| 36 | Audio and music (38) | `R/audio.rs`, `R/sound_engine.rs`, `R/sound_events.rs`, `L/music.rs`, `G/music.rs`, `L/ambience.rs`, `G/subtitle_hud.rs` | sound_engine, sound_event, music, situational_music, ambient_sound, subtitle |
-| 37 | Integrated server and levels (34) | `G/integrated.rs`, `G/levels.rs`, `G/server_travel.rs` | server_dimension_players, server_dimension_item, `lan_e2e` (server-thread by default; portals, levels, distance, lava) |
-| 38 | Command parsing (34) | `C/` (`args.rs`, `selector.rs`, `tree_*.rs`, `vanilla.rs`); `cargo test -p horizon-command` | command_parse (corpus `tools/command_parse_corpus.py`) |
-| 39 | Benchmarks (34) | `L/benchmark.rs`, `tools/perf_bench.py`, `crates/horizon-system/`, `crates/horizon-bench/` | `python3 -m unittest tests.test_perf_bench`; [benchmark.md](benchmark.md) |
-| 40 | Explosions and TNT (31) | `G/entities/explosion.rs`, `G/entities/tnt.rs`, `G/blocks/nether_portal.rs`, `G/entities/vehicle_teleport.rs` | sulfur_portal_blast (calculator oracle; actual portal, `/tp` and mod cross-level arrivals, immediate item merges, transient TNT portal protection and disk reset); lan_e2e blast |
+Item component values live in `crates/sunrise-world/src/component_value.rs`.
+`crates/sunrise-protocol/src/item/persistent.rs` reconstructs stream values, and
+`crates/sunrise-protocol/src/item/hash/ops.rs` hashes those values after saved-codec validation. Templates retain their own patches and
+dense container holes. The last entry for a component wins, and saved projections
+and nested template hashes omit transients. Values outside the saved codec's
+contract stay intact when projection refuses them. Clicks check typed values
+without projecting a new saved tree; a failed component hash refuses the click.
+Equality of directly constructed `Value::Map`s allocates nothing but is quadratic
+in the number of entries. Binary NBT read limits live in `crates/sunrise-core/src/nbt.rs`;
+they do not apply to materialized component trees.
+Check this seam with `cargo test -p sunrise-world --lib component_value::` and
+`cargo test -p sunrise-protocol --lib item::`.
+
+| Area | Files | Checks |
+|---|---|---|
+| Game loop, tick order, frame pacing | Server `game/world/levels.rs`, `game/world/level_tick.rs`; Client `game/game_client.rs`, `game/runtime/window_handler.rs`; Sim `clock.rs`; `crates/sunrise-client-input/src/window.rs` | game_loop, frame_limiter, interaction_input, tick |
+| Mobs in the game loop, spawning | Server `game/mobs/creatures/mod_server.rs`, `game/mobs/natural_spawning.rs`, `game/mobs/spawner_server.rs`, `game/mobs/trial_spawner.rs`; Sim `mobs/spawning.rs`, `mobs/spawn_rules.rs` | natural_spawn, spawn_rules, finalize_spawn, spawner, trial_spawner, mob_ai |
+| World save and load | Server `game/world/persist.rs`, `game/world/world_session.rs`; Common `game/world/saving.rs`; Sim `save.rs`, `entity_nbt.rs`; `crates/sunrise-world/src/region.rs` | save_roundtrip, world_reopen, world, datafix |
+| World generation | `crates/sunrise-world/src/worldgen/`; Sim `vanillagen.rs` | chunk_generation, worldgen, server_world_gen, world_spawn, feature_graph, feature_placement, decoration |
+| Multiplayer client, packets in | Client `game/network/remote/mod_client.rs`, `game/network/remote/packets_*_client.rs`, `game/network/remote/tick_client.rs`; Shell `net.rs` | dedicated_server, server_entities, `lan_e2e` |
+| Agent control, sunrise-ctl | Sim `control.rs`; Shell `bin/sunrise-ctl/`; Client `game/runtime/control.rs`, `game/runtime/agent/mod.rs`, `game/runtime/events.rs`, `game/runtime/ui_control.rs` | `python3 tools/agent_control_e2e.py`; `cargo test -p sunrise-client-lib --bin sunrise-ctl` |
+| CI and release | `.github/workflows/dyna-ci.yml`, `.github/workflows/daily.yml`, `.github/workflows/parity.yml`, `.github/workflows/release.yml`, `tools/ci/`, `tools/pr_ready.py` | `python3 -m unittest discover -s tests`; actionlint (`.github/actionlint.yaml`) |
+| LAN host: connections, play state, tracking | Sim `lan/conn.rs`, `lan/hub.rs`, `lan/tracking.rs`; Server `game/network/lan/mod.rs`, `game/network/lan_entities.rs` | lan, `lan_e2e`, `cargo test -p sunrise-client-lib --test lan_bot` |
+| Renderer core | Render `gfx.rs`, `gfx/renderer_construction.rs`, `gfx/` | `cargo test -p sunrise-client-render --lib -- gfx::`; translucency; `sunrise-client --benchmark standard` |
+| Launcher | [sunrise-org/sunrise-launcher](https://github.com/sunrise-org/sunrise-launcher) | `cargo test` in that repository |
+| Mob types and species | Sim `mobs.rs`, `mobs/species.rs`, `mobs/data.rs`, `mobs/living.rs`, `mobs/drops.rs`, `mobs/gear.rs` | mob_attributes, entity_attribute, entity_death_loot, mob_ai |
+| Guests' actions on a server | Server `game/network/lan_actions/turns_server.rs`, `game/network/lan_actions/tick_server.rs` and the action modules in `game/network/lan_actions/` | server_player_combat, server_player_damage, server_player_targets, `lan_e2e` |
+| Modpack porting, mod content | `crates/sunrise-port-pack/`; Sim `mod_content.rs`; Shell `mod_content_client.rs` | `cargo test -p sunrise-port-pack`; `python3 tools/mod_port_harness.py` |
+| Mob AI | Sim `mobs/ai.rs`, `mobs/goals.rs`, `mobs/brain.rs`, `mobs/nav.rs`, `mobs/path.rs`, `mobs/control.rs` | mob_ai |
+| Items and item use | `crates/sunrise-items/src/`; Common `game/items/item_actions.rs`; Server `game/items/use_hand.rs`, `game/items/using_item.rs`, `game/items/consume.rs`, `game/items/potions.rs`; Client `game/items/hand.rs` | use_item_on, item_use, item_use_lifecycle, consumable, consume_effect, status_effect |
+| Options and settings screens | Render `options_ui.rs`, `settings.rs`, `graphics_ui.rs`; Client `game/interface/options.rs`; Level `options_file.rs` | options, toggle_keys |
+| HUD, chat, tab list | Render `hud.rs`, `hud_layout.rs`, `hud_overlays.rs`, `chat.rs`, `tab_list.rs`, `hud_kit/`; Client `game/interface/chat.rs`, `game/interface/locator_bar.rs`, `game/interface/hud_room.rs` | hud, tab_list, locator_bar, chat_screen, secure_chat |
+| Command execution | Server `game/administration/commands/`, `game/administration/functions.rs`; Sim `scoreboard_cmd.rs`, `data_cmd.rs`; `crates/sunrise-game-data/src/scoreboard.rs` | command_exec (corpus `tools/command_exec_corpus.py`), scoreboard, server_ops_feedback, lan_e2e commands |
+| Chunk streaming, light, tickets | Level `world.rs`, `chunk.rs`, `chunk_map.rs`, `light.rs`, `chunk_streamer.rs`; Render `streaming.rs`; Sim `ticket_levels.rs`, `tick_chunk_membership.rs`; Server `game/world/world_loading.rs` | light, chunk_status, random_tick_sections; `cargo test -p sunrise-client-lib --test streaming_meshes` |
+| Mob models and animation | Shell `mobs/render.rs`; Sim `mobs/anim.rs`, `mobs/body_anim.rs`, `mobs/keyframes.rs`; Render `entity.wgsl` | entity_model |
+| Block behaviour, server side | `crates/sunrise-world/src/level/`; Server `game/blocks/block_entity_ticks.rs`, `game/blocks/piston_push_server.rs`; Common `game/blocks/moving_pistons.rs`; Level `block_entity_ticks.rs` | block_update, redstone, random_tick, simple_block, piston_movement, block_entity_tickers |
+| Player movement and collision | Sim `motion.rs`, `motion/`; Level `collisions.rs`; `crates/sunrise-world/src/entity_move.rs`, `crates/sunrise-world/src/player_travel.rs`, `crates/sunrise-world/src/collision.rs` | collision, entity_move, player_travel, living_motion, climbing, swimming; `python3 tools/test_native_scene_motion.py` |
+| Resource packs and models | Render `packs.rs`, `packs/`, `pack_screen.rs`, `atlas_sources.rs`, `model_library.rs`; Client `game/world/packs/`; Shell `mobs/cem.rs`, `mobs/cem_anim.rs`; `crates/sunrise-assets/`, `crates/sunrise-optifine/` | resource_pack, pack_selection, pack_screen, model_resolution, item_model, mipmap |
+| Container menus and inventory | Sim `menu.rs`; Level `containers.rs`; Shell `container_screen.rs`, `creative.rs`; Client `game/interface/menu_clicks_client.rs`, `game/interface/inventory_slots_client.rs` | menu_click, container_screen, creative, lan_e2e containers clicks |
+| Workstations | Sim `stations.rs`; Client `game/blocks/stations_client.rs`; Level `brewing.rs`; `crates/sunrise-items/src/enchant.rs` | enchanting, screen_layout, lan_e2e brewing loom stonecutter grindstone anvil smithing |
+| Crafting and the recipe book | Sim `crafting.rs`, `recipe_book.rs`; Shell `recipe_book_screen/`; Client `game/items/recipe_book.rs`; Server `game/blocks/machines/` | recipe, recipe_book, recipe_book_view, place_recipe, ghost_recipe, crafter |
+| Vehicles and mounts | Server `game/entities/boats/`, `game/entities/minecarts_server.rs`, `game/mobs/mounts.rs`; Client `game/interface/mount_menu.rs`, `game/network/remote_vehicles.rs` | server_entities, lan_e2e boats minecarts riding mounts |
+| Villagers, trading, raids | Sim `mobs/villager.rs`, `merchant.rs`, `raid.rs`, `gossip.rs`; Server `game/items/trading.rs`, `game/mobs/villagers.rs`, `game/mobs/raids/` | trading, raid, mob_ai |
+| Title, worlds, startup | Shell `title.rs`, `cut_layout/game/interface/startup_menu.rs`; Client `game/interface/startup_menu.rs`, `game/runtime/loading_window.rs`, `game/runtime/resource_load_client.rs` | world_options; `cargo test -p sunrise-client-lib --lib title` |
+| Dedicated server, sunrise-server | Server `game/interface/dedicated/`; Shell `entry.rs`; `crates/sunrise-server/`, `crates/sunrise-server-files/` | dedicated_server, server_files, user_cache, online_mode, server_ops_feedback |
+| Particles and client effects | Render `particles.rs`; Client `game/interface/render_tick.rs`, `game/interface/level_particles_client.rs`; Shell `animate_tick.rs` | particle_providers, block_particles, entity_particles, emitter_particles, marker_particles |
+| Bosses and the End | Server `game/mobs/dragon.rs`, `game/mobs/wither.rs`, `game/world/end.rs` | server_dragon, forced_end, end_podium, end_gateway |
+| Protocol and packets | `crates/sunrise-protocol/src/packets/`, `crates/sunrise-protocol/src/entity_data.rs`, `crates/sunrise-protocol/src/connection.rs` | dedicated_server, online_mode, secure_chat; `cargo test -p sunrise-protocol` |
+| Multiplayer and LAN screens, friends | Shell `multiplayer.rs`; Client `game/network/lan_screen.rs`, `game/network/friends.rs`, `game/network/friends/`; `crates/sunrise-friends/`, `crates/sunrise-relay/` | lan, world_options; `python3 tools/test_friends.py` |
+| Dispensers | Server `game/blocks/dispenser.rs`, `game/interface/dispense_fixture.rs` | dispenser |
+| Audio and music | Render `audio.rs`, `sound_engine.rs`; Level `sound_events.rs`; Shell `music.rs`, `ambience.rs`; Client `game/interface/music.rs`, `game/interface/subtitle_hud.rs` | sound_engine, sound_event, music, situational_music, ambient_sound, subtitle |
+| Integrated server and levels | Server `game/world/integrated.rs`, `game/world/levels.rs`, `game/world/server_travel.rs`; Client `game/world/integrated_client.rs`; Shell `cut_layout/game/integrated_pair.rs` | server_dimension_players, server_dimension_item, lan_e2e portals levels distance lava |
+| Command parsing | `crates/sunrise-command/src/` | command_parse (corpus `tools/command_parse_corpus.py`) |
+| Benchmarks | Shell `benchmark.rs`; `tools/perf_bench.py`, `crates/sunrise-system/`, `crates/sunrise-bench/` | `python3 -m unittest tests.test_perf_bench`; [benchmark.md](benchmark.md) |
+| Explosions and TNT | Server `game/entities/explosion.rs`, `game/entities/tnt.rs`, `game/blocks/nether_portal.rs`, `game/entities/vehicle_teleport.rs` | sulfur_portal_blast (calculator oracle; actual portal, `/tp` and mod cross-level arrivals, immediate item merges, transient TNT portal protection and disk reset); lan_e2e blast |
+
+NBT compounds (`crates/sunrise-core/src/nbt.rs` and `crates/sunrise-core/src/java_hash_map.rs`) retain Java map
+traversal, including collision and mutation history. Rust `Clone` preserves that history;
+use `nbt::copy_tag` for Java `CompoundTag.copy` semantics. Reads must not reconstruct maps.
+Block-entity writers construct superclass/subclass fields before adding metadata, rather
+than repairing a completed compound and changing its traversal.
 
 Portal arrival regressions run with `python3 tools/test_sulfur_portal_blast_parity.py`
-and prepared 26.3 resources in `HORIZON_TEST_RESOURCES`. The harness supplies private
-game/XDG/launcher homes and serializes the gameplay tests. To use an already built
-gameplay test binary in an equivalently isolated directory, select
-`portal_arrival_effects_ --include-ignored --test-threads 1` (seven tests).
+and prepared 26.3 resources in `SUNRISE_TEST_RESOURCES`. The harness supplies private
+game/XDG/launcher homes and serializes the gameplay tests. To use the shell's
+lib test binary in an equivalently isolated directory, select
+`portal_arrival_effects_ --include-ignored --test-threads 1`.
 `ItemEntity.teleport` merges once immediately after recreation on both arrival
 paths, using the existing item-cell index and preserving the surviving entity's
 identity and age. `PrimedTnt.teleport` sets a live-only flag: its explosion ignores
@@ -82,5 +99,5 @@ same live TNT do not clear the flag, as in 26.3.
 Construction/join callback regressions also cover nested spawns and logically
 removed incoming or neighbouring items, before the native removal sweep.
 
-Controller glyphs (`R/pad_glyph.rs`, drawn by the gameplay guide, notices, splitscreen prompts and declared
+Controller glyphs (`crates/sunrise-client-render/src/pad_glyph.rs`, drawn by the gameplay guide, notices and declared
 buttons) are part of the same kit: [ui-kit.md](ui-kit.md) says how to ask for one and how to test it.

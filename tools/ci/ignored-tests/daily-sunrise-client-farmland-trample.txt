@@ -1,0 +1,11 @@
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::a_crouching_mob_keeps_the_farmland_and_a_standing_one_tramples_it lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::a_guest_landing_uses_its_own_move_in_a_batch lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::a_listener_that_changes_the_block_refuses_the_trample lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::a_sneaking_player_keeps_the_farmland_and_a_walking_one_tramples_it lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::a_trapping_listener_rolls_back_without_preventing_fall_damage lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::an_allowing_listener_keeps_the_player_and_mob_landing_order lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::cancelling_keeps_the_crop_without_preventing_fall_damage lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::cancelling_listener_keeps_writes_and_destroys_crop lib daily child-process
+sunrise-client cut_layout::game::server_side::native_hooks_server::farmland_trample::tests::ordinary_moves_and_short_farmland_landings_do_not_pause lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::player_and_mob_trampling_without_a_listener_follow_vanilla_order lib daily child-process
+sunrise-client cut_layout::game::native_hooks::farmland_trample::tests::the_lift_reads_a_bystanders_bounds_after_an_earlier_lift_callback lib daily child-process

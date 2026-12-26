@@ -1,0 +1,2 @@
+sunrise-client cut_layout::game::client_side::menu_focus_tests::client_host_input_injection_and_screen_reads_work_end_to_end lib daily resources
+sunrise-client cut_layout::game::client_side::menu_focus_tests::tab_arrows_enter_slider_keys_and_outline_work_across_menus_with_controllers_off lib daily resources

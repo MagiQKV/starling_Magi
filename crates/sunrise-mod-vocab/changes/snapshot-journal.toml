@@ -1,0 +1,12 @@
+ids = [
+    "trait:SnapshotJournal",
+    "method:SnapshotJournal::create_snapshot",
+    "method:SnapshotJournal::revert_to_snapshot",
+    "method:SnapshotJournal::on_root_commit",
+    "method:SnapshotJournal::update_snapshots",
+    "type:RootCommitJournal",
+    "handle:RootCommitJournal::new",
+    "type:InvalidTransactionContext",
+]
+why = "Allow mod-owned stores to join an open host.transaction without a second transaction system (#985), following NeoForge 26.3's SnapshotJournal, RootCommitJournal and Transaction.close contract. A native store implements SnapshotJournal and calls update_snapshots(&mut dyn ServerHost, &TransactionContext) before mutating; the coordinator validates the innermost frame on that host, takes at most one snapshot per store instance (Arc identity) per frame, restores on abort (error or unwind), promotes or keeps the parent's older snapshot on child commit, releases superseded snapshots via Rust ownership, and notifies on_root_commit after the root frame closes with NeoForge's root-commit queue semantics. RootCommitJournal uses the same mechanism with snapshot () and a no-op restore. ServerHost::enlist_snapshot_journal is #[doc(hidden)] plumbing behind SnapshotJournal::update_snapshots."
+migrate = "Nothing to change for mods: additive. To participate in host.transaction rollback and root commit, implement SnapshotJournal on an Arc-held store (or wrap a post-commit callback in RootCommitJournal::new) and call store.update_snapshots(host, tx)? before mutating. InvalidTransactionContext converts into TransactionError and StorageError via From."

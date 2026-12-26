@@ -1,0 +1,2 @@
+# RedStoneOreBlock.interact dust RNG draws against prepared vanilla block tables.
+sunrise-world level::tests::interact::redstone_ore_interact_draws_its_dust_offsets_from_the_level_random lib daily resources

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Respawning in a hardcore world on a dedicated server, against vanilla's, seen by a vanilla client.
 
-A vanilla dedicated server and Horizon's (`horizon-client --dedicated --nogui`) each serve a copy of one hardcore
+A vanilla dedicated server and Sunrise's (`sunrise-client --dedicated --nogui`) each serve a copy of one hardcore
 flat world vanilla generated first, with Alice an operator in survival. LocatorBarClient (a player made of
 vanilla's protocol code) joins, runs /kill on itself and presses the death screen's button
 (ServerboundClientCommandPacket PERFORM_RESPAWN). Vanilla's ServerGamePacketListenerImpl.handleClientCommand
@@ -10,10 +10,11 @@ Alice is sent in the death and respawn steps are compared exactly.
 """
 import sys
 
-try:
-    from . import test_locator_bar_parity as locator
-except ImportError:
-    import test_locator_bar_parity as locator
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools import test_locator_bar_parity as locator
 
 NAME = 'hardcore-respawn-parity'
 # server_dir and generate_world write these server.properties.

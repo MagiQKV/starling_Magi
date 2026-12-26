@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mus Tweaks controls",
+  "sunrise_inventory.category.sorting": "Bullae Sort",
+  "sunrise_inventory.setting.mouse_tweaks": "Mus Tweaks controls",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Dextra trahit loca per socors, sinistra trahens item habitam colligit, trabea + sinistra dragmam movet omnem socors.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Movet volumen rota items",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Demittit unum socors in alteram partem, sursum reducit unum.",
+  "sunrise_inventory.setting.sort": "Bullae Sort",
+  "sunrise_inventory.setting.sort.tooltip": "Sortes inventarii, cistae, dolia, cistas cludunt et cistas schedulae in creatrix tab ordine, acervos bus.",
+  "sunrise_inventory.setting.sort_key": "Clavis ordinationis",
+  "sunrise_inventory.setting.sort_key.tooltip": "Perplura pars sub cursore. Preme, deinde clavem preme; Effugere, dissolvere."
+}

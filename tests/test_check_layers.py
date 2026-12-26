@@ -1,21 +1,22 @@
+import io
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from tools import check_layers, check_file_size
+from tests.git_fixture import isolated_git_env
+from tools import check_layers, merge_base
 
 CONFIG = {
-    "may_depend": {"engine": ["engine"], "platform": ["engine", "platform"], "horizon": ["platform", "horizon"]},
+    "may_depend": {"engine": ["engine"], "platform": ["engine", "platform"], "sunrise": ["platform", "sunrise"]},
     "crates": {
         "core": "engine",
         "game": "engine",
         "mod-api": "platform",
-        "cosmetics": "horizon",
-        "launcher": "horizon",
+        "cosmetics": "sunrise",
+        "launcher": "sunrise",
         "xtask": "tool",
     },
     "allowed": [],
@@ -41,21 +42,21 @@ class CheckLayersTests(unittest.TestCase):
         problems, notes = run(package("mod-api", "core"), package("launcher", "mod-api", "cosmetics"))
         self.assertEqual((problems, notes), ([], []))
 
-    def test_engine_may_not_depend_on_platform_or_horizon(self):
+    def test_engine_may_not_depend_on_platform_or_sunrise(self):
         problems, _ = run(package("game", "mod-api", "cosmetics"))
         self.assertEqual(len(problems), 2)
         self.assertTrue(any("game -> mod-api: engine may not depend on platform" in p for p in problems))
         self.assertTrue(all("docs/layers.md#engine" in p for p in problems))
 
-    def test_platform_may_not_depend_on_horizon(self):
+    def test_platform_may_not_depend_on_sunrise(self):
         problems, _ = run(package("mod-api", "cosmetics"))
         self.assertIn("docs/layers.md#platform", problems[0])
 
-    def test_horizon_uses_the_platform_not_the_engine(self):
-        # The Horizon layer builds against the platform's public API, so it can live in its own repository.
+    def test_sunrise_uses_the_platform_not_the_engine(self):
+        # The Sunrise layer builds against the platform's public API, so it can live in its own repository.
         problems, _ = run(package("launcher", "game"))
-        self.assertIn("launcher -> game: horizon may not depend on engine", problems[0])
-        self.assertIn("docs/layers.md#horizon", problems[0])
+        self.assertIn("launcher -> game: sunrise may not depend on engine", problems[0])
+        self.assertIn("docs/layers.md#sunrise", problems[0])
 
     def test_an_allowed_exception_passes(self):
         self.assertEqual(run(package("game", "cosmetics"), allowed=["game -> cosmetics"]), ([], []))
@@ -83,9 +84,59 @@ class CheckLayersTests(unittest.TestCase):
                           crates={"gameplay": "engine"})
         self.assertEqual(problems, [])
 
+    def test_only_witnessed_transfers_keep_their_exception(self):
+        old, new = "sunrise-client", "sunrise-client-gameplay"
+        source = f"{old} -> sunrise-friends"
+        dest = f"{new} -> sunrise-friends"
+        old_telemetry = f"{old} -> sunrise-telemetry"
+        new_telemetry = f"{new} -> sunrise-telemetry"
+        layers = dict(CONFIG["crates"], **{old: "engine", new: "engine",
+                                          "sunrise-friends": "sunrise", "sunrise-telemetry": "sunrise"})
+        graph = {old: {"sunrise-telemetry"}, new: {"sunrise-friends", "sunrise-telemetry"}}
+        base = dict(CONFIG, crates=layers, allowed=[source, old_telemetry])
+        config = dict(CONFIG, crates=layers, allowed=[dest, old_telemetry, new_telemetry])
+        self.assertEqual(check_layers.check(config, graph, base, {dest}), ([], []))
+        self.assertIn("added to 'allowed'", check_layers.check(config, graph, base)[0][0])
+        self.assertIn("added to 'allowed'", check_layers.check(
+            config, graph, dict(base, allowed=[old_telemetry]), {dest})[0][0])
+        graph[old].add("sunrise-friends")
+        copied = dict(config, allowed=config["allowed"] + [source])
+        self.assertIn("added to 'allowed'", check_layers.check(copied, graph, base, {dest})[0][0])
+
+    def test_a_moved_client_exception_may_become_optional(self):
+        old, new = "sunrise-client", "sunrise-client-gameplay"
+        for dep in ("sunrise-optifine", "sunrise-theme"):
+            with self.subTest(dep=dep):
+                source, dest = f"{old} -> {dep}", f"{new} -> {dep}"
+                layers = dict(CONFIG["crates"], **{old: "engine", new: "engine", dep: "platform"})
+                base = dict(CONFIG, crates=layers, allowed=[source])
+                config = dict(CONFIG, crates=layers, optional=[{"edge": dest, "reason": "client-only"}])
+                graph = {old: set(), new: {dep}}
+                self.assertEqual(check_layers.check(config, graph, base, {dest}), ([], []))
+                self.assertIn("added to 'optional'", check_layers.check(
+                    config, graph, dict(base, allowed=[]), {dest})[0][0])
+                self.assertTrue(any("no longer optional" in problem for problem in
+                                    check_layers.check(config, graph, base)[0]))
+                for still_has_dependency, still_has_exception in ((True, False), (False, True)):
+                    current = dict(config, allowed=[source] if still_has_exception else [])
+                    graph[old] = {dep} if still_has_dependency else set()
+                    problems, _ = check_layers.check(current, graph, base, {dest})
+                    self.assertTrue(any("added to 'optional'" in problem for problem in problems))
+
+    def test_a_portable_gameplay_generator_edge_must_be_build_only(self):
+        owner, generator = "sunrise-gameplay-common", "sunrise-mod-api-gen"
+        config = dict(CONFIG, crates={owner: "engine", generator: "engine"},
+                      portable={"crates": [owner, generator], "forbidden": ["wgpu"]})
+        self.assertEqual(check_layers.portable(config, [package(owner, (generator, "build"))]), [])
+        self.assertEqual(check_layers.portable(config, [package(owner, generator)]),
+                         [f"{owner} -> {generator}: portable gameplay may use the generator only as a build dependency"])
+        gpu = {"name": "wgpu", "kind": None, "path": None}
+        self.assertIn("takes no window, GPU", check_layers.portable(
+            config, [package(owner, (generator, "build")), {"name": generator, "dependencies": [gpu]}])[0])
+
     def test_a_new_dependency_target_excuses_nothing(self):
         base = {"crates": CONFIG["crates"], "allowed": []}
-        problems, _ = run(package("game", "shop"), allowed=["game -> shop"], base=base, crates={"shop": "horizon"})
+        problems, _ = run(package("game", "shop"), allowed=["game -> shop"], base=base, crates={"shop": "sunrise"})
         self.assertIn("added to 'allowed'", problems[0])
 
     def test_unknown_crate_fails(self):
@@ -194,73 +245,86 @@ class CheckLayersTests(unittest.TestCase):
         for workspace in config["workspaces"]:
             self.assertTrue((check_layers.ROOT / workspace).is_file(), workspace)
 
+    def test_a_pending_crate_may_use_only_the_crates_its_entry_lists(self):
+        config = dict(CONFIG, portable={"crates": ["core"], "pending": {"game": ["mod-api"]}, "forbidden": ["wgpu"]})
+        listed = package("game", "core", "mod-api")
+        self.assertEqual(check_layers.portable(config, [listed]), [])
+        unlisted = package("game", "core", "mod-api", "cosmetics")
+        wgpu = {"name": "wgpu", "kind": None, "path": None}
+        problems = check_layers.portable(config, [dict(unlisted, dependencies=unlisted["dependencies"] + [wgpu])])
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("game -> cosmetics: a portable crate depends only on the other portable crates", problems[0])
+        self.assertIn("game -> wgpu: a portable crate takes no window, GPU", problems[1])
+
+    def test_a_crate_is_pending_or_portable_never_both(self):
+        config = dict(CONFIG, portable={"crates": ["core", "game"], "pending": {"game": []}, "forbidden": []})
+        self.assertEqual(check_layers.portable(config, []), [
+            f"game: in both portable.crates and portable.pending of {check_layers.CONFIG_PATH}",
+        ])
+
+    def test_pending_entries_only_shrink(self):
+        def config(*deps):
+            return dict(CONFIG, portable={"crates": ["core"], "pending": {"game": list(deps)}, "forbidden": []})
+        base = config("mod-api")
+        self.assertEqual(check_layers.portable(config("mod-api"), [], base), [])
+        self.assertEqual(check_layers.portable(config(), [], base), [])
+        problems = check_layers.portable(config("mod-api", "cosmetics"), [], base)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("game -> cosmetics: added to portable.pending", problems[0])
+
+    def sides(self, *packages):
+        config = dict(CONFIG, sides={"crates": ["game", "core"]}, crates=dict(CONFIG["crates"], extra="engine"))
+        return check_layers.check(config, check_layers.edges(packages))[0]
+
+    def test_the_two_side_crates_may_not_depend_on_each_other(self):
+        problems = self.sides(package("core", "game"), package("game"))
+        self.assertEqual(problems, [f"core -> game: gameplay's sides may not depend on each other "
+                                    f"({check_layers.CONFIG_PATH} sides)"])
+
+    def test_a_side_dependency_through_a_third_crate_is_refused(self):
+        problems = self.sides(package("core", "extra"), package("extra", "game"), package("game"))
+        self.assertIn(f"core -> game: gameplay's sides may not depend on each other "
+                      f"({check_layers.CONFIG_PATH} sides)", problems)
+        self.assertTrue(any(p.startswith("extra -> game: a crate below") for p in problems), problems)
+
+    def test_independent_side_crates_pass(self):
+        self.assertEqual(self.sides(package("core", "extra"), package("extra"), package("game", "extra")), [])
+
     def test_registry_dependencies_are_not_edges(self):
         pkg = {"name": "game", "dependencies": [{"name": "cosmetics", "kind": None, "path": None}]}
         self.assertEqual(check_layers.edges([pkg]), {"game": set()})
 
 
-class UpstreamLayerRestorationTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Fixture")
-        self.git("config", "user.email", "fixture@example.invalid")
-        self.config = dict(CONFIG, crates=dict(CONFIG["crates"], cosmetic="horizon"))
-        self.base_config = dict(self.config, crates={k: v for k, v in self.config["crates"].items() if k != "cosmetics"})
-        (self.root / "tools").mkdir()
-        (self.root / "tools/layers.json").write_text(json.dumps(self.base_config))
-        (self.root / "tools/file_size_baseline.txt").write_text("")
-        self.git("add", "tools")
-        self.git("commit", "-q", "-m", "base")
-        self.base = self.git("rev-parse", "HEAD").strip()
-        self.git("checkout", "-q", "-b", "upstream")
-        upstream = dict(self.config, allowed=["game -> cosmetics"])
-        (self.root / "tools/layers.json").write_text(json.dumps(upstream))
-        self.git("commit", "-q", "-am", "upstream layers")
-        marker = self.git("rev-parse", "HEAD").strip()
-        remote = self.root / "remote.git"
-        self.git("init", "-q", "--bare", str(remote))
-        self.git("push", "-q", str(remote), "HEAD:refs/heads/main")
-        self.git("checkout", "-q", "-b", "work", self.base)
-        (self.root / "fork").write_text("fork")
-        self.git("add", "fork")
-        self.git("commit", "-q", "-m", "fork")
-        self.git("merge", "-q", "--no-edit", "upstream")
-        (self.root / "tools/file_size_baseline.txt").write_text(f"# sync-baseline: {marker}\n")
-        for patch in (mock.patch.object(check_file_size, "ROOT", self.root),
-                      mock.patch.dict(os.environ, {"HORIZON_UPSTREAM_URL": str(remote)})):
-            patch.start()
-            self.addCleanup(patch.stop)
+class RollupTests(unittest.TestCase):
+    def test_a_branch_merging_another_branch_with_a_new_crate_passes_offline(self):
+        """A rollup merges pull request heads main lacks; a crate one of them adds gets its layer like any other."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = isolated_git_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid",
+                                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
 
-    def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.root, check=True,
-                              capture_output=True, text=True).stdout
+            def run(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=env,
+                                      text=True).stdout.strip()
 
-    def problems(self, edge, layer="horizon"):
-        upstream, errors = check_file_size.verified_sync_config(self.base, "tools/layers.json")
-        self.assertEqual(errors, [])
-        config = dict(self.config, allowed=[edge], crates=dict(self.config["crates"], cosmetics=layer))
-        crate, dependency = edge.split(" -> ")
-        return check_layers.check(config, {crate: {dependency}, dependency: set()},
-                                  self.base_config, upstream=upstream)[0]
-
-    def test_verbatim_upstream_edge_and_assignment_pass(self):
-        self.assertEqual(self.problems("game -> cosmetics"), [])
-
-    def test_fork_only_edge_fails(self):
-        self.assertTrue(self.problems("game -> mod-api"))
-
-    def test_one_character_different_edge_fails(self):
-        self.assertTrue(self.problems("game -> cosmetic"))
-
-    def test_upstream_edge_without_sync_declaration_fails(self):
-        (self.root / "tools/file_size_baseline.txt").write_text("")
-        self.assertTrue(self.problems("game -> cosmetics"))
-
-    def test_altered_new_crate_assignment_fails(self):
-        self.assertTrue(self.problems("game -> cosmetics", "platform"))
+            (root / "tools").mkdir()
+            (root / "tools/layers.json").write_text(json.dumps(CONFIG))
+            run("init", "-q", "-b", "main")
+            run("add", ".")
+            run("commit", "-q", "-m", "base")
+            base = run("rev-parse", "HEAD")
+            run("checkout", "-q", "-b", "member")
+            config = dict(CONFIG, crates=dict(CONFIG["crates"], rule="sunrise"))
+            (root / "tools/layers.json").write_text(json.dumps(config))
+            run("commit", "-q", "-am", "a new crate")
+            run("checkout", "-q", "-b", "rollup", base)
+            run("merge", "-q", "--no-ff", "-m", "merge member", "member")
+            packages = [package("rule", "cosmetics"), package("cosmetics")]
+            with mock.patch.object(check_layers, "ROOT", root), mock.patch.object(merge_base, "ROOT", root), \
+                    mock.patch.object(check_layers, "workspace_packages", return_value=packages), \
+                    mock.patch.object(check_layers, "load_config", return_value=config), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(check_layers.main(["--base", base]), 0, out.getvalue())
 
 
 class PullRequestMergeTests(unittest.TestCase):
@@ -269,8 +333,8 @@ class PullRequestMergeTests(unittest.TestCase):
         holds it, so the pull request isn't charged with it; the event's old base does not."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid",
-                       GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
+            env = isolated_git_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid",
+                                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
 
             def run(*args):
                 return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=env,
@@ -287,17 +351,17 @@ class PullRequestMergeTests(unittest.TestCase):
             (root / "work.txt").write_text("b\n")
             run("commit", "-q", "-am", "unrelated change")
             run("checkout", "-q", "main")
-            (root / "tools/layers.json").write_text(json.dumps({"allowed": ["core -> horizon"]}))
+            (root / "tools/layers.json").write_text(json.dumps({"allowed": ["core -> sunrise"]}))
             run("commit", "-q", "-am", "main allows an exception")
             run("checkout", "-q", "--detach", "main")
             run("merge", "-q", "--no-ff", "-m", "merge work", "work")
-            with mock.patch.object(check_layers, "ROOT", root), mock.patch.object(check_file_size, "ROOT", root):
-                merged, error = check_file_size.pull_request_base(base, True)
+            with mock.patch.object(check_layers, "ROOT", root), mock.patch.object(merge_base, "ROOT", root):
+                merged, error = merge_base.pull_request_base(base, True)
                 self.assertIsNone(error)
-                self.assertEqual(check_layers.base_config(merged), {"allowed": ["core -> horizon"]})
+                self.assertEqual(check_layers.base_config(merged), {"allowed": ["core -> sunrise"]})
                 self.assertEqual(check_layers.base_config(base), {"allowed": []})
                 run("checkout", "-q", "work")
-                self.assertEqual(check_file_size.pull_request_base(base, True)[1],
+                self.assertEqual(merge_base.pull_request_base(base, True)[1],
                                  "--pull-request-merge needs HEAD to merge the pull request into a descendant of --base.")
 
 
@@ -306,8 +370,8 @@ class BaseConfigTests(unittest.TestCase):
         """An entry main dropped after the branch left it is still on the branch's base: the branch didn't add it."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid",
-                       GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
+            env = isolated_git_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t.invalid",
+                                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t.invalid")
 
             def run(*args):
                 subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=env)

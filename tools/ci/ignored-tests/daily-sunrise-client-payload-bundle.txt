@@ -1,0 +1,3 @@
+# End-to-end bundled play payloads daily proof (#1251, #7142).
+# Rows: PACKAGE TEST TARGET daily REASON.
+sunrise-client cut_layout::game::payload_bundle_end_to_end_tests::server_bundled_payloads_apply_three_client_handlers_in_one_turn lib daily resources

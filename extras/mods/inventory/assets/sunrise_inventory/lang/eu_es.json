@@ -1,0 +1,12 @@
+{
+  "sunrise_inventory.category.mouse_tweaks": "Mouse Tweaks kontrolak",
+  "sunrise_inventory.category.sorting": "Ordenatzeko botoiak",
+  "sunrise_inventory.setting.mouse_tweaks": "Mouse Tweaks kontrolak",
+  "sunrise_inventory.setting.mouse_tweaks.tooltip": "Eskuinean arrastatu sakatuta bat jartzen du zirrikitu bakoitzeko, ezkerrean arrastatu edukitako elementua biltzen du, Maius + ezkerrera arrastatu zirrikitu guztiak mugitzen ditu.",
+  "sunrise_inventory.setting.mouse_tweaks_wheel": "Korritzeko gurpilak elementuak mugitzen ditu",
+  "sunrise_inventory.setting.mouse_tweaks_wheel.tooltip": "Beherak zirrikituaren elementu bat beste aldera bidaltzen du, gorak bat itzultzen du.",
+  "sunrise_inventory.setting.sort": "Ordenatzeko botoiak",
+  "sunrise_inventory.setting.sort.tooltip": "Inbentarioa, kutxak, upelak, ender kutxak eta shulker-kutxak sortze-ordenan ordenatzen ditu, pilak batuz.",
+  "sunrise_inventory.setting.sort_key": "Ordenatzeko tekla",
+  "sunrise_inventory.setting.sort_key.tooltip": "Kurtsorea azpian dagoen zatia ordenatzen du. Egin klik, eta sakatu tekla bat; Ihesak askatzen du."
+}
