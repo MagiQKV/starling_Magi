@@ -347,6 +347,13 @@ def patch_tool() -> Path:
     return target / "release" / "sunrise-android-patch"
 
 
+def names_crate(text: str, name: str) -> bool:
+    """Whether Rust source uses a crate: `name::...`, `use name as other`, `use name;` or `extern crate name`
+    (sunrise-client-gameplay's root has `pub use sunrise_theme as theme;`)."""
+    word = re.escape(name)
+    return re.search(rf"\b{word}\s*::|\buse\s+(?:::)?\s*{word}\b|\bextern\s+crate\s+{word}\b", text) is not None
+
+
 def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str) -> list[tuple[str, str]] | None:
     """The patch crates of the `[native.*]` rows of every mod in `mixins`, made in one run of the tool as Sunrise's
     desktop makes them: rows of several mods on one function go into one copy of it. Each crate is a workspace
@@ -412,7 +419,7 @@ def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str
                 lines.append(f'{other} = {{ path = "{(folder / f"{set_id}-patched-{other}").as_posix()}", '
                              f'package = "smod-{set_id}-patched-{other}" }}')
         for lib_name, path in sorted(libraries.items()):
-            if re.search(r"\b" + re.escape(lib_name) + r"\s*::", text):
+            if names_crate(text, lib_name):
                 package = tomllib.loads((path / "Cargo.toml").read_text())["package"]["name"]
                 # No default features: the APK's own build (crates/sunrise-android) names the game's, and the
                 # defaults would bring the desktop's (controllers: hidapi, libudev).
@@ -421,7 +428,7 @@ def patched(set_id: str, mixins: list[dict], folder: Path, commit: str, abi: str
                              f'default-features = false{features} }}')
         for package, spec in sorted(external.items()):
             ext = package.replace("-", "_")
-            if ext in libraries or not re.search(r"\b" + re.escape(ext) + r"\s*::", text):
+            if ext in libraries or not names_crate(text, ext):
                 continue
             if isinstance(spec, str):
                 spec = {"version": spec}
