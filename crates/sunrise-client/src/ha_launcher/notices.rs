@@ -2,8 +2,9 @@
 //! site, so they reach the players who can't install an update.
 //!
 //! A start asks for the file in the background and keeps it; the next start shows what it holds,
-//! once each. The request sends nothing about the player. A message is plain text with at most one
-//! https link, whose host shows beside its button.
+//! once each. The News button beside Discord keeps them all, read or not, with the longer text a
+//! message may have. The request sends nothing about the player. A message is plain text with at
+//! most one https link, whose host shows beside its button.
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,13 +14,17 @@ const SOURCES: [&str; 2] = [
     "https://starling.vasys.ru/notices.json",
     "https://raw.githubusercontent.com/starling-client/starling-client.github.io/main/notices.json",
 ];
-const MAX_BYTES: u64 = 64 * 1024;
+const MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
     pub id: String,
     pub title: String,
     pub text: String,
+    /// News's text: the message's longer one, else its own.
+    pub more: String,
+    /// The day it is from ("2026-12-31"), when it says one.
+    pub date: Option<String>,
     /// The link's label, address and host.
     pub link: Option<(String, String, String)>,
 }
@@ -96,6 +101,15 @@ pub fn unread(private: &Path, language: &str, version: &str) -> Vec<Notice> {
     choose(&file, &read, language, version, &today)
 }
 
+/// Every message the file has, for News: the newest first, as the file has them.
+pub fn all(private: &Path, language: &str) -> Vec<Notice> {
+    let Ok(file) = std::fs::read_to_string(kept(private)) else {
+        return Vec::new();
+    };
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    history(&file, language, &today)
+}
+
 /// Doesn't show `id` again.
 pub fn mark_read(private: &Path, id: &str) {
     use std::io::Write;
@@ -110,6 +124,30 @@ pub fn mark_read(private: &Path, id: &str) {
 }
 
 fn choose(file: &str, read: &str, language: &str, version: &str, today: &str) -> Vec<Notice> {
+    notices(file, language, today, |notice, id| {
+        let says = |key: &str| notice[key].as_str();
+        !read.lines().any(|line| line == id)
+            && says("until").is_none_or(|until| today <= until)
+            && says("below_version").is_none_or(|below| older(version, below))
+    })
+    .into_iter()
+    .take(3)
+    .collect()
+}
+
+fn history(file: &str, language: &str, today: &str) -> Vec<Notice> {
+    let mut all = notices(file, language, today, |_, _| true);
+    all.truncate(30);
+    all
+}
+
+/// The file's messages whose day has come and that `keep` takes.
+fn notices(
+    file: &str,
+    language: &str,
+    today: &str,
+    keep: impl Fn(&Value, &str) -> bool,
+) -> Vec<Notice> {
     let Ok(file) = serde_json::from_str::<Value>(file) else {
         return Vec::new();
     };
@@ -125,22 +163,20 @@ fn choose(file: &str, read: &str, language: &str, version: &str, today: &str) ->
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             })?;
-            let day = |key: &str| notice[key].as_str();
-            if read.lines().any(|line| line == id)
-                || day("from").is_some_and(|from| today < from)
-                || day("until").is_some_and(|until| today > until)
-                || day("below_version").is_some_and(|below| !older(version, below))
-            {
+            let from = notice["from"].as_str();
+            if from.is_some_and(|from| today < from) || !keep(notice, id) {
                 return None;
             }
+            let text = said(&notice["text"], language, 700)?;
             Some(Notice {
                 id: id.to_owned(),
                 title: said(&notice["title"], language, 80)?,
-                text: said(&notice["text"], language, 700)?,
+                more: said(&notice["more"], language, 6000).unwrap_or_else(|| text.clone()),
+                text,
+                date: from.map(|from| from.chars().take(10).collect()),
                 link: link(notice, language),
             })
         })
-        .take(3)
         .collect()
 }
 
@@ -196,7 +232,7 @@ mod tests {
         {"id":"a","title":{"en":"Hi","pt":"Oi"},"text":{"en":"One\ntwo","pt":"Um\ndois"},
          "button":{"en":"Read","pt":"Ler"},"url":{"en":"https://example.org/","pt":"https://example.org/pt/"}},
         {"id":"late","from":"2027-02-01","title":{"en":"L"},"text":{"en":"L"}},
-        {"id":"over","until":"2026-12-01","title":{"en":"O"},"text":{"en":"O"}},
+        {"id":"over","from":"2026-11-01","until":"2026-12-01","title":{"en":"O"},"text":{"en":"O"},"more":{"en":"Long"}},
         {"id":"old","below_version":"0.9.4","title":{"en":"U"},"text":{"en":"U"},
          "button":{"en":"Go"},"url":{"en":"http://example.org/"}},
         {"id":"bad id","title":{"en":"B"},"text":{"en":"B"}},
@@ -217,6 +253,16 @@ mod tests {
         assert_eq!(ids("a\nold\n", "0.9.3", "2026-12-31"), [""; 0]);
         assert_eq!(ids("", "0.9.10", "2026-12-31"), ["a"]);
         assert_eq!(ids("", "?", "2027-02-01"), ["a", "late"]);
+    }
+
+    #[test]
+    fn news_keeps_the_ones_that_are_over_or_read() {
+        let news = history(FILE, "en", "2026-12-31");
+        let ids: Vec<_> = news.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["a", "over", "old"]);
+        assert_eq!(news[0].more, news[0].text);
+        assert_eq!(news[1].more, "Long");
+        assert_eq!(news[1].date.as_deref(), Some("2026-11-01"));
     }
 
     #[test]

@@ -60,6 +60,7 @@ pub(super) struct Launcher {
     exit_confirmation: bool,
     /// The team's messages still to read, the first one on the screen.
     notices: std::collections::VecDeque<crate::ha_launcher::notices::Notice>,
+    news: Option<pages::News>,
     setup_destination_open: bool,
     login: login::Login,
     wardrobe: wardrobe::Wardrobe,
@@ -219,6 +220,7 @@ impl Launcher {
             chooser: None,
             exit_confirmation: false,
             notices,
+            news: None,
             setup_destination_open: false,
             login: login::Login::new(),
             launching: false,
@@ -384,6 +386,8 @@ impl Launcher {
             self.exit_confirmation = false;
         } else if !self.notices.is_empty() {
             self.close_notice();
+        } else if self.news.take().is_some() {
+            // Back leaves News.
         } else if self.catalog.fm_modal.take().is_some() {
             self.catalog.editing = None;
         } else if self.catalog.project_modal.take().is_some() {
@@ -438,6 +442,7 @@ impl Launcher {
     fn action(&mut self, _events: &ActiveEventLoop) -> Result<()> {
         if self.exit_confirmation
             || !self.notices.is_empty()
+            || self.news.is_some()
             || self.setup_destination_open
             || self.chooser.is_some()
             || self.worker.is_some()
@@ -610,7 +615,9 @@ impl ApplicationHandler for Launcher {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y * 42.0,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / self.ui_density(),
                 };
-                if let Some(chooser) = &mut self.chooser {
+                if let Some(news) = &mut self.news {
+                    news.scroll = (news.scroll - y).max(0.0);
+                } else if let Some(chooser) = &mut self.chooser {
                     chooser.scroll = (chooser.scroll - y).max(0.0);
                 } else {
                     self.catalog.scroll = (self.catalog.scroll - y).max(0.0);
@@ -820,7 +827,9 @@ impl Launcher {
             } else if b == Button::East {
                 crate::ha_launcher::platform::hide();
                 self.catalog.editing = None;
-                if self.chooser.take().is_none() {
+                if !self.notices.is_empty() {
+                    self.close_notice();
+                } else if self.news.take().is_none() && self.chooser.take().is_none() {
                     if self.login.visible {
                         self.login.visible = false;
                     } else {
