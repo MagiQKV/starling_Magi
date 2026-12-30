@@ -325,13 +325,28 @@ pub fn catalog_hidden() -> &'static BTreeSet<String> {
     HIDDEN.get_or_init(|| own_index().map(whole_game_only).unwrap_or_default())
 }
 
+/// The game build whose mod libraries this APK plays, when it says it. That is the identity the mod
+/// host checks (SUNRISE_GAME_BUILD_ID), which a small release keeps from the one before it; the
+/// commit of the APK itself comes second. The first build of 0.9.4 asked the store for its own
+/// commit, found no mods there, and dropped those the phone had.
+pub fn own_build() -> Option<&'static str> {
+    build_of(
+        option_env!("SUNRISE_GAME_BUILD_ID"),
+        option_env!("SUNRISE_ANDROID_BUILD_COMMIT"),
+    )
+}
+
+fn build_of<'a>(game: Option<&'a str>, commit: Option<&'a str>) -> Option<&'a str> {
+    [game, commit].into_iter().flatten().find(|c| c.len() == 40)
+}
+
 /// This APK's own build's index (`mods-<build>/index.json`), read from GitHub once. None for a
 /// game that doesn't say its build, or without the network. It blocks: the catalogs ask from
 /// their search and install threads.
 pub fn own_index() -> Option<&'static Index> {
     static OWN: std::sync::OnceLock<Option<Index>> = std::sync::OnceLock::new();
     OWN.get_or_init(|| {
-        let build = option_env!("SUNRISE_ANDROID_BUILD_COMMIT").filter(|c| c.len() == 40)?;
+        let build = own_build()?;
         let text = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(20))
@@ -514,6 +529,15 @@ mod tests {
 
     const BUILD: &str = "5e1f0c2d3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9";
     const NEWER: &str = "6e1f0c2d3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9";
+
+    /// A small release keeps the game build before it: the store is asked for that one.
+    #[test]
+    fn the_store_is_asked_for_the_game_build_the_mods_were_made_for() {
+        assert_eq!(build_of(Some(BUILD), Some(NEWER)), Some(BUILD));
+        assert_eq!(build_of(None, Some(NEWER)), Some(NEWER));
+        assert_eq!(build_of(Some("fixture"), Some(NEWER)), Some(NEWER));
+        assert_eq!(build_of(None, None), None);
+    }
 
     fn build(commit: &str) -> Build {
         Build {

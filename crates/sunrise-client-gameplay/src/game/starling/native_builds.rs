@@ -664,12 +664,9 @@ fn loads_store_builds() -> bool {
         .is_ok_and(|maps| maps.contains("/libsunrise_mod_host.so"))
 }
 
-/// This game's own build, the commit its libraries come from, when the APK says it: a mod's
-/// library is for that build alone.
+/// This game's own build ([`store::own_build`]).
 fn own_build() -> Option<&'static str> {
-    option_env!("SUNRISE_ANDROID_BUILD_COMMIT")
-        .or(option_env!("SUNRISE_GAME_BUILD_ID"))
-        .filter(|commit| commit.len() == 40)
+    store::own_build()
 }
 
 /// The native mods on, as [`store_wanted`] finds them.
