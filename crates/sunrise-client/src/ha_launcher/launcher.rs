@@ -58,6 +58,8 @@ pub(super) struct Launcher {
     drag: Option<gesture::Drag>,
     chooser: Option<chooser::Chooser>,
     exit_confirmation: bool,
+    /// The team's messages still to read, the first one on the screen.
+    notices: std::collections::VecDeque<crate::ha_launcher::notices::Notice>,
     setup_destination_open: bool,
     login: login::Login,
     wardrobe: wardrobe::Wardrobe,
@@ -179,11 +181,17 @@ impl Launcher {
         // the account pill must have the real face instantly, not after a page visit.
         let mut wardrobe = wardrobe::Wardrobe::new(&home);
         wardrobe.open(&catalog.config.name, &catalog.config.microsoft_client_id);
+        let app_version = crate::ha_launcher::app_version();
+        let notices: std::collections::VecDeque<_> = crate::ha_launcher::notices::unread(
+            &crate::ha_launcher::client::logging::private_home(),
+            &crate::ha_launcher::platform::language(),
+            &app_version,
+        )
+        .into();
         Self {
             wardrobe,
             home,
-            app_version: crate::android::app_version()
-                .map_or_else(String::new, |(version, _)| version),
+            app_version,
             controller_edges: Default::default(),
             controller_repeat: None,
             window: None,
@@ -206,10 +214,11 @@ impl Launcher {
             targets: vec![],
             list_targets: vec![],
             list_view: None,
-            pending_focus: None,
+            pending_focus: (!notices.is_empty()).then_some(pages::Action::Dismiss),
             drag: None,
             chooser: None,
             exit_confirmation: false,
+            notices,
             setup_destination_open: false,
             login: login::Login::new(),
             launching: false,
@@ -373,6 +382,8 @@ impl Launcher {
             self.setup_destination_open = false;
         } else if self.exit_confirmation {
             self.exit_confirmation = false;
+        } else if !self.notices.is_empty() {
+            self.close_notice();
         } else if self.catalog.fm_modal.take().is_some() {
             self.catalog.editing = None;
         } else if self.catalog.project_modal.take().is_some() {
@@ -404,7 +415,8 @@ impl Launcher {
             self.exit_confirmation = true;
         }
         self.focus = None;
-        self.pending_focus = self.exit_confirmation.then_some(pages::Action::Dismiss);
+        self.pending_focus =
+            (self.exit_confirmation || !self.notices.is_empty()).then_some(pages::Action::Dismiss);
         self.targets.clear();
         self.list_targets.clear();
         self.drag = None;
@@ -413,8 +425,19 @@ impl Launcher {
         }
     }
 
+    /// The message on the screen is read: the next one shows, if there is one.
+    fn close_notice(&mut self) {
+        if let Some(notice) = self.notices.pop_front() {
+            crate::ha_launcher::notices::mark_read(
+                &crate::ha_launcher::client::logging::private_home(),
+                &notice.id,
+            );
+        }
+    }
+
     fn action(&mut self, _events: &ActiveEventLoop) -> Result<()> {
         if self.exit_confirmation
+            || !self.notices.is_empty()
             || self.setup_destination_open
             || self.chooser.is_some()
             || self.worker.is_some()
@@ -580,7 +603,7 @@ impl ApplicationHandler for Launcher {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.exit_confirmation {
+                if self.exit_confirmation || !self.notices.is_empty() {
                     return;
                 }
                 let y = match delta {

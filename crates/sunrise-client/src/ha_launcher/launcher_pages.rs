@@ -312,6 +312,8 @@ pub(super) enum Action {
     DeleteProfile(u32),
     ConfirmDeleteProfile(u32),
     Dismiss,
+    /// The link of the team's message on the screen.
+    OpenNotice,
     DisplayMarginDelta(DisplayOption, i32),
     ToggleBundled(&'static str),
     WorldFiles,
@@ -1249,6 +1251,7 @@ impl Launcher {
             || self.chooser.is_some()
             || self.login.visible
             || self.setup_destination_open
+            || !self.notices.is_empty()
             || self.exit_confirmation;
         self.anim.step(
             self.catalog.page,
@@ -2089,6 +2092,9 @@ impl Launcher {
                     primary,
                 );
             }
+        }
+        if !self.notices.is_empty() {
+            self.draw_notice(&mut ui, w, h);
         }
         if self.exit_confirmation {
             self.targets.clear();
@@ -3571,6 +3577,80 @@ impl Launcher {
             Action::InstallModalProject,
             true,
         );
+    }
+
+    /// The team's message (`notices`): what doesn't fit is cut with an ellipsis, the link has the
+    /// rest.
+    fn draw_notice(&mut self, ui: &mut Ui, w: f32, h: f32) {
+        let Some(notice) = self.notices.front() else {
+            return;
+        };
+        self.targets.clear();
+        self.list_targets.clear();
+        self.list_view = None;
+        let modal_t = self.anim.modal_anim.clamp(0.2, 1.0);
+        ui.fill(
+            0.0,
+            0.0,
+            w,
+            h,
+            crate::ha_launcher::client::hud::rgba(0, 0, 0, (190.0 * modal_t) as u8),
+        );
+        const LINE: f32 = 20.0;
+        let width = (w - 32.0).min(520.0);
+        let inner = width - 44.0;
+        let mut title = wrap_text_lines(ui, Face::SemiBold, 20.0, &notice.title, inner);
+        title.truncate(2);
+        let mut lines = wrap_text_lines(ui, Face::Regular, 14.0, &notice.text, inner);
+        // The title, the buttons and the margins around the text.
+        let around = 22.0 + title.len() as f32 * 26.0 + 10.0 + 20.0 + 44.0 + 20.0;
+        let room = (((h - 24.0 - around) / LINE) as usize).max(1);
+        if lines.len() > room {
+            lines.truncate(room);
+            if let Some(last) = lines.last_mut() {
+                last.push('…');
+            }
+        }
+        let height = around + lines.len() as f32 * LINE;
+        let x = (w - width) * 0.5;
+        let y = (h - height) * 0.5 + (1.0 - modal_t) * 8.0;
+        ui.rounded(x, y, width, height, 20.0, my3_surface());
+        ui.border(x, y, width, height, 20.0, my3_border());
+        let mut at = y + 22.0;
+        for line in &title {
+            ui.text(Face::SemiBold, 20.0, x + 22.0, at, my3_text(), line);
+            at += 26.0;
+        }
+        at += 10.0;
+        for line in &lines {
+            ui.text(Face::Regular, 14.0, x + 22.0, at, my3_muted(), line);
+            at += LINE;
+        }
+        let row = y + height - 64.0;
+        let Some((label, _, host)) = &notice.link else {
+            let ok = [x + 22.0, row, inner, 44.0];
+            button(ui, &mut self.targets, ok, "OK", Action::Dismiss, true);
+            return;
+        };
+        let ok = [x + 22.0, row, 84.0, 44.0];
+        button(ui, &mut self.targets, ok, "OK", Action::Dismiss, false);
+        let wide = (ui.measure(Face::SemiBold, 15.0, label) + 44.0).min(inner - 94.0);
+        let open = [x + 22.0 + inner - wide, row, wide, 44.0];
+        button(ui, &mut self.targets, open, label, Action::OpenNotice, true);
+        // Where the button goes, when there is room for it between the two.
+        let left = x + 22.0 + 84.0;
+        let gap = open[0] - left;
+        let measured = ui.measure(Face::Regular, 11.5, host);
+        if measured + 16.0 <= gap {
+            ui.text(
+                Face::Regular,
+                11.5,
+                open[0] - 8.0 - measured,
+                row + 15.0,
+                my3_muted(),
+                host,
+            );
+        }
     }
 
     fn draw_diagnostics_summary_modal(&mut self, ui: &mut Ui, w: f32, h: f32) {
@@ -6272,6 +6352,16 @@ impl Launcher {
                     }
                 }
                 self.open_chooser(chooser::Kind::Profile);
+            }
+            Some(Action::OpenNotice) => {
+                if let Some((_, address, _)) = self.notices.front().and_then(|n| n.link.clone())
+                    && crate::ha_launcher::platform::open_url(&address)
+                {
+                    self.close_notice();
+                }
+            }
+            Some(Action::Dismiss) if !self.notices.is_empty() && !self.exit_confirmation => {
+                self.close_notice();
             }
             Some(Action::Dismiss) => {
                 self.setup_destination_open = false;
