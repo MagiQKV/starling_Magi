@@ -34,8 +34,8 @@ impl crate::game::ClientGame<'_> {
                 sunrise_level::spans::time("tick", || self.tick(lp))?;
                 if self.client.remote.is_some() {
                     // A finished DeepSeek answer and a build plan land on the window's thread.
-                    self.deepseek_tick();
-                    self.build_tick();
+                    self.deepseek_tick(lp);
+                    self.build_tick(lp);
                     // Cave mood (a shader pack's playerMood) samples on a random
                     // seeded from the clock: under `SUNRISE_STILL` it waits for the
                     // world and draws from its tick.

@@ -884,11 +884,11 @@ impl crate::game::ClientGame<'_> {
         }
         self.client.chat_ui.chat.add_recent(&message);
         // `!ai`/`/ai` are answered here and never sent to the server (`client_side/deepseek.rs`).
-        if self.deepseek_chat_line(&message) {
+        if self.deepseek_chat_line(lp, &message) {
             return;
         }
         // `/build` asks DeepSeek for the commands that build something (`client_side/deepseek_build.rs`).
-        if self.build_chat_line(&message) {
+        if self.build_chat_line(lp, &message) {
             return;
         }
         if let Some(args) =
