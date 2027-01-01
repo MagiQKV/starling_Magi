@@ -1636,7 +1636,11 @@ fn last_word_index(s: &str) -> usize {
 /// server.
 pub fn normalize_chat_message(message: &str) -> String {
     let trimmed = java_string::java_trim(message);
-    truncate_utf16(&java_string::normalize_space(trimmed), 256)
+    let text = java_string::normalize_space(trimmed);
+    // A command keeps the packet's longer limit (32767), so /build and the
+    // command block can carry long lines; a chat line stays at 256.
+    let limit = if text.starts_with('/') { 32767 } else { 256 };
+    truncate_utf16(&text, limit)
 }
 /// `StringUtil.truncateStringIfNecessary(s, 256, false)`: Java counts UTF-16
 /// code units (`String.length`), so 129 emoji are cut to 128 of them, where
@@ -1668,7 +1672,7 @@ impl ChatScreen {
         abilities: ChatAbilities,
     ) -> Self {
         let mut input = TextField::new(4, height - 12, width - 4, 12);
-        input.max_length = 256;
+        input.max_length = 32500;
         input.bordered = false;
         input.focused = true;
         input.set_value(m, initial);

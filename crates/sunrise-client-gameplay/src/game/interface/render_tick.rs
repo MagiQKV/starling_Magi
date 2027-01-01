@@ -440,7 +440,7 @@ impl crate::game::ClientGame<'_> {
         )
     }
     /// `ClientLevelData.isFlat` on a connected client.
-    fn level_flat(&self) -> bool {
+    pub(in crate::game) fn level_flat(&self) -> bool {
         self.client.remote.as_ref().is_some_and(|r| r.flat)
     }
     /// Client arm of `level_min_y` (`side_level_min_y`).

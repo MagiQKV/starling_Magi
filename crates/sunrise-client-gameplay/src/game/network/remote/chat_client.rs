@@ -157,6 +157,10 @@ impl crate::game::ClientGame<'_> {
         tag: Option<ChatTag>,
     ) {
         let text = content.plain();
+        // A build's command success feedback is held back; errors still show.
+        if crate::game::client_side::deepseek_build::silent_feedback(&text) {
+            return;
+        }
         let focused = self.client.screen == Screen::Chat;
         if source == ChatSource::Player {
             self.client.chat_ui.chat.add_signed(

@@ -4832,6 +4832,7 @@ dependencies = [
  "bytemuck",
  "chrono",
  "glam",
+ "image",
  "indexmap",
  "log",
  "naga",

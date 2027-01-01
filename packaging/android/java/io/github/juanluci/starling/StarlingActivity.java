@@ -81,6 +81,8 @@ public class StarlingActivity extends NativeActivity {
     private static final int MOD_PERMISSIONS = 3;
     /** The launcher's file picker (Horizon Android's): its answer goes to nativeDocumentResult. */
     private static final int PICK_DOCUMENT = 4101;
+    /** The system's file picker for the DeepSeek chat: the file lands in `deepseek-attach`. */
+    private static final int PICK_DEEPSEEK = 4;
 
     /** The build with native mods this game runs (loadGame), or null for the APK's own. */
     private File modBuild;
@@ -481,6 +483,18 @@ public class StarlingActivity extends NativeActivity {
                 && data.getData() != null) {
             // The game shows the copy arriving in its inbox, then the import.
             LauncherActivity.receive(this, data.getData(), null);
+        } else if (requestCode == PICK_DEEPSEEK && resultCode == RESULT_OK && data != null) {
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri uri = clip.getItemAt(i).getUri();
+                    if (uri != null) {
+                        LauncherActivity.receiveInto(this, uri, "deepseek-attach", null);
+                    }
+                }
+            } else if (data.getData() != null) {
+                LauncherActivity.receiveInto(this, data.getData(), "deepseek-attach", null);
+            }
         } else if (requestCode == PICK_SUNRISE && resultCode == RESULT_OK && data != null
                 && data.getData() != null) {
             SunriseImport.start(this, data.getData());
@@ -820,6 +834,25 @@ public class StarlingActivity extends NativeActivity {
                 intent.setType("*/*");
                 try {
                     startActivityForResult(intent, PICK_FILE);
+                } catch (ActivityNotFoundException e) {
+                    // No picker: nothing to show.
+                }
+            }
+        });
+        return true;
+    }
+
+    /** The system's file picker; the file chosen goes to the DeepSeek chat (`deepseek-attach`). */
+    public boolean pickDeepSeekFile() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                try {
+                    startActivityForResult(intent, PICK_DEEPSEEK);
                 } catch (ActivityNotFoundException e) {
                     // No picker: nothing to show.
                 }

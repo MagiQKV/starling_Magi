@@ -883,6 +883,14 @@ impl crate::game::ClientGame<'_> {
             return;
         }
         self.client.chat_ui.chat.add_recent(&message);
+        // `!ai`/`/ai` are answered here and never sent to the server (`client_side/deepseek.rs`).
+        if self.deepseek_chat_line(&message) {
+            return;
+        }
+        // `/build` asks DeepSeek for the commands that build something (`client_side/deepseek_build.rs`).
+        if self.build_chat_line(&message) {
+            return;
+        }
         if let Some(args) =
             sunrise_profiler_args(&message, self.client.remote.as_ref().map(|r| &r.chat_tree))
         {

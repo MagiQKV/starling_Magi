@@ -142,6 +142,12 @@ pub(in crate::game) mod debug_renderer_tests;
 #[path = "interface/debug_renderers.rs"]
 pub(in crate::game) mod debug_renderers;
 #[cfg(feature = "client")]
+#[path = "interface/deepseek.rs"]
+pub(in crate::game) mod deepseek;
+#[cfg(feature = "client")]
+#[path = "interface/deepseek_build.rs"]
+pub(in crate::game) mod deepseek_build;
+#[cfg(feature = "client")]
 #[path = "interface/demo_intro.rs"]
 pub(in crate::game) mod demo_intro;
 #[path = "interface/dialogs.rs"]

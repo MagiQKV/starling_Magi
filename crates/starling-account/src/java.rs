@@ -8,6 +8,16 @@ use sha2::{Digest, Sha256};
 use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+/// GitHub proxies tried before the release URL itself: release assets come from a CDN that is
+/// slow or unreachable on some networks (a Chinese phone's line, say). The archive is checked
+/// against its pinned sha256 below, so a mirror can only change how fast it arrives, not what.
+const MIRRORS: [&str; 4] = [
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.cc/",
+];
+
 /// A runtime archive (`.tar.xz`) and what it must be.
 pub struct Runtime {
     pub url: &'static str,
@@ -77,26 +87,48 @@ pub fn install(
     std::fs::write(dir.join(INSTALLED), runtime.sha256).map_err(|e| e.to_string())
 }
 
-/// The archive into `path`, through a `.part` file, checked as it streams; tried again from the
-/// start when the network drops ([`crate::files::retrying`]).
+/// The archive into `path`, through a `.part` file, checked as it streams; each source is tried
+/// in turn (the mirrors, then GitHub), twice, before the error is the player's.
 fn fetch(
     runtime: &Runtime,
     path: &Path,
     progress: &dyn Fn(u64, u64),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    crate::files::retrying(|| fetch_once(runtime, path, progress, cancelled))
+    let mut sources: Vec<String> = MIRRORS
+        .iter()
+        .map(|prefix| format!("{prefix}{}", runtime.url))
+        .collect();
+    sources.push(runtime.url.to_string());
+    let mut last = String::new();
+    for round in 0..2 {
+        for source in &sources {
+            if cancelled() {
+                return Err("Stopped.".to_string());
+            }
+            match fetch_once(runtime, source, path, progress, cancelled) {
+                Ok(()) => return Ok(()),
+                Err(Failure::Final(e)) => last = e,
+                Err(Failure::Again(e)) => last = e,
+            }
+        }
+        if round == 0 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+    Err(last)
 }
 
 fn fetch_once(
     runtime: &Runtime,
+    url: &str,
     path: &Path,
     progress: &dyn Fn(u64, u64),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), Failure> {
     const NAME: &str = "the Java runtime";
     let response = crate::files::agent()
-        .get(runtime.url)
+        .get(url)
         .call()
         .map_err(|e| match e {
             ureq::Error::Status(code, _) => {
