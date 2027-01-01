@@ -693,7 +693,7 @@ impl crate::game::ClientGame<'_> {
         down: i32,
         up: i32,
     ) -> String {
-        let Some(player) = self.common.player.as_ref() else {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             return String::new();
         };
         let px = player.position.x.floor() as i32;
@@ -715,7 +715,7 @@ impl crate::game::ClientGame<'_> {
             for x in (px - radius)..=(px + radius) {
                 let mut top = None;
                 for y in (low..=high).rev() {
-                    if !facts.is_air(self.common.world.block(x, y, z)) {
+                    if !facts.is_air(lp.common.lv.world.block(x, y, z)) {
                         top = Some(y - py);
                         break;
                     }
@@ -745,7 +745,7 @@ impl crate::game::ClientGame<'_> {
                     continue;
                 }
                 for y in py..=top {
-                    let state = self.common.world.block(x, y, z);
+                    let state = lp.common.lv.world.block(x, y, z);
                     if facts.is_air(state) {
                         continue;
                     }
@@ -844,7 +844,7 @@ impl crate::game::ClientGame<'_> {
             self.deepseek_say(Self::deepseek_line("[建造] ", text, YELLOW));
             return;
         }
-        let (at, facing) = match self.common.player.as_ref() {
+        let (at, facing) = match lp.common.pl.player.as_ref() {
             Some(player) => (
                 [
                     player.position.x,

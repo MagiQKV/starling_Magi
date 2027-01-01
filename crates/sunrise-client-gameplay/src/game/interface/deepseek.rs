@@ -1021,7 +1021,7 @@ impl crate::game::ClientGame<'_> {
             .or_else(|| message.strip_prefix("!pxm"))
             .filter(|rest| rest.is_empty() || rest.starts_with(' '))
         {
-            self.deepseek_pixelart_model(rest.trim());
+            self.deepseek_pixelart_model(lp, rest.trim());
             return true;
         }
         // `/pixelart [宽] [高]` / `/px`: the attached image becomes a wall of blocks in front of you.
@@ -1382,7 +1382,7 @@ impl crate::game::ClientGame<'_> {
 
     /// `/pixelartmodel [宽] [高]` (or `/pxm`): the model picks any block per cell of the image's
     /// grid (not just the 16 concrete colours), and the client cuts the grid and places the wall.
-    fn deepseek_pixelart_model(&mut self, arg: &str) {
+    fn deepseek_pixelart_model(&mut self, lp: &mut crate::game::ClientTurn, arg: &str) {
         if super::deepseek_build::busy() || pxm().lock().unwrap().is_some() {
             let text = "还在施工或等模型，稍等";
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
@@ -1396,7 +1396,7 @@ impl crate::game::ClientGame<'_> {
         let mut numbers = arg.split_whitespace().filter_map(|s| s.parse::<u32>().ok());
         let width = numbers.next().unwrap_or(32).clamp(1, 64);
         let height_wanted = numbers.next().map(|h| h.clamp(1, 256));
-        let Some(player) = self.common.player.as_ref() else {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             let text = "还没进入世界";
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
             return;
@@ -1569,7 +1569,7 @@ impl crate::game::ClientGame<'_> {
         let mut numbers = arg.split_whitespace().filter_map(|s| s.parse::<u32>().ok());
         let width = numbers.next().unwrap_or(32).clamp(1, 128);
         let height_wanted = numbers.next().map(|h| h.clamp(1, 256));
-        let Some(player) = self.common.player.as_ref() else {
+        let Some(player) = lp.common.pl.player.as_ref() else {
             let text = "还没进入世界";
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, RED));
             return;
