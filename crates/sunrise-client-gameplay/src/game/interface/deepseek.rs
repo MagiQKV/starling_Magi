@@ -1689,7 +1689,7 @@ impl crate::game::ClientGame<'_> {
             } else {
                 "没有附件".to_string()
             };
-            self.deepseek_say(Self::deepseek_line("[AI] ", text, YELLOW));
+            self.deepseek_say(Self::deepseek_line("[AI] ", &text, YELLOW));
             return;
         }
         if !arg.is_empty() {
