@@ -63,6 +63,7 @@ impl crate::game::ClientGame<'_> {
         self.clear_narrator();
         // A world is leaving either way: its icon attempt goes with it.
         self.client.world_icon = None;
+        crate::game::client_side::deepseek::forget_world();
         // Minecraft.disconnect: the client level goes.
         if self.client.remote.is_some() {
             self.forget_all_remote_columns();

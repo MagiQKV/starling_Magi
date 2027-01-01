@@ -11,7 +11,7 @@ use sunrise_game_data::text::{GRAY, RED, WHITE, YELLOW};
 use sunrise_protocol::packets::play::{self, Serverbound as S};
 use sunrise_gameplay_common::game::GameGameExt1 as _;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Mutex, OnceLock,
         mpsc::{self, Receiver, Sender},
@@ -83,6 +83,10 @@ struct Build {
     total: usize,
     /// Steps dropped because their height is outside this world.
     skipped: usize,
+    /// What the current request asked for (kept for the next request's context).
+    description: String,
+    /// Where the player stood when the current request was made.
+    anchor: [i32; 3],
 }
 
 static BUILD: OnceLock<Mutex<Build>> = OnceLock::new();
@@ -99,6 +103,8 @@ fn build() -> &'static Mutex<Build> {
             wait_until: 0,
             total: 0,
             skipped: 0,
+            description: String::new(),
+            anchor: [0, 0, 0],
         })
     })
 }
@@ -155,12 +161,134 @@ fn facing_word(yaw: f32) -> &'static str {
     }
 }
 
+/// One earlier `/build`: what was asked, where the player stood, and its commands (up to a cap),
+/// so a follow-up can refer to it.
+struct Built {
+    description: String,
+    anchor: [i32; 3],
+    count: usize,
+    commands: Vec<String>,
+}
+
+/// How many earlier builds stay in the context.
+const BUILD_HISTORY: usize = 3;
+/// How many command lines per earlier build go into the context.
+const BUILT_LINES: usize = 150;
+
+static PAST: OnceLock<Mutex<VecDeque<Built>>> = OnceLock::new();
+
+fn past() -> &'static Mutex<VecDeque<Built>> {
+    PAST.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// A step as a chat line (a command block's command included), for a follow-up's context.
+fn step_line(step: &Step) -> String {
+    match step {
+        Step::Command(command) => format!("/{command}"),
+        Step::Block(write) => format!(
+            "/setblock {} {} {} {} … 写入命令方块: {}",
+            write.pos[0],
+            write.pos[1],
+            write.pos[2],
+            write.block,
+            clip(&write.command, 200)
+        ),
+        Step::Shape(_) => String::new(),
+    }
+}
+
+/// Keeps this build for the next request's context.
+fn remember_build(description: &str, anchor: [i32; 3], count: usize, steps: &VecDeque<Step>) {
+    let commands: Vec<String> = steps
+        .iter()
+        .map(step_line)
+        .filter(|line| !line.is_empty())
+        .take(BUILT_LINES)
+        .collect();
+    let mut past = past().lock().unwrap();
+    past.push_back(Built {
+        description: description.to_string(),
+        anchor,
+        count,
+        commands,
+    });
+    while past.len() > BUILD_HISTORY {
+        past.pop_front();
+    }
+}
+
+/// The earlier builds as prompt text (empty when there are none).
+fn past_text() -> String {
+    let past = past().lock().unwrap();
+    if past.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("之前的施工（最近的在后，坐标是你当时站的地方）：\n");
+    for (i, entry) in past.iter().enumerate() {
+        text.push_str(&format!(
+            "{}. 需求：{}（你在 x={} y={} z={}，共 {} 条命令）\n",
+            i + 1,
+            clip(&entry.description, 160),
+            entry.anchor[0],
+            entry.anchor[1],
+            entry.anchor[2],
+            entry.count
+        ));
+        for line in &entry.commands {
+            text.push_str("   ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        if entry.count > entry.commands.len() {
+            text.push_str("   …（其余命令省略）\n");
+        }
+    }
+    text
+}
+
+/// Forgets the earlier builds (a world is left or joined).
+pub(super) fn forget_builds() {
+    past().lock().unwrap().clear();
+}
+
+/// The recent builds as a short note for /ai (empty when there are none).
+pub(super) fn past_summary() -> String {
+    let past = past().lock().unwrap();
+    if past.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("你最近用 /build 建过：");
+    for (i, entry) in past.iter().enumerate() {
+        text.push_str(&format!(
+            "{}. {}（{} 条命令，玩家在 x={} y={} z={}）；",
+            i + 1,
+            clip(&entry.description, 100),
+            entry.count,
+            entry.anchor[0],
+            entry.anchor[1],
+            entry.anchor[2]
+        ));
+    }
+    text
+}
+
 /// The instruction the model answers.
-fn prompt(description: &str, at: [f64; 3], facing: &str, bounds: (i32, i32), flat: bool) -> String {
+fn prompt(
+    description: &str,
+    at: [f64; 3],
+    facing: &str,
+    bounds: (i32, i32),
+    flat: bool,
+    past: &str,
+    scan: &str,
+) -> String {
     format!(
         "你在玩《我的世界》。玩家站在 x={:.1}, y={:.1}, z={:.1}，面朝{facing}。\n\
          这个世界的高度是 y={min} 到 y={max}（共 {span} 格），所有坐标必须落在这个范围里，否则命令会报“超出此世界”。{situation}\n\
+         {scan}\
          需求：{description}\n\
+         {past}\
+         若这次是在改上面建过的东西（换颜色、加高、开窗…），请沿用上面的坐标，只输出需要改动的命令；若是全新的，就按你的判断给完整命令。\n\
          只输出一个 JSON 数组，不要解释、不要 Markdown 代码块。数组元素可以是三种：\n\
          1. 命令字符串，只能用 /fill 和 /setblock；\n\
          2. 命令方块对象，形如 {{\"pos\":[x,y,z],\"kind\":\"impulse|repeating|chain\",\
@@ -178,6 +306,8 @@ fn prompt(description: &str, at: [f64; 3], facing: &str, bounds: (i32, i32), fla
          {{\"pos\":[102,64,-22],\"kind\":\"impulse\",\"command\":\"give @p minecraft:stick\"}},\
          {{\"shape\":\"sphere\",\"pos\":[100,66,-20],\"radius\":5,\"block\":\"minecraft:glass\"}}]",
         at[0], at[1], at[2],
+        past = past,
+        scan = scan,
         min = bounds.0,
         max = bounds.1,
         span = bounds.1 - bounds.0 + 1,
@@ -486,6 +616,7 @@ fn spawn(
                 &[("user".to_string(), text)],
                 384_000,
                 attachment.as_ref(),
+                None,
             ) {
                 Ok(reply) => {
                     let steps = parse(&reply);
@@ -552,6 +683,100 @@ impl crate::game::ClientGame<'_> {
         })
     }
 
+    /// A compact view of the blocks around the player, for /build's prompt and /scan: the height
+    /// map of the highest block per column, and the block kinds above the player's feet with their
+    /// count and bounds.
+    pub(super) fn surroundings(&self, radius: i32, down: i32, up: i32) -> String {
+        let Some(player) = self.common.player.as_ref() else {
+            return String::new();
+        };
+        let px = player.position.x.floor() as i32;
+        let py = player.position.y.floor() as i32;
+        let pz = player.position.z.floor() as i32;
+        let (min_y, max_y) = self.world_y_range();
+        let low = (py - down).max(min_y);
+        let high = (py + up).min(max_y);
+        let facts = self.common.res.facts();
+        let width = (radius * 2 + 1) as usize;
+        // 空气不列出：高度图和下面的方块统计都只写非空气方块。
+        let mut text = format!(
+            "你周围的方块（以你为中心，水平 ±{radius} 格；这里的高度相对你脚下的 y={py}；空气不列出）：\n高度图（每行一个 z，数字是该列最高方块相对你脚下的高度，? = 这一列没有方块）：\n"
+        );
+        let mut tops: Vec<Vec<Option<i32>>> = Vec::with_capacity(width);
+        for z in (pz - radius)..=(pz + radius) {
+            let mut row = format!("z={z}:");
+            let mut row_tops = Vec::with_capacity(width);
+            for x in (px - radius)..=(px + radius) {
+                let mut top = None;
+                for y in (low..=high).rev() {
+                    if !facts.is_air(self.common.world.block(x, y, z)) {
+                        top = Some(y - py);
+                        break;
+                    }
+                }
+                match top {
+                    Some(height) => row.push_str(&format!(" {height}")),
+                    None => row.push_str(" ?"),
+                }
+                row_tops.push(top);
+            }
+            text.push_str(&row);
+            text.push('\n');
+            tops.push(row_tops);
+        }
+        // The kinds above the feet, most common first, with their bounds. Only up to each
+        // column's highest block: the air above it is not read at all.
+        let mut kinds: HashMap<String, (usize, [i32; 3], [i32; 3])> = HashMap::new();
+        for (z_index, row_tops) in tops.iter().enumerate() {
+            let z = pz - radius + z_index as i32;
+            for (x_index, top) in row_tops.iter().enumerate() {
+                let Some(top) = top else {
+                    continue;
+                };
+                let x = px - radius + x_index as i32;
+                let top = py + top;
+                if top < py {
+                    continue;
+                }
+                for y in py..=top {
+                    let state = self.common.world.block(x, y, z);
+                    if facts.is_air(state) {
+                        continue;
+                    }
+                    let name = facts.get(state).name.to_string();
+                    match kinds.entry(name) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let (count, lo, hi) = entry.get_mut();
+                            *count += 1;
+                            lo[0] = lo[0].min(x);
+                            lo[1] = lo[1].min(y);
+                            lo[2] = lo[2].min(z);
+                            hi[0] = hi[0].max(x);
+                            hi[1] = hi[1].max(y);
+                            hi[2] = hi[2].max(z);
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert((1, [x, y, z], [x, y, z]));
+                        }
+                    }
+                }
+            }
+        }
+        let mut list: Vec<_> = kinds.into_iter().collect();
+        list.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        text.push_str("你脚以上的方块（种类 × 数量，坐标范围）：\n");
+        for (name, (count, lo, hi)) in list.iter().take(12) {
+            text.push_str(&format!(
+                "- {name} × {count}（x={}..={}, y={}..={}, z={}..={}）\n",
+                lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]
+            ));
+        }
+        if list.len() > 12 {
+            text.push_str(&format!("… 还有 {} 种\n", list.len() - 12));
+        }
+        text
+    }
+
     /// Turns the game's command feedback off for this build (when it is on): the server then
     /// sends no line per command. Errors still show. `restore_feedback` puts it back.
     pub(super) fn silence_feedback(&mut self) {
@@ -605,7 +830,7 @@ impl crate::game::ClientGame<'_> {
     fn build_ask(&mut self, description: &str) {
         let config = read_config();
         if config.api_key.trim().is_empty() {
-            let text = "还没有密钥：先发送 /ai key <你的 DeepSeek API Key>";
+            let text = "还没有密钥：先发送 /ai key <密钥>";
             self.deepseek_say(Self::deepseek_line("[建造] ", text, YELLOW));
             return;
         }
@@ -636,6 +861,12 @@ impl crate::game::ClientGame<'_> {
         let sender = {
             let mut build = build().lock().unwrap();
             build.pending = true;
+            build.description = description.to_string();
+            build.anchor = [
+                at[0].floor() as i32,
+                at[1].floor() as i32,
+                at[2].floor() as i32,
+            ];
             build.sender.clone()
         };
         let echo = format!("正在规划：{}", clip(description, 60));
@@ -643,9 +874,16 @@ impl crate::game::ClientGame<'_> {
         let attachment = take_attachment();
         let bounds = self.world_y_range();
         let flat = self.level_flat();
+        let mut past = past_text();
+        past.push_str(&super::deepseek::chat_history_text());
+        let scan = if config.scan {
+            self.surroundings(config.scan_radius, config.scan_down, config.scan_up)
+        } else {
+            String::new()
+        };
         spawn(
             config,
-            prompt(description, at, facing, bounds, flat),
+            prompt(description, at, facing, bounds, flat, &past, &scan),
             attachment,
             sender,
         );
@@ -691,6 +929,11 @@ impl crate::game::ClientGame<'_> {
                 self.deepseek_say(Self::deepseek_line("[建造] ", text, RED));
                 return;
             }
+            let (description, anchor) = {
+                let build = build().lock().unwrap();
+                (build.description.clone(), build.anchor)
+            };
+            remember_build(&description, anchor, total, &queue);
             {
                 let mut build = build().lock().unwrap();
                 build.queue = queue;

@@ -451,6 +451,7 @@ impl crate::game::ClientGame<'_> {
         }
         // IntegratedServer.getWorldScreenshotFile: the client grabs the frame
         // the Select World list shows, and needs the save folder for it.
+        crate::game::client_side::deepseek::forget_world();
         self.client.world_icon = Some(WorldIcon {
             path: std::env::current_dir()?
                 .join("saves")

@@ -1341,6 +1341,7 @@ impl crate::game::ClientGame<'_> {
         self.client.jukebox_sounds.clear();
         if self.client.remote.is_some() {
             self.client.world_icon = None;
+            crate::game::client_side::deepseek::forget_world();
             return self.leave_server(None);
         }
         // The save screen has finished every write before releasing storage.
@@ -1353,6 +1354,7 @@ impl crate::game::ClientGame<'_> {
         self.common.world_biomes = None;
         self.common.world_biomes_base = None;
         self.client.world_icon = None;
+        crate::game::client_side::deepseek::forget_world();
         sunrise_level::crash::clear_detail("World");
         self.client.debug_charts.reset();
         self.reset_server_debug_lines();
