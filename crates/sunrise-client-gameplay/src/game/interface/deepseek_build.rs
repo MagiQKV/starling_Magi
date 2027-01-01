@@ -661,14 +661,14 @@ pub(super) fn enqueue_commands(now: u64, commands: Vec<String>) -> bool {
 
 impl crate::game::ClientGame<'_> {
     /// The current dimension's y range (`min_y` to `min_y + height - 1`).
-    fn world_y_range(&self) -> (i32, i32) {
-        let height = self.dimension_type().height;
+    fn world_y_range(&self, lp: &crate::game::ClientTurn) -> (i32, i32) {
+        let height = self.dimension_type(lp).height;
         (height.min_y, height.min_y + height.height - 1)
     }
 
     /// Whether a `/fill` or `/setblock` command's y coordinates are inside this world.
-    fn command_in_world(&self, command: &str) -> bool {
-        let (min_y, max_y) = self.world_y_range();
+    fn command_in_world(&self, lp: &crate::game::ClientTurn, command: &str) -> bool {
+        let (min_y, max_y) = self.world_y_range(lp);
         let tokens: Vec<&str> = command.split_whitespace().collect();
         let ys: &[usize] = match tokens.first().copied() {
             Some("fill") => &[2, 5],
@@ -686,14 +686,20 @@ impl crate::game::ClientGame<'_> {
     /// A compact view of the blocks around the player, for /build's prompt and /scan: the height
     /// map of the highest block per column, and the block kinds above the player's feet with their
     /// count and bounds.
-    pub(super) fn surroundings(&self, radius: i32, down: i32, up: i32) -> String {
+    pub(super) fn surroundings(
+        &self,
+        lp: &crate::game::ClientTurn,
+        radius: i32,
+        down: i32,
+        up: i32,
+    ) -> String {
         let Some(player) = self.common.player.as_ref() else {
             return String::new();
         };
         let px = player.position.x.floor() as i32;
         let py = player.position.y.floor() as i32;
         let pz = player.position.z.floor() as i32;
-        let (min_y, max_y) = self.world_y_range();
+        let (min_y, max_y) = self.world_y_range(lp);
         let low = (py - down).max(min_y);
         let high = (py + up).min(max_y);
         let facts = self.common.res.facts();
@@ -779,7 +785,7 @@ impl crate::game::ClientGame<'_> {
 
     /// Turns the game's command feedback off for this build (when it is on): the server then
     /// sends no line per command. Errors still show. `restore_feedback` puts it back.
-    pub(super) fn silence_feedback(&mut self) {
+    pub(super) fn silence_feedback(&mut self, lp: &mut crate::game::ClientTurn) {
         let on = self
             .common
             .ui
@@ -789,23 +795,27 @@ impl crate::game::ClientGame<'_> {
         if on && !*off {
             *off = true;
             drop(off);
-            self.send_signed_chat_input("/gamerule send_command_feedback false");
+            self.send_signed_chat_input(lp, "/gamerule send_command_feedback false");
         }
     }
 
     /// Turns command feedback back on if this build turned it off.
-    pub(super) fn restore_feedback(&mut self) {
+    pub(super) fn restore_feedback(&mut self, lp: &mut crate::game::ClientTurn) {
         let mut off = feedback_off().lock().unwrap();
         if *off {
             *off = false;
             drop(off);
-            self.send_signed_chat_input("/gamerule send_command_feedback true");
+            self.send_signed_chat_input(lp, "/gamerule send_command_feedback true");
         }
     }
 
     /// The chat box's line: `/build` and `!build` are ours. Returns whether it was, so the caller
     /// leaves the message unsent.
-    pub(super) fn build_chat_line(&mut self, message: &str) -> bool {
+    pub(super) fn build_chat_line(
+        &mut self,
+        lp: &mut crate::game::ClientTurn,
+        message: &str,
+    ) -> bool {
         let rest = match message {
             "/build" | "!build" => "",
             _ => match message
@@ -822,12 +832,12 @@ impl crate::game::ClientGame<'_> {
             self.deepseek_say(Self::deepseek_line("[建造] ", text, YELLOW));
             return true;
         }
-        self.build_ask(rest);
+        self.build_ask(lp, rest);
         true
     }
 
     /// One plan asked for, with where the player stands.
-    fn build_ask(&mut self, description: &str) {
+    fn build_ask(&mut self, lp: &mut crate::game::ClientTurn, description: &str) {
         let config = read_config();
         if config.api_key.trim().is_empty() {
             let text = "还没有密钥：先发送 /ai key <密钥>";
@@ -872,12 +882,12 @@ impl crate::game::ClientGame<'_> {
         let echo = format!("正在规划：{}", clip(description, 60));
         self.deepseek_say(Self::deepseek_line("[建造] ", &echo, GRAY));
         let attachments = take_attachments();
-        let bounds = self.world_y_range();
+        let bounds = self.world_y_range(lp);
         let flat = self.level_flat();
         let mut past = past_text();
         past.push_str(&super::deepseek::chat_history_text());
         let scan = if config.scan {
-            self.surroundings(config.scan_radius, config.scan_down, config.scan_up)
+            self.surroundings(lp, config.scan_radius, config.scan_down, config.scan_up)
         } else {
             String::new()
         };
@@ -891,7 +901,7 @@ impl crate::game::ClientGame<'_> {
 
     /// Takes a finished plan, then sends one item every `TICK_GAP` ticks. Called from `Game::tick`
     /// beside `deepseek_tick`, so it runs on the window's thread.
-    pub(super) fn build_tick(&mut self) {
+    pub(super) fn build_tick(&mut self, lp: &mut crate::game::ClientTurn) {
         let now = self.common.ticks;
         let mut arrived = None;
         {
@@ -945,7 +955,7 @@ impl crate::game::ClientGame<'_> {
             }
             let text = format!("规划了 {total} 条，开始施工");
             self.deepseek_say(Self::deepseek_line("[建造] ", &text, GRAY));
-            self.silence_feedback();
+            self.silence_feedback(lp);
             return;
         }
         let mut batch = Vec::new();
@@ -970,8 +980,8 @@ impl crate::game::ClientGame<'_> {
         for step in batch {
         match step {
             Step::Command(command) => {
-                if self.command_in_world(&command) {
-                    self.send_signed_chat_input(&format!("/{command}"));
+                if self.command_in_world(lp, &command) {
+                    self.send_signed_chat_input(lp, &format!("/{command}"));
                 } else {
                     build().lock().unwrap().skipped += 1;
                 }
@@ -980,12 +990,12 @@ impl crate::game::ClientGame<'_> {
                 let at = write.pos;
                 // The block first (a short command), then its command through the packet a command
                 // block's edit screen sends: the chat's length limit does not apply.
-                self.send_signed_chat_input(&format!(
+                self.send_signed_chat_input(lp, &format!(
                     "/setblock {} {} {} {}",
                     at[0], at[1], at[2], write.block
                 ));
                 let length = write.command.chars().count();
-                self.send(S::SetCommandBlock(play::SetCommandBlock {
+                self.send(lp, S::SetCommandBlock(play::SetCommandBlock {
                     pos: at,
                     command: write.command,
                     mode: write.mode,
@@ -1006,7 +1016,7 @@ impl crate::game::ClientGame<'_> {
                 let build = build().lock().unwrap();
                 (build.total, build.skipped)
             };
-            self.restore_feedback();
+            self.restore_feedback(lp);
             if skipped > 0 {
                 let text = format!("有 {skipped} 条命令的 y 坐标超出世界高度，已跳过");
                 self.deepseek_say(Self::deepseek_line("[建造] ", &text, YELLOW));

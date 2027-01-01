@@ -930,9 +930,18 @@ impl crate::game::ClientGame<'_> {
             text,
             None,
             ChatSource::Client,
-            self.visual_ticks(),
+            self.chat_ticks(),
             focused,
         );
+    }
+
+    /// The tick a chat line is stamped with: `visual_ticks`'s rule, without the turn argument.
+    fn chat_ticks(&self) -> u64 {
+        if self.common.clock.still() {
+            self.common.level_data.game_time.max(0) as u64
+        } else {
+            self.common.ticks
+        }
     }
 
     /// A reply's line: the name in aqua, then the text.
@@ -944,7 +953,7 @@ impl crate::game::ClientGame<'_> {
 
     /// The chat box's line: `!ai`/`/ai` are ours; anything else is the game's. Returns whether it
     /// was ours, so the caller leaves the message unsent.
-    pub(super) fn deepseek_chat_line(&mut self, message: &str) -> bool {
+    pub(super) fn deepseek_chat_line(&mut self, lp: &mut crate::game::ClientTurn, message: &str) -> bool {
         // `/help` alone lists our commands (the vanilla /help keeps its arguments and others).
         if message == "/help" || message == "!help" {
             self.deepseek_help();
@@ -983,7 +992,7 @@ impl crate::game::ClientGame<'_> {
             .or_else(|| message.strip_prefix("!scan"))
             .filter(|rest| rest.is_empty() || rest.starts_with(' '))
         {
-            self.deepseek_scan(rest.trim());
+            self.deepseek_scan(lp, rest.trim());
             return true;
         }
         // `/model <name>`: shows or sets the model every request uses.
@@ -1023,7 +1032,7 @@ impl crate::game::ClientGame<'_> {
             .or_else(|| message.strip_prefix("!px"))
             .filter(|rest| rest.is_empty() || rest.starts_with(' '))
         {
-            self.deepseek_pixelart(rest.trim());
+            self.deepseek_pixelart(lp, rest.trim());
             return true;
         }
         // `/tick <1..=10>`: the ticks between two /build commands. A non-number is left to the
@@ -1210,7 +1219,7 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// `/scan [半径 下 上]`: shows the surroundings scan in the chat, as /build would carry it.
-    fn deepseek_scan(&mut self, arg: &str) {
+    fn deepseek_scan(&mut self, lp: &mut crate::game::ClientTurn, arg: &str) {
         let config = read_config();
         let mut numbers = arg
             .split_whitespace()
@@ -1218,7 +1227,7 @@ impl crate::game::ClientGame<'_> {
         let radius = numbers.next().unwrap_or(config.scan_radius).clamp(1, 128);
         let down = numbers.next().unwrap_or(config.scan_down).clamp(0, 32);
         let up = numbers.next().unwrap_or(config.scan_up).clamp(0, 64);
-        let scan = self.surroundings(radius, down, up);
+        let scan = self.surroundings(lp, radius, down, up);
         if scan.is_empty() {
             let text = "还没进入世界";
             self.deepseek_say(Self::deepseek_line("[扫描] ", text, YELLOW));
@@ -1503,7 +1512,7 @@ impl crate::game::ClientGame<'_> {
     }
 
     /// Takes a finished `/pxm` grid and queues its wall.
-    fn deepseek_pxm_tick(&mut self) {
+    fn deepseek_pxm_tick(&mut self, lp: &mut crate::game::ClientTurn) {
         let received = {
             let slot = pxm().lock().unwrap();
             slot.as_ref().map(|p| p.receiver.try_recv())
@@ -1525,7 +1534,7 @@ impl crate::game::ClientGame<'_> {
                 let commands = wall_commands(&grid, pending.cx, pending.cz, pending.py, pending.rx, pending.rz);
                 let count = commands.len();
                 if super::deepseek_build::enqueue_commands(self.common.ticks, commands) {
-                    self.silence_feedback();
+                    self.silence_feedback(lp);
                     let text = format!(
                         "像素画（模型）{}×{}，共 {count} 条命令，开始施工",
                         pending.width, pending.height
@@ -1546,7 +1555,7 @@ impl crate::game::ClientGame<'_> {
 
     /// `/pixelart [宽] [高]` (or `/px`): the attached image becomes a wall of concrete blocks in
     /// front of the player. The client does the grid, the palette match and the coordinates.
-    fn deepseek_pixelart(&mut self, arg: &str) {
+    fn deepseek_pixelart(&mut self, lp: &mut crate::game::ClientTurn, arg: &str) {
         if super::deepseek_build::busy() {
             let text = "还在施工，等这一轮做完";
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
@@ -1638,7 +1647,7 @@ impl crate::game::ClientGame<'_> {
             self.deepseek_say(Self::deepseek_line("[像素画] ", text, YELLOW));
             return;
         }
-        self.silence_feedback();
+        self.silence_feedback(lp);
         let text = format!("像素画 {width}×{height}，共 {count} 条命令，开始施工");
         self.deepseek_say(Self::deepseek_line("[像素画] ", &text, GRAY));
     }
@@ -1832,9 +1841,9 @@ impl crate::game::ClientGame<'_> {
 
     /// Collects a finished answer on the game thread and shows it. Called from `Game::tick` for a
     /// game under a server (`remote` set), which the window always is.
-    pub(super) fn deepseek_tick(&mut self) {
+    pub(super) fn deepseek_tick(&mut self, lp: &mut crate::game::ClientTurn) {
         self.deepseek_attachments();
-        self.deepseek_pxm_tick();
+        self.deepseek_pxm_tick(lp);
         let mut finished: Vec<Reply> = Vec::new();
         {
             let mut chat = chat().lock().unwrap();
