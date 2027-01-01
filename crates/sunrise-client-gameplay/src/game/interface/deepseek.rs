@@ -645,7 +645,7 @@ fn body(
     let mut body = serde_json::json!({
         "model": config.model,
         "messages": chat,
-        "stream": false,
+        "stream": true,
         "max_tokens": max_tokens,
         "temperature": 0.7,
     });
@@ -687,6 +687,54 @@ fn relax(payload: &mut serde_json::Value, detail: &str) -> bool {
     changed
 }
 
+/// Reads an OpenAI-style SSE stream (`data: {...}` lines), joining the answer's content. A stream
+/// keeps the connection fed while the model writes: relays drop a silent request after minutes
+/// (the `504 timeout` of a long `/build`).
+fn read_stream(response: ureq::Response) -> Result<String, String> {
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(response.into_reader());
+    let mut answer = String::new();
+    let mut finish = None;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("读取回复失败: {e}"))?;
+        let Some(data) = line.strip_prefix("data:") else {
+            // Blank lines, comments (": keep-alive") and "event:" lines.
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        if let Some(error) = value.get("error") {
+            let detail = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .unwrap_or("");
+            return Err(format!("接口报错：{}", detail.trim()));
+        }
+        if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+            finish = Some(reason.to_string());
+        }
+        if let Some(part) = value["choices"][0]["delta"]["content"].as_str() {
+            answer.push_str(part);
+        }
+    }
+    if finish.as_deref() == Some("length") {
+        return Err("回答被截断（达到输出上限）".to_string());
+    }
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Err("没有给出回答".to_string());
+    }
+    Ok(answer.to_string())
+}
+
 /// One blocking `chat/completions` call, on the worker thread.
 pub(super) fn request(
     config: &Config,
@@ -705,6 +753,9 @@ pub(super) fn request(
         .build();
     let mut payload = body(config, messages, max_tokens, attachment, context);
     let mut relax_left = 2;
+    // A relay may close a connection (an idle read timeout while the model thinks) or answer
+    // 5xx under load: the same call is tried again, twice, before the error is the player's.
+    let mut retries_left = 2;
     let text = loop {
         let response = agent
             .post(&url)
@@ -712,19 +763,56 @@ pub(super) fn request(
             .set("Authorization", &format!("Bearer {}", config.api_key))
             .send_string(&payload.to_string());
         match response {
-            Ok(response) => break response
-                .into_string()
-                .map_err(|e| format!("读取回复失败: {e}"))?,
+            Ok(response) => {
+                let kind = response
+                    .header("content-type")
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if kind.contains("text/event-stream") {
+                    match read_stream(response) {
+                        Ok(answer) => return Ok(answer),
+                        Err(problem) => {
+                            if problem.starts_with("读取回复失败") && retries_left > 0 {
+                                retries_left -= 1;
+                                std::thread::sleep(Duration::from_secs(2));
+                                continue;
+                            }
+                            return Err(problem);
+                        }
+                    }
+                }
+                match response.into_string() {
+                    Ok(text) => break text,
+                    Err(e) => {
+                        if retries_left > 0 {
+                            retries_left -= 1;
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                        return Err(format!("读取回复失败: {e}"));
+                    }
+                }
+            }
             Err(ureq::Error::Status(code, response)) => {
                 let detail = response.into_string().unwrap_or_default();
                 if code == 400 && relax_left > 0 && relax(&mut payload, &detail) {
                     relax_left -= 1;
                     continue;
                 }
-                return Err(format!("返回 {code}: {}", clip(&detail, 160)));
+                if (500..=599).contains(&code) && retries_left > 0 {
+                    retries_left -= 1;
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                return Err(format!("返回 {code}: {}", detail.trim()));
             }
             Err(ureq::Error::Transport(transport)) => {
-                return Err(format!("连接失败: {transport}"))
+                if retries_left > 0 {
+                    retries_left -= 1;
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                return Err(format!("连接失败: {transport}"));
             }
         }
     };
@@ -736,7 +824,7 @@ pub(super) fn request(
             .as_str()
             .or_else(|| error.as_str())
             .unwrap_or("");
-        return Err(format!("接口报错：{}", clip(detail, 160)));
+        return Err(format!("接口报错：{}", detail.trim()));
     }
     if value["choices"][0]["finish_reason"].as_str() == Some("length") {
         return Err("回答被截断（达到输出上限）".to_string());
@@ -799,6 +887,17 @@ pub(super) fn chat_history_text() -> String {
         text.push_str(&format!("{who}：{content}\n"));
     }
     text
+}
+
+/// An error joins the conversation, so the next request can see what went wrong.
+pub(super) fn note_error(text: &str) {
+    let mut chat = chat().lock().unwrap();
+    chat.history
+        .push(("user".to_string(), format!("（上一次请求失败）{text}")));
+    let overflow = chat.history.len().saturating_sub(HISTORY_LIMIT);
+    if overflow > 0 {
+        chat.history.drain(..overflow);
+    }
 }
 
 /// A world is left or joined: forget the conversations and builds of the last one.
@@ -1431,7 +1530,8 @@ impl crate::game::ClientGame<'_> {
                 }
             }
             Err(problem) => {
-                let text = format!("没能生成像素画：{}", clip(&problem, 200));
+                note_error(&problem);
+                let text = format!("没能生成像素画：{}", problem.trim());
                 self.deepseek_say(Self::deepseek_line("[像素画] ", &text, RED));
             }
         }
@@ -1733,6 +1833,11 @@ impl crate::game::ClientGame<'_> {
                 chat.pending = false;
                 if let Some(answer) = &reply.answer {
                     chat.history.push(("assistant".to_string(), answer.clone()));
+                } else {
+                    chat.history.push((
+                        "user".to_string(),
+                        format!("（上一次请求失败）{}", reply.text),
+                    ));
                 }
                 finished.push(reply);
             }

@@ -904,7 +904,8 @@ impl crate::game::ClientGame<'_> {
         if let Some(plan) = arrived {
             let Plan { steps, note } = plan;
             if steps.is_empty() {
-                let text = format!("没能生成命令：{}", clip(&note, 200));
+                super::deepseek::note_error(&note);
+                let text = format!("没能生成命令：{}", note.trim());
                 self.deepseek_say(Self::deepseek_line("[建造] ", &text, RED));
                 return;
             }
@@ -926,6 +927,7 @@ impl crate::game::ClientGame<'_> {
             }
             if total == 0 {
                 let text = "没能生成命令：形状参数无效";
+                super::deepseek::note_error(text);
                 self.deepseek_say(Self::deepseek_line("[建造] ", text, RED));
                 return;
             }
